@@ -1,5 +1,6 @@
 # Behavioral tests for examples/skills.dl covering skill & agent-guidance linting.
 
+schema_version = 1
 [[case]]
 name = "valid_frontmatter_flags_unclosed_block"
 law = "skills/valid-frontmatter"

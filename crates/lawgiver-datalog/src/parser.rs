@@ -1,4 +1,7 @@
 use lawgiver_core::finding::{HookDecision, Severity};
+use lawgiver_core::schema::{
+    validate_schema_version, LAW_SCHEMA_VERSION, LEGACY_DEFAULT_SCHEMA_VERSION,
+};
 
 use crate::ast::{
     Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term,
@@ -8,6 +11,7 @@ use crate::DatalogError;
 /// Parses a `.dl` source file containing one or more `@law` blocks into `LawProgram` values.
 pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
     let mut laws = Vec::new();
+    let mut file_schema_version = LEGACY_DEFAULT_SCHEMA_VERSION;
     let mut current_header: Option<LawBuilder> = None;
     let mut body_lines: Vec<(usize, &str)> = Vec::new();
 
@@ -20,6 +24,15 @@ pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
 
         if let Some(rest) = trimmed.strip_prefix('@') {
             let (directive, value) = split_directive(rest);
+            if directive == "schema" {
+                let parsed = parse_schema_version_directive(value, line_no)?;
+                if let Some(builder) = current_header.as_mut() {
+                    builder.schema_version = parsed;
+                } else {
+                    file_schema_version = parsed;
+                }
+                continue;
+            }
             if directive == "law" {
                 if let Some(builder) = current_header.take() {
                     laws.push(builder.finish(&body_lines)?);
@@ -32,7 +45,7 @@ pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
                         message: "@law requires a non-empty law id".into(),
                     });
                 }
-                current_header = Some(LawBuilder::new(value.to_owned()));
+                current_header = Some(LawBuilder::new(value.to_owned(), file_schema_version));
                 continue;
             }
 
@@ -124,6 +137,7 @@ pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
 
 struct LawBuilder {
     id: String,
+    schema_version: u32,
     severity: Severity,
     decision: Option<HookDecision>,
     message: String,
@@ -134,9 +148,10 @@ struct LawBuilder {
 }
 
 impl LawBuilder {
-    fn new(id: String) -> Self {
+    fn new(id: String, schema_version: u32) -> Self {
         Self {
             id,
+            schema_version,
             severity: Severity::Error,
             decision: None,
             message: String::new(),
@@ -170,6 +185,7 @@ impl LawBuilder {
         };
         Ok(LawProgram {
             id: self.id,
+            schema_version: self.schema_version,
             severity: self.severity,
             decision: self.decision,
             message,
@@ -180,6 +196,23 @@ impl LawBuilder {
             clauses,
         })
     }
+}
+
+fn parse_schema_version_directive(value: &str, line: usize) -> Result<u32, DatalogError> {
+    let trimmed = value.trim();
+    let parsed: u32 = trimmed.parse().map_err(|_| DatalogError::Parse {
+        line,
+        column: 1,
+        message: format!("invalid @schema `{trimmed}`; expected a positive integer (e.g. `@schema 1`)"),
+    })?;
+    validate_schema_version("law", parsed, LAW_SCHEMA_VERSION).map_err(|message| {
+        DatalogError::Parse {
+            line,
+            column: 1,
+            message,
+        }
+    })?;
+    Ok(parsed)
 }
 
 fn split_directive(rest: &str) -> (&str, &str) {
@@ -942,5 +975,53 @@ violation("<hook>", 1, 1, Dir) :-
             crate::canonical::semantic_hash(&l2[0]),
             "@context must not alter canonical semantic hash"
         );
+    }
+
+    #[test]
+    fn parses_file_and_law_schema_directives_and_rejects_unsupported_versions() {
+        let omitted = r#"
+@law demo/omitted
+violation(F, L, C, Callee) :- call(F, L, C, Callee, false).
+"#;
+        let file_level = r#"
+@schema 1
+@law demo/omitted
+violation(F, L, C, Callee) :- call(F, L, C, Callee, false).
+@law demo/second
+violation(F, L, C, Callee) :- call(F, L, C, Callee, false).
+"#;
+        let per_law = r#"
+@law demo/omitted
+@schema 1
+violation(F, L, C, Callee) :- call(F, L, C, Callee, false).
+"#;
+        let a = parse_laws(omitted).expect("parse omitted");
+        let b = parse_laws(file_level).expect("parse file-level");
+        let c = parse_laws(per_law).expect("parse per-law");
+        assert_eq!(a[0].schema_version, 1);
+        assert_eq!(b[0].schema_version, 1);
+        assert_eq!(b[1].schema_version, 1);
+        assert_eq!(c[0].schema_version, 1);
+        assert_eq!(
+            crate::canonical::semantic_hash(&a[0]),
+            crate::canonical::semantic_hash(&b[0]),
+            "explicit @schema 1 must preserve canonical semantic hash"
+        );
+        assert_eq!(
+            crate::canonical::semantic_hash(&a[0]),
+            crate::canonical::semantic_hash(&c[0])
+        );
+
+        let zero = "@schema 0\n@law demo/z\nviolation(F, L, C, X) :- call(F, L, C, X, false).\n";
+        let err_zero = parse_laws(zero).expect_err("@schema 0 must fail");
+        assert!(err_zero.to_string().contains("version 0"));
+
+        let future = "@schema 2\n@law demo/f\nviolation(F, L, C, X) :- call(F, L, C, X, false).\n";
+        let err_future = parse_laws(future).expect_err("@schema 2 must fail");
+        assert!(err_future.to_string().contains("upgrade lawgiver"));
+
+        let bad_val = "@law demo/b\n@schema v1\nviolation(F, L, C, X) :- call(F, L, C, X, false).\n";
+        let err_bad = parse_laws(bad_val).expect_err("non-numeric @schema must fail");
+        assert!(err_bad.to_string().contains("invalid @schema"));
     }
 }

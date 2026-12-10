@@ -1,3 +1,4 @@
+use lawgiver_core::schema::ArtifactVersions;
 use lawgiver_extract::{
     builtin_capability_matrix, DomainSummary, ExtractorInfo, RelationCapability,
 };
@@ -30,6 +31,7 @@ pub struct CommandSchema {
 pub struct CliCatalog {
     pub name: &'static str,
     pub version: &'static str,
+    pub artifact_versions: ArtifactVersions,
     pub flag_contract: &'static str,
     pub default_cache_dir: &'static str,
     pub default_user_laws_dir: &'static str,
@@ -546,6 +548,7 @@ pub fn catalog() -> CliCatalog {
     CliCatalog {
         name: "lawgiver",
         version: VERSION,
+        artifact_versions: ArtifactVersions::current(),
         flag_contract: "Matrix v5: single '-' + single-letter flags only. No --name or multi-character -word public flags.",
         default_cache_dir: "~/.lawgiver/cache",
         default_user_laws_dir: "~/.lawgiver/laws",

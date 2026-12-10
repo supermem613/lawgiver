@@ -5,10 +5,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::facts::FileFacts;
+use crate::schema::{
+    legacy_default_schema_version, validate_schema_version, CACHE_SCHEMA_VERSION,
+};
 use crate::CoreError;
 
 pub const BACKLINK_FILE: &str = "repo.json";
 pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
+const CACHE_KEY_PREFIX: &[u8] = b"lawgiver-cache-v1\0";
+const _: () = assert!(CACHE_SCHEMA_VERSION == 1);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheStats {
@@ -27,6 +32,8 @@ pub struct CacheStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoBacklink {
+    #[serde(default = "legacy_default_schema_version", alias = "schema_version")]
+    pub schema_version: u32,
     pub repo_root: String,
     pub repo_hash: String,
     pub last_accessed_unix: u64,
@@ -94,6 +101,7 @@ pub struct FlatCache {
     root: PathBuf,
     repo_root: Option<PathBuf>,
     repo_hash: Option<String>,
+    incompatible_bucket: bool,
 }
 
 impl FlatCache {
@@ -102,6 +110,7 @@ impl FlatCache {
             root: root.into(),
             repo_root: None,
             repo_hash: None,
+            incompatible_bucket: false,
         }
     }
 
@@ -113,12 +122,15 @@ impl FlatCache {
         let display = strip_verbatim_prefix(&canonical);
         let repo_hash = repo_bucket_hash(&display);
         let bucket = cache_root.as_ref().join(&repo_hash);
-        let cache = Self {
+        let mut cache = Self {
             root: bucket,
             repo_root: Some(PathBuf::from(&display)),
             repo_hash: Some(repo_hash),
+            incompatible_bucket: false,
         };
-        let _ = cache.touch_backlink();
+        if cache.touch_backlink().is_err() {
+            cache.incompatible_bucket = true;
+        }
         cache
     }
 
@@ -130,15 +142,20 @@ impl FlatCache {
         let (Some(repo_root), Some(repo_hash)) = (&self.repo_root, &self.repo_hash) else {
             return Ok(());
         };
+        let backlink_path = self.root.join(BACKLINK_FILE);
+        if backlink_path.is_file() {
+            validate_existing_backlink(&backlink_path)?;
+        }
         fs::create_dir_all(&self.root)?;
         let meta = RepoBacklink {
+            schema_version: CACHE_SCHEMA_VERSION,
             repo_root: repo_root.to_string_lossy().to_string(),
             repo_hash: repo_hash.clone(),
             last_accessed_unix: unix_now(),
         };
         let json = serde_json::to_vec_pretty(&meta)
             .map_err(|err| CoreError::CacheCodec(err.to_string()))?;
-        fs::write(self.root.join(BACKLINK_FILE), json)?;
+        fs::write(backlink_path, json)?;
         Ok(())
     }
 
@@ -149,7 +166,7 @@ impl FlatCache {
         rel_path: &str,
     ) -> String {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"lawgiver-cache-v1\0");
+        hasher.update(CACHE_KEY_PREFIX);
         hasher.update(content_hash.as_bytes());
         hasher.update(b"\0");
         hasher.update(extractor_id.as_bytes());
@@ -172,6 +189,9 @@ impl FlatCache {
         extractor_version: &str,
         rel_path: &str,
     ) -> Option<FileFacts> {
+        if self.incompatible_bucket {
+            return None;
+        }
         let key = Self::cache_key(content_hash, extractor_id, extractor_version, rel_path);
         let path = self.entry_path(&key);
         let bytes = fs::read(path).ok()?;
@@ -188,6 +208,12 @@ impl FlatCache {
     }
 
     pub fn put(&self, facts: &FileFacts) -> Result<(), CoreError> {
+        if self.incompatible_bucket {
+            return Err(CoreError::CacheCodec(
+                "refusing to write into cache bucket with incompatible repo.json schema version"
+                    .into(),
+            ));
+        }
         let key = Self::cache_key(
             &facts.content_hash,
             &facts.extractor_id,
@@ -249,6 +275,27 @@ impl FlatCache {
     pub fn clear(&self) -> Result<usize, CoreError> {
         if !self.root.exists() {
             return Ok(0);
+        }
+        if self.incompatible_bucket {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "cannot clear cache bucket `{}` with incompatible schema version",
+                    self.root.display()
+                ),
+            )));
+        }
+        let backlink_path = self.root.join(BACKLINK_FILE);
+        if backlink_path.exists() {
+            if let Err(err) = validate_existing_backlink(&backlink_path) {
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "cannot clear cache bucket `{}`: {err}",
+                        self.root.display()
+                    ),
+                )));
+            }
         }
         let (removed, _, _) = remove_owned_bucket(&self.root, false)?;
         Ok(removed)
@@ -539,9 +586,22 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+fn validate_existing_backlink(path: &Path) -> Result<RepoBacklink, CoreError> {
+    let raw = fs::read_to_string(path)?;
+    if !raw.trim_start().starts_with('{') {
+        return Err(CoreError::CacheCodec(
+            "invalid cache backlink JSON: expected JSON object".to_string(),
+        ));
+    }
+    let backlink: RepoBacklink =
+        serde_json::from_str(&raw).map_err(|err| CoreError::CacheCodec(err.to_string()))?;
+    validate_schema_version("cache backlink", backlink.schema_version, CACHE_SCHEMA_VERSION)
+        .map_err(CoreError::CacheCodec)?;
+    Ok(backlink)
+}
+
 fn read_backlink(bucket_path: &Path) -> Option<RepoBacklink> {
-    let raw = fs::read_to_string(bucket_path.join(BACKLINK_FILE)).ok()?;
-    serde_json::from_str(&raw).ok()
+    validate_existing_backlink(&bucket_path.join(BACKLINK_FILE)).ok()
 }
 
 fn count_bucket_files(bucket_path: &Path) -> Result<(usize, u64), CoreError> {
@@ -719,5 +779,98 @@ mod tests {
             wrong_prefix_bin.exists(),
             "64-hex .bin with mismatched shard prefix must survive cleanup"
         );
+    }
+
+    #[test]
+    fn future_schema_version_backlink_is_preserved_on_reopen_and_clean() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_root = dir.path().join("cache");
+        let future_repo = dir.path().join("future-repo");
+        fs::create_dir_all(&future_repo).expect("mkdir future repo");
+
+        let future_cache = FlatCache::for_repo(&cache_root, &future_repo);
+        let backlink_path = future_cache.root().join(BACKLINK_FILE);
+        let raw = fs::read_to_string(&backlink_path).expect("read backlink");
+        let mut val: serde_json::Value = serde_json::from_str(&raw).expect("parse backlink");
+        assert_eq!(val["schemaVersion"], CACHE_SCHEMA_VERSION);
+        val["schemaVersion"] = serde_json::json!(99);
+        let future_raw = serde_json::to_string_pretty(&val).expect("ser");
+        fs::write(&backlink_path, &future_raw).expect("write future backlink");
+
+        let sentinel = future_cache.root().join("future-entry.bin");
+        fs::write(&sentinel, b"future").expect("write sentinel");
+
+        // Reopening the repo bucket via `for_repo` must NOT overwrite `repo.json` or allow writes.
+        let reopened = FlatCache::for_repo(&cache_root, &future_repo);
+        assert_eq!(
+            fs::read_to_string(&backlink_path).expect("re-read backlink"),
+            future_raw,
+            "FlatCache::for_repo must not clobber a future-schema repo.json"
+        );
+        let sample = FileFacts {
+            path: "src/lib.rs".into(),
+            language: "rust".into(),
+            extractor_id: "rust-syn".into(),
+            extractor_version: "1".into(),
+            content_hash: "abc".into(),
+            facts: Vec::new(),
+        };
+        assert!(
+            reopened.put(&sample).is_err(),
+            "put must fail on an incompatible cache bucket"
+        );
+        assert!(
+            reopened.get("abc", "rust-syn", "1", "src/lib.rs").is_none(),
+            "get must return None on an incompatible cache bucket"
+        );
+        assert!(
+            reopened.clear().is_err(),
+            "clear must refuse to wipe an incompatible cache bucket"
+        );
+        assert!(
+            sentinel.exists() && backlink_path.exists(),
+            "clear must preserve entries and repo.json in an incompatible bucket"
+        );
+
+        // Snake-case future marker (`schema_version: 2`) must also be rejected and preserved.
+        let snake_raw = format!(
+            "{{\"schema_version\":2,\"repoRoot\":{},\"repoHash\":{},\"lastAccessedUnix\":1}}",
+            val["repoRoot"], val["repoHash"]
+        );
+        fs::write(&backlink_path, &snake_raw).expect("write snake backlink");
+        let _reopened_snake = FlatCache::for_repo(&cache_root, &future_repo);
+        assert_eq!(
+            fs::read_to_string(&backlink_path).expect("re-read snake"),
+            snake_raw,
+            "snake_case schema_version: 2 backlink must not be overwritten"
+        );
+
+        let wipe = FlatCache::clean_root(
+            &cache_root,
+            CleanOptions {
+                max_age_days: 0,
+                dry_run: false,
+                all: true,
+            },
+        )
+        .expect("wipe");
+        assert_eq!(wipe.removed_buckets, 0);
+        assert!(
+            sentinel.exists(),
+            "clean must never delete a future-schema cache bucket"
+        );
+
+        // Omitted schemaVersion defaults to v1 and upgrades cleanly on reopen.
+        let omitted_raw = format!(
+            "{{\"repoRoot\":{},\"repoHash\":{},\"lastAccessedUnix\":1}}",
+            val["repoRoot"], val["repoHash"]
+        );
+        fs::write(&backlink_path, &omitted_raw).expect("write omitted backlink");
+        let upgraded_cache = FlatCache::for_repo(&cache_root, &future_repo);
+        let upgraded_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&backlink_path).expect("read upgraded"))
+                .expect("parse upgraded");
+        assert_eq!(upgraded_val["schemaVersion"], CACHE_SCHEMA_VERSION);
+        upgraded_cache.put(&sample).expect("put on upgraded bucket");
     }
 }

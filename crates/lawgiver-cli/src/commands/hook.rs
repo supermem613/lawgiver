@@ -22,8 +22,8 @@ use crate::commands::{raw_to_finding, write_err};
 use crate::envelope::elapsed_ms;
 use crate::perf::{duration_ms, LawTiming, PerfCollector, PerfTrace};
 use crate::session::{
-    append_shadow_finding, load_session_store, record_denial, record_edited_file, record_test_run,
-    reset_session, REPEAT_DENY_ESCALATION_THRESHOLD,
+    append_shadow_findings, load_session_store_checked, record_denial, record_edited_file,
+    record_test_run, reset_session, REPEAT_DENY_ESCALATION_THRESHOLD,
 };
 use crate::RunOutcome;
 
@@ -233,9 +233,45 @@ fn write_host_error_denial<W: Write>(
     reason: String,
     stdout: &mut W,
 ) -> RunOutcome {
+    if is_stop_event(is_batch, calls) {
+        let host = StopDecisionEnvelope {
+            decision: "block",
+            reason: Some(reason),
+        };
+        let _ = writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string(&host)
+                .unwrap_or_else(|_| "{\"decision\":\"block\"}".into())
+        );
+        let _ = stdout.flush();
+        return RunOutcome { exit_code: 0 };
+    }
     match format {
         HookFormat::Claude => write_claude_error_denial(is_batch, calls, reason, stdout),
         _ => write_copilot_error_denial(is_batch, calls, reason, stdout),
+    }
+}
+
+struct HookErrorTarget<'a> {
+    format: HookFormat,
+    is_batch: bool,
+    calls: &'a [ExtractedHookCall],
+}
+
+fn write_hook_runtime_error<W: Write>(
+    target: HookErrorTarget<'_>,
+    code: &'static str,
+    err: String,
+    started: Instant,
+    perf: Option<PerfTrace>,
+    stdout: &mut W,
+) -> RunOutcome {
+    match target.format {
+        HookFormat::Copilot | HookFormat::Claude => {
+            write_host_error_denial(target.format, target.is_batch, target.calls, err, stdout)
+        }
+        HookFormat::Json => write_err("hook", code, err, None, started, perf, stdout),
     }
 }
 
@@ -357,7 +393,20 @@ pub fn run<W: Write>(
     perf.record_phase("load_laws", phase_start.elapsed(), None);
 
     let session_id = extract_session_id(&payload);
-    apply_session_lifecycle(cwd, &session_id, &payload, &mut calls, &workspace);
+    if let Err(err) = apply_session_lifecycle(cwd, &session_id, &payload, &mut calls, &workspace) {
+        return write_hook_runtime_error(
+            HookErrorTarget {
+                format: opts.format,
+                is_batch,
+                calls: &calls,
+            },
+            "session_state_error",
+            err,
+            started,
+            perf.finish(),
+            stdout,
+        );
+    }
     let mut eval_cache = EvalCache::new();
     let req = HookEvalRequest {
         cwd,
@@ -496,7 +545,23 @@ fn run_stream<W: Write>(
         perf.record_phase("extract_hook", extract_start.elapsed(), None);
 
         let session_id = extract_session_id(trimmed);
-        apply_session_lifecycle(cwd, &session_id, trimmed, &mut calls, workspace);
+        if let Err(err) = apply_session_lifecycle(cwd, &session_id, trimmed, &mut calls, workspace)
+        {
+            let _ = write_hook_runtime_error(
+                HookErrorTarget {
+                    format: opts.format,
+                    is_batch,
+                    calls: &calls,
+                },
+                "session_state_error",
+                err,
+                req_started,
+                perf.finish(),
+                stdout,
+            );
+            let _ = stdout.flush();
+            continue;
+        }
         let req = HookEvalRequest {
             cwd,
             session_id: &session_id,
@@ -575,12 +640,12 @@ fn apply_session_lifecycle(
     raw_json: &str,
     calls: &mut [ExtractedHookCall],
     workspace: &LoadedWorkspaceLaws,
-) {
+) -> Result<(), String> {
     let post_status = post_tool_status_from_payload(raw_json);
     for call in calls.iter() {
         match call.event_name.as_str() {
             "SessionStart" => {
-                reset_session(cwd, session_id);
+                reset_session(cwd, session_id)?;
             }
             "PostToolUse" => {
                 let tool_is_edit = call
@@ -597,7 +662,7 @@ fn apply_session_lifecycle(
                         for row in rows {
                             if let Some(FactValue::Sym(sym)) = row.get(1) {
                                 let p = call.db.interner.resolve(*sym).to_owned();
-                                record_edited_file(cwd, session_id, &p);
+                                record_edited_file(cwd, session_id, &p)?;
                             }
                         }
                     }
@@ -606,7 +671,7 @@ fn apply_session_lifecycle(
                     for row in rows {
                         if let Some(FactValue::Sym(sym)) = row.get(1) {
                             let cmd = call.db.interner.resolve(*sym).to_owned();
-                            record_test_run(cwd, session_id, &cmd, post_status);
+                            record_test_run(cwd, session_id, &cmd, post_status)?;
                         }
                     }
                 }
@@ -616,7 +681,7 @@ fn apply_session_lifecycle(
                     for row in rows {
                         if let Some(FactValue::Sym(sym)) = row.get(1) {
                             let cmd = call.db.interner.resolve(*sym).to_owned();
-                            record_test_run(cwd, session_id, &cmd, "fail");
+                            record_test_run(cwd, session_id, &cmd, "fail")?;
                         }
                     }
                 }
@@ -625,7 +690,7 @@ fn apply_session_lifecycle(
         }
     }
 
-    let store = load_session_store(cwd);
+    let store = load_session_store_checked(cwd)?;
     let session_entry = store.sessions.get(session_id);
     let need_git_diff = workspace.law_set.laws.iter().any(|l| {
         let refs = l.program.edb_relations();
@@ -655,6 +720,7 @@ fn apply_session_lifecycle(
             extract_git_diff_facts(cwd, &mut call.db);
         }
     }
+    Ok(())
 }
 
 fn extract_session_id(raw_json: &str) -> String {
@@ -850,8 +916,24 @@ fn evaluate_and_write<W: Write>(
         .first()
         .map(|c| c.event_name.as_str())
         .unwrap_or("PreToolUse");
-    for f in findings.iter().filter(|f| f.severity == Severity::Shadow) {
-        append_shadow_finding(req.cwd, req.session_id, event_name, f);
+    let shadow_findings: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Shadow)
+        .collect();
+    if let Err(err) = append_shadow_findings(req.cwd, req.session_id, event_name, &shadow_findings)
+    {
+        return write_hook_runtime_error(
+            HookErrorTarget {
+                format: req.format,
+                is_batch,
+                calls,
+            },
+            "shadow_log_error",
+            err,
+            req.started,
+            perf.finish(),
+            stdout,
+        );
     }
 
     let deny_findings: Vec<&Finding> = findings
@@ -894,7 +976,23 @@ fn evaluate_and_write<W: Write>(
                 None,
             )
         } else if let Some(f) = deny_findings.first().copied() {
-            let deny_count = record_denial(req.cwd, req.session_id, &f.law_id);
+            let deny_count = match record_denial(req.cwd, req.session_id, &f.law_id) {
+                Ok(count) => count,
+                Err(err) => {
+                    return write_hook_runtime_error(
+                        HookErrorTarget {
+                            format: req.format,
+                            is_batch,
+                            calls,
+                        },
+                        "session_state_error",
+                        err,
+                        req.started,
+                        perf.finish(),
+                        stdout,
+                    );
+                }
+            };
             let mut reason_text = format_blocking_reason(f);
             let mut ctx_text = format_additional_context(f);
             if deny_count >= REPEAT_DENY_ESCALATION_THRESHOLD {

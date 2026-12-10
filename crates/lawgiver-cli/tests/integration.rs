@@ -1632,6 +1632,10 @@ violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "rm".
     let shadow_log = fs::read_to_string(root.join(".lawgiver").join("shadow.jsonl"))
         .expect("shadow.jsonl must exist");
     assert!(shadow_log.contains("hook/shadow-ls"));
+    let shadow_entry: serde_json::Value =
+        serde_json::from_str(shadow_log.lines().next().expect("shadow line"))
+            .expect("parse shadow entry");
+    assert_eq!(shadow_entry["schemaVersion"], 1);
 
     // 2. @decision ask emits ask in both Copilot and Claude formats.
     let deploy_payload = root.join("deploy.json");
@@ -2375,4 +2379,356 @@ violation(File, Line, Col, Name) :-
     assert_eq!(by_law.get("test/mod-exists"), Some(&4));
     assert_eq!(by_law.get("test/single-owner"), Some(&6));
     assert_eq!(by_law.get("test/no-git-no-verify"), Some(&11));
+}
+
+#[test]
+fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
+    // 1. `lawgiver schema` and `lawgiver schema -s` expose all artifact schema versions.
+    let (s_code, s_out, _) = run_cli(&["schema", "-s"]);
+    assert_eq!(s_code, 0, "schema -s failed:\n{s_out}");
+    let s_json = parse_json(&s_out);
+    let av = &s_json["data"]["artifactVersions"];
+    for key in [
+        "factSchema",
+        "law",
+        "testSuite",
+        "config",
+        "baseline",
+        "approvals",
+        "sessionState",
+        "shadowLog",
+        "cache",
+    ] {
+        assert_eq!(av[key], 1, "expected artifactVersions.{key} == 1");
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let root_s = root.to_string_lossy().to_string();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    let tests_dir = root.join(".lawgiver").join("tests");
+    fs::create_dir_all(&laws_dir).expect("laws dir");
+    fs::create_dir_all(&tests_dir).expect("tests dir");
+
+    // 2. Explicit `@schema 1` law loads and reports `schemaVersion: 1` in `lawgiver laws`.
+    fs::write(
+        laws_dir.join("v1.dl"),
+        "@schema 1\n@law demo/v1\n@severity error\n@lang rust\nviolation(F, L, C, X) :- call(F, L, C, X, false), X == \"forbidden\".\n",
+    )
+    .expect("write v1.dl");
+    let (l_code, l_out, _) = run_cli(&["-C", &root_s, "laws", "-U"]);
+    assert_eq!(l_code, 0, "laws -U failed:\n{l_out}");
+    let l_json = parse_json(&l_out);
+    assert_eq!(l_json["data"]["laws"][0]["schemaVersion"], 1);
+
+    // 3. `lawgiver.toml` rejects future `schema_version = 2`.
+    let bad_cfg = root.join("bad-config.toml");
+    fs::write(&bad_cfg, "schema_version = 2\n").expect("write bad config");
+    let bad_cfg_s = bad_cfg.to_string_lossy().to_string();
+    let (c_code, c_out, _) = run_cli(&["-C", &root_s, "laws", "-U", "-c", &bad_cfg_s]);
+    assert_eq!(c_code, 2, "future config schema must fail:\n{c_out}");
+    assert!(c_out.contains("upgrade lawgiver"));
+
+    // 4. `.dl` with `@schema 2` fails closed.
+    let bad_law_dir = tempfile::tempdir().expect("bad law dir");
+    let bad_law_root = bad_law_dir.path();
+    let bad_law_root_s = bad_law_root.to_string_lossy().to_string();
+    fs::create_dir_all(bad_law_root.join(".lawgiver").join("laws")).expect("mkdir");
+    fs::write(
+        bad_law_root.join(".lawgiver").join("laws").join("future.dl"),
+        "@schema 2\n@law demo/future\nviolation(F, L, C, X) :- call(F, L, C, X, false).\n",
+    )
+    .expect("write future.dl");
+    let (fl_code, fl_out, _) = run_cli(&["-C", &bad_law_root_s, "laws", "-U"]);
+    assert_eq!(fl_code, 2, "future law schema must fail:\n{fl_out}");
+    assert!(fl_out.contains("upgrade lawgiver"));
+
+    // 5. `*.test.toml` accepts `schema_version = 1` and rejects `schema_version = 2`.
+    let good_suite = tests_dir.join("v1.test.toml");
+    fs::write(
+        &good_suite,
+        "schema_version = 1\nlaws = [\"../laws/v1.dl\"]\n[[case]]\nlaw = \"demo/v1\"\ncode = \"fn ok() {}\"\nexpect = \"pass\"\n",
+    )
+    .expect("write v1.test.toml");
+    let (t_code, t_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "test",
+        "-U",
+        &good_suite.to_string_lossy(),
+    ]);
+    assert_eq!(t_code, 0, "v1 test suite must pass:\n{t_out}");
+
+    let bad_suite = tests_dir.join("v2.test.toml");
+    fs::write(
+        &bad_suite,
+        "schema_version = 2\nlaws = [\"../laws/v1.dl\"]\n[[case]]\nlaw = \"demo/v1\"\ncode = \"fn ok() {}\"\nexpect = \"pass\"\n",
+    )
+    .expect("write v2.test.toml");
+    let (bt_code, bt_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "test",
+        "-U",
+        &bad_suite.to_string_lossy(),
+    ]);
+    assert_eq!(bt_code, 2, "v2 test suite must fail:\n{bt_out}");
+    assert!(bt_out.contains("upgrade lawgiver"));
+
+    // 6. Baseline: omitted version defaults to 1; version 0, version 2, and schema_version 2
+    //    fail closed; generating a baseline never overwrites an incompatible existing file.
+    let baseline_file = root.join(".lawgiver").join("baseline.json");
+    let baseline_s = baseline_file.to_string_lossy().to_string();
+    fs::write(&baseline_file, r#"{"generatedAtUnix": 1, "entries": []}"#)
+        .expect("write omitted-version baseline");
+    let (bo_code, bo_out, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-b", &baseline_s]);
+    assert_eq!(bo_code, 0, "omitted-version baseline must default to v1:\n{bo_out}");
+
+    for bad_raw in [
+        r#"{"version": 0, "generatedAtUnix": 1, "entries": []}"#,
+        r#"{"version": 2, "generatedAtUnix": 1, "entries": []}"#,
+        r#"{"schema_version": 2, "generatedAtUnix": 1, "entries": []}"#,
+    ] {
+        fs::write(&baseline_file, bad_raw).expect("write bad baseline");
+        let (b_code, b_out, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-b", &baseline_s]);
+        assert_eq!(b_code, 2, "bad baseline `{bad_raw}` must fail:\n{b_out}");
+
+        let (bw_code, bw_out, _) =
+            run_cli(&["-C", &root_s, "baseline", "-U", "-o", &baseline_s]);
+        assert_eq!(
+            bw_code, 2,
+            "baseline command must refuse to overwrite incompatible baseline `{bad_raw}`:\n{bw_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&baseline_file).expect("re-read baseline"),
+            bad_raw,
+            "incompatible baseline.json must be preserved byte-for-byte"
+        );
+    }
+    fs::remove_file(&baseline_file).expect("rm bad baseline");
+
+    // 7. Approvals: legacy bare-array and omitted-schemaVersion envelope upgrade to v1;
+    //    version 0, schemaVersion 2, and schema_version 2 fail closed without overwriting.
+    let approvals_file = root.join(".lawgiver").join("approvals.json");
+    fs::write(
+        &approvals_file,
+        r#"[{"id":"apr-legacy","lawId":"demo/v1","createdAtUnix":1,"expiresAtUnix":4102444800,"usesRemaining":2,"usedCount":0}]"#,
+    )
+    .expect("write legacy approvals");
+    let (al_code, al_out, _) = run_cli(&["-C", &root_s, "approve", "-L"]);
+    assert_eq!(al_code, 0, "legacy approvals array must load:\n{al_out}");
+    let al_json = parse_json(&al_out);
+    assert_eq!(al_json["data"]["active"][0]["id"], "apr-legacy");
+    let upgraded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&approvals_file).expect("read upgraded"))
+            .expect("parse upgraded");
+    assert_eq!(upgraded["schemaVersion"], 1);
+    assert_eq!(upgraded["approvals"][0]["id"], "apr-legacy");
+
+    fs::write(
+        &approvals_file,
+        r#"{"approvals":[{"id":"apr-omitted","lawId":"demo/v1","createdAtUnix":1,"expiresAtUnix":4102444800,"usesRemaining":1,"usedCount":0}]}"#,
+    )
+    .expect("write omitted-version approvals object");
+    let (ao_code, ao_out, _) = run_cli(&["-C", &root_s, "approve", "-L"]);
+    assert_eq!(ao_code, 0, "omitted-version approvals envelope must default to v1:\n{ao_out}");
+    assert_eq!(parse_json(&ao_out)["data"]["active"][0]["id"], "apr-omitted");
+
+    for bad_approvals in [
+        r#"{"schemaVersion": 0, "approvals": []}"#,
+        r#"{"schemaVersion": 2, "approvals": []}"#,
+        r#"{"schema_version": 2, "approvals": []}"#,
+        r#"{"schemaVersion": 2, "schemaVersion": 1, "approvals": []}"#,
+        r#"{"schemaVersion": 2, "schema_version": 1, "approvals": []}"#,
+    ] {
+        fs::write(&approvals_file, bad_approvals).expect("write bad approvals");
+        let (af_code, af_out, _) = run_cli(&["-C", &root_s, "approve", "-L"]);
+        assert_eq!(
+            af_code, 2,
+            "bad approvals `{bad_approvals}` must fail:\n{af_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&approvals_file).expect("read untouched"),
+            bad_approvals,
+            "incompatible approvals.json must not be overwritten"
+        );
+    }
+
+    // 8. Future `session-state.json` fails doctor, fails closed in hooks (blocking Stop /
+    //    returning error in json format), and is never clobbered.
+    let session_file = root.join(".lawgiver").join("session-state.json");
+    let future_session_raw = r#"{"schema_version": 2, "sessions": {}}"#;
+    fs::write(&session_file, future_session_raw).expect("write future session");
+
+    let (d_code, d_out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
+    assert_eq!(d_code, 2, "doctor must flag incompatible artifacts:\n{d_out}");
+    let d_json = parse_json(&d_out);
+    assert_eq!(d_json["data"]["healthy"], false);
+    let artifact_check = d_json["data"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|c| c["name"] == "artifact_schemas")
+        .expect("artifact_schemas check");
+    assert_eq!(artifact_check["ok"], false);
+
+    // Stop hook must fail closed (block), NOT silently evaluate against empty session history.
+    let stop_in = root.join("stop.json");
+    fs::write(&stop_in, r#"{"session_id":"s1","hook_event_name":"Stop"}"#)
+        .expect("write stop hook");
+    let (hs_code, hs_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "claude",
+        "-i",
+        &stop_in.to_string_lossy(),
+    ]);
+    assert_eq!(hs_code, 0, "host hook returns 0 with block envelope:\n{hs_out}");
+    assert_eq!(
+        parse_json(&hs_out)["decision"],
+        "block",
+        "Stop hook must block on incompatible session-state.json:\n{hs_out}"
+    );
+    assert!(hs_out.contains("upgrade lawgiver"));
+
+    let (hj_code, hj_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "json",
+        "-i",
+        &stop_in.to_string_lossy(),
+    ]);
+    assert_eq!(hj_code, 2, "hook -f json must exit 2 on incompatible session-state:\n{hj_out}");
+
+    // Triggering SessionStart must NOT overwrite future session-state.json.
+    let hook_in = root.join("session-start.json");
+    fs::write(
+        &hook_in,
+        r#"{"session_id":"s1","hook_event_name":"SessionStart"}"#,
+    )
+    .expect("write hook input");
+    let (h_code, h_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "claude",
+        "-i",
+        &hook_in.to_string_lossy(),
+    ]);
+    assert_eq!(h_code, 0);
+    assert!(
+        h_out.contains("deny") && h_out.contains("upgrade lawgiver"),
+        "SessionStart must fail closed on future session-state.json:\n{h_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&session_file).expect("read future session"),
+        future_session_raw,
+        "future session-state.json must not be clobbered"
+    );
+
+    // 9. Shadow log (`shadow.jsonl`): omitted schemaVersion is accepted as v1; future
+    //    schemaVersion fails doctor and blocks shadow append without modifying the file.
+    fs::remove_file(&approvals_file).expect("rm approvals");
+    fs::remove_file(&session_file).expect("rm session");
+    fs::write(
+        laws_dir.join("shadow.dl"),
+        "@schema 1\n@law demo/shadow\n@severity shadow\n@lang hook\nviolation(\"<hook>\", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, \"echo shadow\").\n",
+    )
+    .expect("write shadow.dl");
+    let shadow_file = root.join(".lawgiver").join("shadow.jsonl");
+    // Omit trailing newline to verify append inserts a newline separator instead of corrupting JSONL.
+    let legacy_shadow = "{\"atUnix\":1,\"sessionId\":\"s0\",\"event\":\"PreToolUse\",\"lawId\":\"demo/shadow\",\"file\":\"<hook>\",\"line\":1,\"symbol\":\"x\",\"message\":\"m\"}";
+    fs::write(&shadow_file, legacy_shadow).expect("write legacy shadow");
+    let shadow_in = root.join("shadow-call.json");
+    fs::write(
+        &shadow_in,
+        r#"{"session_id":"s1","tool_name":"bash","tool_input":{"command":"echo shadow"}}"#,
+    )
+    .expect("write shadow call");
+    let (sh_ok, sh_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "copilot",
+        "-i",
+        &shadow_in.to_string_lossy(),
+    ]);
+    assert_eq!(sh_ok, 0, "legacy shadow log must accept v1 append:\n{sh_out}");
+    assert_eq!(parse_json(&sh_out)["permissionDecision"], "allow");
+    let lines: Vec<String> = fs::read_to_string(&shadow_file)
+        .expect("read shadow log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(parse_json(&lines[1])["schemaVersion"], 1);
+    let (d_sh_ok, d_sh_out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
+    assert_eq!(d_sh_ok, 0, "doctor must pass after appending to non-newline-terminated shadow.jsonl:\n{d_sh_out}");
+
+    for bad_shadow in [
+        "{\"schemaVersion\":2,\"atUnix\":1,\"sessionId\":\"s0\"}\n",
+        "{\"schemaVersion\":2,\"schemaVersion\":1,\"atUnix\":1}\n",
+        "{\"schemaVersion\":2,\"schema_version\":1,\"atUnix\":1}\n",
+        "[1]\n",
+    ] {
+        fs::write(&shadow_file, bad_shadow).expect("write bad shadow");
+        let (ds_code, ds_out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
+        assert_eq!(
+            ds_code, 2,
+            "doctor must flag incompatible shadow.jsonl `{bad_shadow}`:\n{ds_out}"
+        );
+
+        let (sh_bad, sh_bad_out, _) = run_cli(&[
+            "-C",
+            &root_s,
+            "hook",
+            "-U",
+            "-f",
+            "json",
+            "-i",
+            &shadow_in.to_string_lossy(),
+        ]);
+        assert_eq!(
+            sh_bad, 2,
+            "hook must fail closed on bad shadow.jsonl `{bad_shadow}`:\n{sh_bad_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&shadow_file).expect("re-read bad shadow"),
+            bad_shadow,
+            "incompatible shadow.jsonl must not be modified"
+        );
+    }
+
+    // 10. Remove incompatible shadow log, verify clean v1 session write + healthy doctor.
+    fs::remove_file(&shadow_file).expect("rm future shadow");
+    let (h2_code, h2_out, h2_err) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "claude",
+        "-i",
+        &hook_in.to_string_lossy(),
+    ]);
+    assert_eq!(h2_code, 0, "hook SessionStart 2 failed: {h2_err}\n{h2_out}");
+    let fresh_session: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&session_file).expect("read fresh session"))
+            .expect("parse fresh session");
+    assert_eq!(fresh_session["schemaVersion"], 1);
+
+    let (d2_code, d2_out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
+    assert_eq!(d2_code, 0, "doctor must be healthy on valid v1 artifacts:\n{d2_out}");
+    let d2_json = parse_json(&d2_out);
+    assert_eq!(d2_json["data"]["healthy"], true);
 }

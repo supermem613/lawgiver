@@ -27,10 +27,25 @@ Lawgiver stores cached facts outside repositories at `~/.lawgiver/cache/<repo_ha
 
 Each repository bucket contains:
 
-- `repo.json`: Backlink metadata recording `repoRoot`, `repoHash`, and `lastAccessedUnix`.
-- `<shard>/<entry_hash>.bin`: Sharded `postcard`-serialized `FileFacts` keyed by BLAKE3 of `(content_hash, extractor_id, extractor_version, rel_path)`.
+- `repo.json`: Backlink metadata recording `schemaVersion`, `repoRoot`, `repoHash`, and `lastAccessedUnix`.
+- `<shard>/<entry_hash>.bin`: Sharded `postcard`-serialized `FileFacts` keyed by BLAKE3 of `(cache_schema_version, content_hash, extractor_id, extractor_version, rel_path)`.
 
 Changing file contents or bumping an extractor version changes the key and invalidates stale entries. Repositories that need an in-repo or CI-local cache can set `cache_dir` in `lawgiver.toml` or pass `-d <dir>`.
+
+## On-Disk Artifact Schema Versioning
+
+Every persisted Lawgiver artifact carries an explicit schema version (`1` in the current release) so future breaking changes fail closed instead of misreading files:
+
+- `.dl` laws: `@schema 1` at file top or inside a `@law` block (omitted defaults to `1`).
+- `*.test.toml` suites: `schema_version = 1` at top level (omitted defaults to `1`).
+- `lawgiver.toml` configs: `schema_version = 1` at top level (omitted defaults to `1`).
+- `.lawgiver/baseline.json`: `"version": 1` (omitted defaults to `1`), validated before both read and overwrite; existing `"version"` spelling is preserved on write and `"schemaVersion"` / `"schema_version"` are accepted as read aliases.
+- `.lawgiver/approvals.json`: `"schemaVersion": 1` envelope (`{ "schemaVersion": 1, "approvals": [...] }`, matching Lawgiver's camelCase JSON wire convention with `"schema_version"` as a read alias); legacy bare JSON arrays and omitted-version envelopes are accepted on read and upgraded on write.
+- `.lawgiver/session-state.json`: `"schemaVersion": 1` (omitted defaults to `1`, `"schema_version"` read alias); incompatible versions fail closed during hook evaluation and are never overwritten.
+- `.lawgiver/shadow.jsonl`: `"schemaVersion": 1` on each appended JSONL record (omitted defaults to `1`, `"schema_version"` read alias); incompatible records are rejected before append and flagged by `lawgiver doctor`.
+- Cache `repo.json` backlinks: `"schemaVersion": 1` (omitted defaults to `1`, `"schema_version"` read alias); buckets with unsupported versions are preserved untouched on reopen, `clear`, and `lawgiver clean`.
+
+Run `lawgiver schema` or `lawgiver schema -s` to inspect the live `artifactVersions` object, and run `lawgiver doctor` to validate persisted `.lawgiver/` artifacts on disk.
 
 Run `lawgiver clean` to reclaim space:
 

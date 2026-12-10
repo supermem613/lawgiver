@@ -1,11 +1,14 @@
 use std::collections::BTreeSet;
 
 use lawgiver_core::finding::{HookDecision, Severity};
+use lawgiver_core::schema::legacy_default_schema_version;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LawProgram {
     pub id: String,
+    #[serde(default = "legacy_default_schema_version")]
+    pub schema_version: u32,
     pub severity: Severity,
     #[serde(default)]
     pub decision: Option<HookDecision>,

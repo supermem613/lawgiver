@@ -4,6 +4,7 @@ pub mod facts;
 pub mod finding;
 pub mod graph;
 pub mod intern;
+pub mod schema;
 
 use thiserror::Error;
 

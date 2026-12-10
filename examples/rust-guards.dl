@@ -1,3 +1,5 @@
+@schema 1
+
 @law rust/single-owner-canonical-fn
 @severity error
 @message "Canonical commit function defined in production code outside src/submit.rs."

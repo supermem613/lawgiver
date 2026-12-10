@@ -1,9 +1,12 @@
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lawgiver_core::finding::Finding;
+use lawgiver_core::schema::{
+    legacy_default_schema_version, validate_schema_version, APPROVALS_SCHEMA_VERSION,
+};
 use lawgiver_datalog::eval::glob_matches;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +37,15 @@ pub struct ApprovalRecord {
     pub used_count: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalsStore {
+    #[serde(default = "legacy_default_schema_version", alias = "schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    approvals: Vec<ApprovalRecord>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ApproveOutput {
@@ -49,12 +61,35 @@ pub fn approvals_path(repo_root: &Path) -> PathBuf {
     repo_root.join(".lawgiver").join("approvals.json")
 }
 
-pub fn load_active_approvals(repo_root: &Path) -> Vec<ApprovalRecord> {
+pub fn load_approvals_checked(repo_root: &Path) -> Result<Vec<ApprovalRecord>, String> {
     let path = approvals_path(repo_root);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!("failed to read `{}`: {err}", path.display()));
+        }
     };
-    let records: Vec<ApprovalRecord> = serde_json::from_str(&raw).unwrap_or_default();
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('[') {
+        // Accept legacy unversioned array files and upgrade to versioned envelope on next write.
+        return serde_json::from_str::<Vec<ApprovalRecord>>(&raw)
+            .map_err(|e| format!("invalid approvals array in `{}`: {e}", path.display()));
+    }
+    if trimmed.starts_with('{') {
+        let store: ApprovalsStore = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid approvals object in `{}`: {e}", path.display()))?;
+        validate_schema_version("approvals", store.schema_version, APPROVALS_SCHEMA_VERSION)
+            .map_err(|e| format!("invalid approvals `{}`: {e}", path.display()))?;
+        return Ok(store.approvals);
+    }
+    Err(format!(
+        "invalid approvals JSON in `{}`: expected object or array",
+        path.display()
+    ))
+}
+
+fn filter_active_approvals(records: Vec<ApprovalRecord>) -> Vec<ApprovalRecord> {
     let now = now_unix();
     records
         .into_iter()
@@ -62,12 +97,20 @@ pub fn load_active_approvals(repo_root: &Path) -> Vec<ApprovalRecord> {
         .collect()
 }
 
+pub fn load_active_approvals_checked(repo_root: &Path) -> Result<Vec<ApprovalRecord>, String> {
+    Ok(filter_active_approvals(load_approvals_checked(repo_root)?))
+}
+
 pub fn save_approvals(repo_root: &Path, records: &[ApprovalRecord]) -> Result<(), String> {
     let path = approvals_path(repo_root);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    let json = serde_json::to_string_pretty(records)
+    let store = ApprovalsStore {
+        schema_version: APPROVALS_SCHEMA_VERSION,
+        approvals: records.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&store)
         .map_err(|e| format!("failed to serialize approvals: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
@@ -83,7 +126,9 @@ pub fn consume_matching_approval(
     if blocking_findings.is_empty() {
         return None;
     }
-    let mut active = load_active_approvals(repo_root);
+    let Ok(mut active) = load_active_approvals_checked(repo_root) else {
+        return None;
+    };
     if active.is_empty() {
         return None;
     }
@@ -127,10 +172,25 @@ pub fn run<W: Write>(
     stdout: &mut W,
 ) -> RunOutcome {
     let perf = PerfCollector::new(global.perf, started);
-    let mut active = load_active_approvals(cwd);
+    let mut active = match load_active_approvals_checked(cwd) {
+        Ok(records) => records,
+        Err(err) => {
+            return write_err(
+                "approve",
+                "invalid_approvals",
+                err,
+                None,
+                started,
+                perf.finish(),
+                stdout,
+            );
+        }
+    };
 
     if opts.list {
-        let _ = save_approvals(cwd, &active);
+        if approvals_path(cwd).exists() {
+            let _ = save_approvals(cwd, &active);
+        }
         return write_ok(
             "approve",
             ApproveOutput {

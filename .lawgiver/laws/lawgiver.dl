@@ -1,3 +1,5 @@
+@schema 1
+
 @law lawgiver/no-policy-wordlists-in-extractors
 @severity error
 @message "Extractors must not hard-code string-slice wordlists; move policy lists into .dl laws."

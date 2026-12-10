@@ -11,6 +11,11 @@ pub fn semantic_hash(law: &LawProgram) -> String {
     rendered_clauses.sort();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"lawgiver-dl-ast-v1\0");
+    if law.schema_version != 1 {
+        hasher.update(b"schema:");
+        hasher.update(law.schema_version.to_string().as_bytes());
+        hasher.update(b"\0");
+    }
     if let Some(lang) = &law.lang {
         hasher.update(b"lang:");
         hasher.update(lang.as_bytes());

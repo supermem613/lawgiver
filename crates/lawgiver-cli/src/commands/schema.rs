@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::time::Instant;
 
+use lawgiver_core::schema::ArtifactVersions;
 use lawgiver_extract::builtin_capability_matrix;
 use serde::Serialize;
 
@@ -23,6 +24,7 @@ struct SummaryItem {
 struct SchemaSummary {
     name: &'static str,
     version: &'static str,
+    artifact_versions: ArtifactVersions,
     flag_contract: &'static str,
     commands: Vec<SummaryItem>,
 }
@@ -60,6 +62,7 @@ pub fn run<W: Write>(
         let summary = SchemaSummary {
             name: full.name,
             version: full.version,
+            artifact_versions: full.artifact_versions,
             flag_contract: full.flag_contract,
             commands: full
                 .commands

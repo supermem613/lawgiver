@@ -6,6 +6,9 @@ use std::time::Instant;
 
 use lawgiver_core::cache::FlatCache;
 use lawgiver_core::finding::Finding;
+use lawgiver_core::schema::{
+    legacy_default_schema_version, validate_schema_version, BASELINE_SCHEMA_VERSION,
+};
 use lawgiver_datalog::eval::evaluate_law;
 use lawgiver_extract::{ExtractOptions, LawDemand};
 use lawgiver_laws::dedup::deduplicate_findings;
@@ -33,6 +36,11 @@ pub struct BaselineEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BaselineSnapshot {
+    #[serde(
+        default = "legacy_default_schema_version",
+        alias = "schemaVersion",
+        alias = "schema_version"
+    )]
     pub version: u32,
     pub generated_at_unix: u64,
     pub entries: Vec<BaselineEntry>,
@@ -65,7 +73,7 @@ pub fn build_baseline_snapshot(findings: &[Finding]) -> BaselineSnapshot {
         })
         .collect();
     BaselineSnapshot {
-        version: 1,
+        version: BASELINE_SCHEMA_VERSION,
         generated_at_unix: now_unix(),
         entries,
     }
@@ -74,8 +82,17 @@ pub fn build_baseline_snapshot(findings: &[Finding]) -> BaselineSnapshot {
 pub fn load_baseline_snapshot(path: &Path) -> Result<BaselineSnapshot, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read baseline `{}`: {e}", path.display()))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| format!("invalid baseline JSON in `{}`: {e}", path.display()))
+    if !raw.trim_start().starts_with('{') {
+        return Err(format!(
+            "invalid baseline JSON in `{}`: expected JSON object",
+            path.display()
+        ));
+    }
+    let snapshot: BaselineSnapshot = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid baseline JSON in `{}`: {e}", path.display()))?;
+    validate_schema_version("baseline", snapshot.version, BASELINE_SCHEMA_VERSION)
+        .map_err(|e| format!("invalid baseline `{}`: {e}", path.display()))?;
+    Ok(snapshot)
 }
 
 /// Filters out findings covered by a baseline snapshot's `(law_id, file, symbol)` count budget.
@@ -244,6 +261,19 @@ pub fn run<W: Write>(
         .as_deref()
         .unwrap_or(DEFAULT_BASELINE_PATH);
     let out_path = resolve_path(cwd, out_rel);
+    if out_path.is_file() {
+        if let Err(err) = load_baseline_snapshot(&out_path) {
+            return write_err(
+                "baseline",
+                "invalid_baseline",
+                format!("refusing to overwrite incompatible existing baseline: {err}"),
+                None,
+                started,
+                perf.finish(),
+                stdout,
+            );
+        }
+    }
     if let Some(parent) = out_path.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
             return write_err(

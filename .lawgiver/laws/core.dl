@@ -1,3 +1,5 @@
+@schema 1
+
 @law core/no-lint-suppression
 @severity error
 @message "Inline lint suppression is not allowed."

@@ -16,6 +16,7 @@ use crate::RunOutcome;
 #[serde(rename_all = "camelCase")]
 struct LawInfo {
     id: String,
+    schema_version: u32,
     severity: Severity,
     layer: LawLayer,
     locked: bool,
@@ -93,6 +94,7 @@ pub fn run<W: Write>(
         .into_iter()
         .map(|l| LawInfo {
             id: l.program.id,
+            schema_version: l.program.schema_version,
             severity: l.program.severity,
             layer: l.layer,
             locked: l.locked,

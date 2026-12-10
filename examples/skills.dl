@@ -1,6 +1,8 @@
 // Starter skill and agent-guidance linting laws (`CLAUDE.md`, `AGENTS.md`, `SKILL.md`).
 // Copy into `.lawgiver/laws/` and customize for your repository.
 
+@schema 1
+
 @law skills/valid-frontmatter
 @severity error
 @message "YAML frontmatter in a Markdown or skill file has a syntax error or unclosed delimiter."

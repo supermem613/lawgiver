@@ -1,3 +1,5 @@
+@schema 1
+
 @law registry/drift-watch-subset-of-owners
 @severity error
 @message "Golden-path drift_watch_files entry is not declared in that same path's owner_files."

@@ -9,6 +9,9 @@ use lawgiver_core::facts::{
     FactDatabase, RawFact, RawValue, RelationDomain, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE,
 };
 use lawgiver_core::finding::Severity;
+use lawgiver_core::schema::{
+    legacy_default_schema_version, validate_schema_version, TEST_SUITE_SCHEMA_VERSION,
+};
 use lawgiver_datalog::ast::LawProgram;
 use lawgiver_datalog::eval::{evaluate_law, RawViolation};
 use lawgiver_datalog::parser::parse_laws;
@@ -30,6 +33,8 @@ const MAX_TEST_CONTENT_BYTES: usize = 1_048_576;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TestSuiteFile {
+    #[serde(default = "legacy_default_schema_version")]
+    schema_version: u32,
     #[serde(default)]
     laws: Vec<String>,
     law: Option<String>,
@@ -715,6 +720,7 @@ pub fn run<W: Write>(
 }
 
 fn validate_suite_spec(spec: &TestSuiteFile) -> Result<(), String> {
+    validate_schema_version("test suite", spec.schema_version, TEST_SUITE_SCHEMA_VERSION)?;
     if let Some(p) = spec.min_precision {
         if !(0.0..=1.0).contains(&p) || p.is_nan() {
             return Err(format!("min_precision `{p}` must be within 0.0..=1.0"));

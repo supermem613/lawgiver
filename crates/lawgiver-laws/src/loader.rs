@@ -172,6 +172,7 @@ fn merge_configs(
     }
 
     LawgiverConfig {
+        schema_version: lawgiver_core::schema::CONFIG_SCHEMA_VERSION,
         exclude,
         cache_dir,
         laws,

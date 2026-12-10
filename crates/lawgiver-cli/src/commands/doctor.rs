@@ -5,6 +5,7 @@ use std::time::Instant;
 use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{RawValue, REL_MD_CODE_SPAN, REL_MD_FENCE};
 use lawgiver_core::finding::{LawLayer, Severity};
+use lawgiver_core::schema::ArtifactVersions;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
 use lawgiver_extract::hook::extract_hook_calls_with_base;
 use lawgiver_extract::text::TextExtractor;
@@ -12,8 +13,13 @@ use lawgiver_laws::loader::{load_workspace_laws, LoadOptions, LoadedWorkspaceLaw
 use serde::Serialize;
 
 use crate::args::{DoctorOpts, GlobalOpts};
+use crate::commands::approve::{approvals_path, load_approvals_checked};
+use crate::commands::baseline::{load_baseline_snapshot, DEFAULT_BASELINE_PATH};
 use crate::commands::{build_registry, resolve_cache_dir, write_ok};
 use crate::perf::PerfCollector;
+use crate::session::{
+    load_session_store_checked, session_state_path, shadow_log_path, validate_shadow_log,
+};
 use crate::{RunOutcome, VERSION};
 
 #[derive(Debug, Serialize)]
@@ -28,6 +34,7 @@ struct CheckItem {
 #[serde(rename_all = "camelCase")]
 struct DoctorOutput {
     version: &'static str,
+    artifact_versions: ArtifactVersions,
     healthy: bool,
     repo_root: String,
     cache_dir: String,
@@ -176,6 +183,25 @@ pub fn run<W: Write>(
         });
     }
 
+    // 4. Validate persisted `.lawgiver/` state artifact schema versions when present.
+    let (checked_count, artifact_errors) = check_persisted_artifacts(cwd);
+    if !artifact_errors.is_empty() {
+        healthy = false;
+    }
+    checks.push(CheckItem {
+        name: "artifact_schemas".into(),
+        ok: artifact_errors.is_empty(),
+        detail: if artifact_errors.is_empty() {
+            format!("{checked_count} persisted artifact(s) valid")
+        } else {
+            format!(
+                "{} incompatible artifact(s): {}",
+                artifact_errors.len(),
+                artifact_errors.join("; ")
+            )
+        },
+    });
+
     perf.counts.active_laws = active_laws_count;
     perf.record_phase(
         "doctor",
@@ -188,6 +214,7 @@ pub fn run<W: Write>(
         "doctor",
         DoctorOutput {
             version: VERSION,
+            artifact_versions: ArtifactVersions::current(),
             healthy,
             repo_root: cwd.to_string_lossy().to_string(),
             cache_dir: cache_dir.to_string_lossy().to_string(),
@@ -199,6 +226,45 @@ pub fn run<W: Write>(
         exit_code,
         stdout,
     )
+}
+
+fn check_persisted_artifacts(cwd: &Path) -> (usize, Vec<String>) {
+    let mut checked = 0usize;
+    let mut errors = Vec::new();
+
+    let baseline = cwd.join(DEFAULT_BASELINE_PATH);
+    if baseline.is_file() {
+        checked += 1;
+        if let Err(err) = load_baseline_snapshot(&baseline) {
+            errors.push(err);
+        }
+    }
+
+    let approvals = approvals_path(cwd);
+    if approvals.is_file() {
+        checked += 1;
+        if let Err(err) = load_approvals_checked(cwd) {
+            errors.push(err);
+        }
+    }
+
+    let session_state = session_state_path(cwd);
+    if session_state.is_file() {
+        checked += 1;
+        if let Err(err) = load_session_store_checked(cwd) {
+            errors.push(err);
+        }
+    }
+
+    let shadow_log = shadow_log_path(cwd);
+    if shadow_log.is_file() {
+        checked += 1;
+        if let Err(err) = validate_shadow_log(cwd) {
+            errors.push(err);
+        }
+    }
+
+    (checked, errors)
 }
 
 fn check_guidance_hook_conflicts(cwd: &Path, ws: &LoadedWorkspaceLaws) -> Vec<String> {
