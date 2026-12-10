@@ -1,0 +1,213 @@
+# Lawgiver
+
+Lawgiver is a single-binary Rust CLI that evaluates Datalog (`.dl`) laws against source code, documentation, JSON registries, and Copilot CLI hook payloads.
+
+Lawgiver requires no database engine and no background daemon. It extracts facts in parallel across CPU cores, caches per-file facts as flat BLAKE3-addressed binary files in `~/.lawgiver/cache`, and evaluates laws with a stratified semi-naive Datalog engine.
+
+## Quick Start
+
+Lawgiver ships with no built-in laws enabled. It evaluates only the `.dl` files you place in `~/.lawgiver/laws/` (personal) and `<repo>/.lawgiver/laws/` (repository). Copyable starter laws live in `examples/`.
+
+### 1. Build and install
+
+Build and install `lawgiver.exe` onto your `PATH`, then verify extractors, laws, and cache access:
+
+```powershell
+.\build-install.cmd
+lawgiver -V
+lawgiver doctor
+```
+
+Run the workspace test suite with:
+
+```powershell
+.\test.cmd
+```
+
+### 2. Use with Copilot CLI hooks
+
+Copy the starter hook laws into your personal `~/.lawgiver/laws/` directory:
+
+```powershell
+New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
+Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
+```
+
+Save this file to `~/.copilot/hooks/lawgiver.json` to guard every repository, or to `.github/hooks/lawgiver.json` for one repository:
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "bash": "lawgiver hook",
+        "powershell": "lawgiver hook",
+        "matcher": "bash|powershell|edit|create"
+      }
+    ]
+  }
+}
+```
+
+Test a blocked call and an allowed call in Copilot host mode (the default `-f copilot` output):
+
+```powershell
+'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook
+# {"permissionDecision":"deny","permissionDecisionReason":"[hooks/no-force-push] Force push commands are blocked by hook policy. Fix: Push without --force or -f, or confirm with the operator first.","additionalContext":"Push without --force or -f, or confirm with the operator first."}
+
+'{"toolName":"powershell","toolArgs":{"command":"git status"}}' | lawgiver hook
+# {"permissionDecision":"allow"}
+```
+
+For sub-millisecond warm latency and `PermissionRequest` support inside Copilot CLI without per-call process spawn overhead, install the thin Copilot CLI SDK extension from `integrations/copilot-extension/`:
+
+```powershell
+.\integrations\copilot-extension\install.cmd
+```
+
+The extension keeps `lawgiver hook -S` warm across tool bursts, auto-closes the child after 30 seconds of inactivity so edited `.dl` laws reload and binaries stay unlocked on Windows, forwards both `PreToolUse` and `PermissionRequest` events, and fails closed if the stream stops. All policy rules still live in your `.dl` laws under `~/.lawgiver/laws/` and `<repo>/.lawgiver/laws/`.
+
+Pass `-f json` when a script wants full finding details and exit code `2` on block, or `-i <file>` to test a saved payload:
+
+```powershell
+'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook -f json
+lawgiver hook -i payload.json -f json
+```
+
+To enforce a personal hook law across all repositories that no repository config can disable, add a `.dl` file with `@locked true` under `~/.lawgiver/laws/`:
+
+```prolog
+@law user/no-co-authored-by
+@severity error
+@message "Do not add Co-authored-by trailers to commit commands."
+@fix "Remove the Co-authored-by trailer from the commit message."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    contains_ci(Cmd, "co-authored-by:").
+```
+
+### 3. Enforce laws on a repository
+
+Copy any starter `.dl` files from `examples/` into `<repo>/.lawgiver/laws/`, then run `lawgiver enforce`:
+
+```powershell
+New-Item -ItemType Directory -Force .lawgiver\laws | Out-Null
+Copy-Item examples\correctness.dl, examples\docs.dl .lawgiver\laws\
+lawgiver enforce
+```
+
+Common enforcement modes:
+
+```powershell
+# Target another repository
+lawgiver -C C:\repos\my-app enforce
+
+# Run one law against one directory
+lawgiver enforce -l correctness/no-lint-suppression crates/lawgiver-core
+
+# CI mode: skip personal laws (-U), hide info findings (-q), or emit SARIF
+lawgiver enforce -U -q
+lawgiver enforce -U -f sarif > results.sarif
+
+# Run optional *.test.toml unit tests and precision/recall suites
+lawgiver test examples
+
+# Profile slow stages and laws (-z = top 5 slowest, -Z = all laws, -N = bypass cache)
+lawgiver enforce -z
+lawgiver enforce -Z -N
+
+# Opt into repository-defined external extractors in lawgiver.toml
+lawgiver enforce -X
+```
+
+Exit codes for `enforce`: `0` when clean, `1` when any `error`-severity law fires, `2` on invalid flags, bad syntax, or runtime error.
+
+### 4. Configure a repository
+
+Add `lawgiver.toml` at the repository root (or `.lawgiver/lawgiver.toml`):
+
+```toml
+exclude = ["target/**", "crates/lawgiver-cli/tests/**"]
+
+[laws."core/max-file-lines"]
+enabled = true
+severity = "warning"
+```
+
+Add repository-specific Datalog laws under `.lawgiver/laws/*.dl`:
+
+```prolog
+@law repo/no-todo-macro
+@severity error
+@message "Remove todo!() before shipping."
+@fix "Implement the branch or return an explicit error."
+@lang rust
+
+violation(File, Line, Col, Macro) :-
+    rust_macro_call(File, Line, Col, Macro, false),
+    Macro == "todo".
+```
+
+### 5. Inspect laws, flags, and cache
+
+Every public switch uses one hyphen and one letter (long flags like `--law` fail with exit code `2`):
+
+```powershell
+lawgiver laws           # List active personal and repo laws, lock status, AST hashes, and dedup events
+lawgiver test           # Run optional *.test.toml unit tests and precision/recall suites
+lawgiver schema -s      # List every command in JSON
+lawgiver schema -r      # List all 38 relations and the extractor capability matrix in JSON
+lawgiver schema enforce # List every switch for enforce in JSON
+lawgiver cache          # Show cached repo buckets and backlink status under ~/.lawgiver/cache
+lawgiver clean -n       # Dry-run prune of deleted repos and cache entries older than 30 days
+lawgiver clean -a 14    # Prune deleted repos and cache entries older than 14 days
+lawgiver doctor         # Verify extractors, workspace laws, config files, and cache writability
+```
+
+## Example Law Files (`examples/`)
+
+Every starter law in `examples/` ships as pure `.dl` policy paired with a sibling `*.test.toml` unit test suite (56 starter laws and 127 unit and false-positive cases verified by `lawgiver test examples`). See [docs/LAW-AUTHORING.md](docs/LAW-AUTHORING.md) for minimal unit tests and optional precision/recall suites:
+
+| File | Pillar | Examples |
+|---|---|---|
+| `examples/architecture.dl` | Boundaries and ownership | Circular imports, shared-layer runtime built-ins, host globals, glob re-exports, single-owner writes and schemas |
+| `examples/correctness.dl` | Code hygiene and shape | Lint suppressions, parameter and function-body limits, redundant unit returns, bare `JSON.parse`, production `.unwrap()` |
+| `examples/dead-code.dl` | Reachability and unused code | Unused exported symbols, unused internal modules, unused private functions, unreachable call subgraphs |
+| `examples/performance.dl` | Hot paths and async latency | Sequential `await` in loops, regex compilation in loops, blocking I/O in loops and async functions, deep loop nesting, namespace star imports |
+| `examples/security.dl` | Trust boundaries and secrets | `unsafe` boundaries, dynamic `eval`, process spawning, raw network egress, env reads, hardcoded secrets, JSX inner-HTML sinks |
+| `examples/testing.dl` | Test and oracle discipline | Ignored and focused tests, test sleeps, `networkidle` waits, oracle model independence, `golden_paths.json` registry integrity |
+| `examples/hooks.dl` | Agent and CLI runtime guardrails | Force push, destructive `rm`, `--no-verify`, `Co-authored-by` trailers, protected guard edits, secret exfiltration, marker-gated wrapper VCS checks |
+| `examples/docs.dl` | Prose and documentation quality | Emojis, marketing cliches, em-dashes, semicolons, `TODO` and `TBD` placeholders |
+
+## Language Guides
+
+| Language / Domain | Guide | Extractor | Extensions | Key Capabilities |
+|---|---|---|---|---|
+| Rust | [docs/languages/rust.md](docs/languages/rust.md) | `rust-syn` | `.rs` | Full 18/18 code relations plus `rust_unsafe`, `rust_glob_export`, `rust_unit_return`, `rust_macro_call`, `rust_struct_def`, `rust_const` |
+| TypeScript & JavaScript | [docs/languages/typescript.md](docs/languages/typescript.md) | `ts-oxc` | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | 16/18 code relations, relative import cycles, `await_in_loop`, `ts_jsx_attr`, `ts_global_access` |
+| C | [docs/languages/c.md](docs/languages/c.md) | `c-ts` (+ `cpp-ts` for `.h`) | `.c`, `.h` | 17/18 code relations, `#include` cycles, `NOLINT` and `#pragma` suppressions, `DISABLED_*` tests |
+| C++ | [docs/languages/cpp.md](docs/languages/cpp.md) | `cpp-ts` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` | Full 18/18 code relations, C++20 `co_await` in loops, shared `.h` dual-tagging, GoogleTest/Catch2 tests |
+| C# | [docs/languages/csharp.md](docs/languages/csharp.md) | `csharp-ts` | `.cs` | Full 18/18 code relations, `async`/`await` in loops, xUnit/NUnit/MSTest skips, `#pragma` and `[SuppressMessage]` |
+| Scala | [docs/languages/scala.md](docs/languages/scala.md) | `scala-ts` | `.scala`, `.sc` | 17/18 code relations, ScalaTest/MUnit `test`/`ignore`, `@nowarn` suppressions, wildcard import checks |
+| Markdown, Text & JSON | [docs/languages/text-and-json.md](docs/languages/text-and-json.md) | `text-markdown`, `json-manifest` | `.md`, `.mdx`, `.txt`, `.rst`, `.json` | Code-fence-aware `text_line` prose checks, recursive `json_value`, `json_parse_error`, `repo_file` drift locks |
+
+## Agent CLI Guides
+
+| Agent CLI | Guide | Integration | Supported Events & Features |
+|---|---|---|---|
+| GitHub Copilot CLI | [docs/agents/copilot-cli.md](docs/agents/copilot-cli.md) | `lawgiver hook` or [`integrations/copilot-extension/`](integrations/copilot-extension/) (`lawgiver hook -S`) | `PreToolUse`, `PermissionRequest`, `additionalContext`, `hook_target_dir`, `ancestor_has`, 0.21 ms warm stream latency |
+| Claude Code | [docs/agents/claude-code.md](docs/agents/claude-code.md) | `lawgiver hook -f claude` in `settings.json` | `PreToolUse`, `PermissionRequest`, `hookSpecificOutput`, non-bypassing `{}` allow, `@locked true` personal guardrails |
+| OpenAI Codex CLI | [docs/agents/codex-cli.md](docs/agents/codex-cli.md) | `lawgiver hook -f codex` in `hooks.json` or `config.toml` | `PreToolUse`, `PermissionRequest`, `hookSpecificOutput`, `command_windows`, shared `~/.lawgiver/laws/` policies |
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- [docs/FACT-SCHEMA.md](docs/FACT-SCHEMA.md)
+- [docs/LAW-AUTHORING.md](docs/LAW-AUTHORING.md)
+- [docs/AGENT-CONTRACT.md](docs/AGENT-CONTRACT.md)
+- [docs/EXTENDING-LANGUAGES.md](docs/EXTENDING-LANGUAGES.md)

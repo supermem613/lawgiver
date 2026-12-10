@@ -1,0 +1,94 @@
+laws = ["dead-code.dl"]
+
+[[case]]
+name = "flags only unused export and ignores referenced export"
+law = "dead-code/unused-exported-symbol"
+expect_lines = [2]
+[case.files]
+"src/util.ts" = "export function used() { return 1; }\nexport function orphan() { return 2; }\n"
+"src/main.ts" = "import { used } from './util'; export const x = used();\n"
+
+[[case]]
+name = "allows exports from index barrel entrypoint"
+law = "dead-code/unused-exported-symbol"
+file = "src/index.ts"
+code = "export function publicApi() { return 1; }\n"
+expect = "pass"
+
+[[case]]
+name = "allows exports from test files"
+law = "dead-code/unused-exported-symbol"
+file = "src/util.test.ts"
+code = "export function testHelper() { return 1; }\n"
+expect = "pass"
+
+[[case]]
+name = "flags internal module whose exports are never imported anywhere"
+law = "dead-code/unused-internal-module"
+expect_lines = [1]
+[case.files]
+"src/dead.ts" = "export const orphan = 1;\n"
+"src/main.ts" = "export const app = 2;\n"
+
+[[case]]
+name = "allows internal module imported by another file"
+law = "dead-code/unused-internal-module"
+expect = "pass"
+[case.files]
+"src/util.ts" = "export const shared = 1;\n"
+"src/main.ts" = "import { shared } from './util'; export const app = shared;\n"
+
+[[case]]
+name = "allows index and test modules without external importers"
+law = "dead-code/unused-internal-module"
+file = "src/helper.spec.ts"
+code = "export const fixture = 1;\n"
+expect = "pass"
+
+[[case]]
+name = "flags unused private function on exact line and ignores called helper"
+law = "dead-code/unused-private-fn"
+file = "src/lib.rs"
+code = """
+pub fn entry() { used_helper(); }
+fn used_helper() {}
+fn unused_helper() {}
+"""
+expect_lines = [3]
+
+[[case]]
+name = "allows main and test functions without explicit callers"
+law = "dead-code/unused-private-fn"
+file = "src/main.rs"
+code = """
+fn main() {}
+#[test]
+fn checks_ok() {}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags unreachable dead cycle while sparing transitive chain from pub fn"
+law = "dead-code/unreachable-helper"
+file = "src/lib.rs"
+code = """
+pub fn api() { step_one(); }
+fn step_one() { step_two(); }
+fn step_two() {}
+fn dead_a() { dead_b(); }
+fn dead_b() { dead_a(); }
+"""
+expect_lines = [4, 5]
+
+[[case]]
+name = "allows private helpers reached from main or #[test]"
+law = "dead-code/unreachable-helper"
+file = "src/main.rs"
+code = """
+fn main() { boot(); }
+fn boot() {}
+#[test]
+fn t() { fixture(); }
+fn fixture() {}
+"""
+expect = "pass"

@@ -1,0 +1,113 @@
+# Fact Schema
+
+Extractors emit tuples into a typed relational schema defined in `crates/lawgiver-core/src/facts.rs` (`RELATION_CATALOG`). Datalog laws query these relations without coupling to a specific parser.
+
+Run `lawgiver schema -r` to inspect the live JSON catalog of domains, built-in extractors, relations, `supportedBy` lists, and `missingIn` gaps.
+
+## Dimensions (Domains)
+
+Lawgiver organizes extractors and relations across five domains:
+
+| Domain | Scope | Built-in Producers |
+|---|---|---|
+| `workspace` | Repository file inventory and import graph | `engine`, all file extractors |
+| `code` | Source-code AST, call-graph, comment, and normalized test or suppression facts | `rust-syn`, `ts-oxc`, `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` |
+| `text` | Prose and heading lines from Markdown and plain-text documents | `text-markdown` |
+| `data` | Structured configuration and manifest data | `json-manifest` |
+| `hook` | Runtime agent and CLI hook tool-call payloads | `hook-copilot` |
+
+## Relation Scopes and Kinds
+
+Every cataloged relation carries a **scope** and a **kind**:
+
+- `global`: Emitted by the engine (`repo_file`, `import_cycle`, `scc`) or by every file extractor (`file`, `line_count`).
+- `cross_language`: Shared across extractors in the same domain (`def`, `call`, `suppression`, `text_line`, `hook_event`). Any extractor in that domain that omits a `cross_language` relation appears under `missingIn` in `lawgiver schema -r`.
+- `language_specific`: Namespaced to one language or format (`rust_*`, `ts_*`, `json_*`).
+- `primitive`: Direct structural or syntax facts with no policy or framework classification.
+- `normalized`: Derived cross-language convenience relations (`test_fn`, `suppression`, `ignored_test`) mapped from language-specific syntax.
+
+## Value Types
+
+Every tuple element has one of three types:
+
+- **String (`str`)**: Interned into `StringInterner` as a 32-bit `SymbolId` for fast equality joins.
+- **Integer (`int`)**: Signed 64-bit integer (`i64`) used for line numbers, columns, counts, and SCC IDs.
+- **Boolean (`bool`)**: `true` or `false` used for test flags and binary attributes.
+
+## Built-in Extractor Capability Matrix
+
+| Extractor | Domain | Language | Extensions | Gaps in Domain (`missingIn`) |
+|---|---|---|---|---|
+| `rust-syn` | `code` | `rust` | `.rs` | None |
+| `ts-oxc` | `code` | `ts` | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | `attr`, `test_fn` |
+| `c-ts` | `code` | `c` | `.c` | `await_in_loop` |
+| `cpp-ts` | `code` | `cpp` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` (`.h` matches both `c` and `cpp`) | None |
+| `csharp-ts` | `code` | `csharp` | `.cs` | None |
+| `scala-ts` | `code` | `scala` | `.scala`, `.sc` | `await_in_loop` |
+| `text-markdown` | `text` | `text` | `.md`, `.mdx`, `.txt`, `.rst` | None |
+| `json-manifest` | `data` | `json` | `.json` | None |
+| `hook-copilot` | `hook` | `hook` | stdin / `-i` JSON payload | None |
+
+`cpp-ts` parses `.h` headers with the C++ Tree-sitter grammar and emits both `file(Path, "cpp")` and `file(Path, "c")`. This lets `@lang c` laws and `@lang cpp` laws both inspect `.h` files while parsing each header once.
+
+External extractors configured in `lawgiver.toml` can also declare `domain` (default `code`) and `emits = [...]` so custom languages (such as Python, Go, or Java) participate in capability reporting.
+
+## Global Workspace Relations
+
+| Relation | Columns | Kind | Producer | Description |
+|---|---|---|---|---|
+| `file(File, Lang)` | `str, str` | `primitive` | All file extractors | Every scanned file with normalized `/` path and language tag |
+| `line_count(File, Lines)` | `str, int` | `primitive` | All file extractors | Total line count for file-size laws |
+| `repo_file(RelPath)` | `str` | `primitive` | `engine` | Normalized `/` relative path for every live non-ignored file in the workspace |
+| `import_cycle(FileA, FileB)` | `str, str` | `primitive` | `engine` | Computed by Tarjan SCC when two files participate in a dependency cycle |
+| `scc(File, ComponentId)` | `str, int` | `primitive` | `engine` | Strongly connected component assignment for `import` edges |
+
+## Cross-Language Code Relations
+
+| Relation | Columns | Kind | Supported By | Missing In | Description |
+|---|---|---|---|---|---|
+| `def(File, Line, Col, Name)` | `str, int, int, str` | `primitive` | All 6 `code` extractors | None | Top-level or nested function, method, or symbol definition |
+| `call(File, Line, Col, Callee, InTest)` | `str, int, int, str, bool` | `primitive` | All 6 `code` extractors | None | Function or qualified call expression (`InTest` marks test context) |
+| `method_call(File, Line, Col, Method, Receiver, InTest)` | `str, int, int, str, str, bool` | `primitive` | All 6 `code` extractors | None | Receiver method call (for example `unwrap`, `expect`, `handle`) |
+| `call_edge(Caller, Callee)` | `str, str` | `primitive` | All 6 `code` extractors | None | Intra-procedural call graph edge for reachability queries |
+| `import(File, Spec)` | `str, str` | `primitive` | All 6 `code` extractors | None | Module, crate, `#include`, `using`, or package import path |
+| `import_symbol(File, Spec, Symbol)` | `str, str, str` | `primitive` | All 6 `code` extractors | None | Imported symbol name (`*` for namespace, glob, or header imports) |
+| `export(File, Line, Col, Name, Kind)` | `str, int, int, str, str` | `primitive` | All 6 `code` extractors | None | Publicly exported symbol (`fn`, `type`, `const`, `default`, or `reexport`) |
+| `fn_meta(File, Line, Col, Name, IsAsync, IsExported, ParamCount, BodyLines)` | `str, int, int, str, bool, bool, int, int` | `primitive` | All 6 `code` extractors | None | Function metadata: async flag, export visibility, parameter count, and body line span |
+| `loop_stmt(File, Line, Col, Depth, Kind)` | `str, int, int, int, str` | `primitive` | All 6 `code` extractors | None | Loop statement (`for`, `while`, `loop`, `do_while`, `foreach`) with 1-based nesting depth |
+| `loop_call(File, Line, Col, Callee, Depth, InTest)` | `str, int, int, str, int, bool` | `primitive` | All 6 `code` extractors | None | Function or method call inside a loop at nesting depth >= 1 |
+| `await_in_loop(File, Line, Col, Depth)` | `str, int, int, int` | `primitive` | `rust-syn`, `ts-oxc`, `cpp-ts`, `csharp-ts` | `c-ts`, `scala-ts` | Sequential `await` or `co_await` expression inside a loop |
+| `attr(File, Line, Col, Name, Args)` | `str, int, int, str, str` | `primitive` | `rust-syn`, `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` | `ts-oxc` | Language attribute, annotation, or decorator |
+| `comment(File, Line, Col, Text)` | `str, int, int, str` | `primitive` | All 6 `code` extractors | None | Line or block comment text |
+| `string_lit(File, Line, Col, Value)` | `str, int, int, str` | `primitive` | All 6 `code` extractors | None | String literal value |
+| `test_fn(File, Line, Col, Name)` | `str, int, int, str` | `normalized` | `rust-syn`, `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` | `ts-oxc` | Test function or test case registration |
+| `suppression(File, Line, Col, Text)` | `str, int, int, str` | `normalized` | All 6 `code` extractors | None | Lint suppression (`#[allow(...)]`, `eslint-disable`, `NOLINT`, `#pragma warning disable`, `@nowarn`) |
+| `ignored_test(File, Line, Col, Name)` | `str, int, int, str` | `normalized` | All 6 `code` extractors | None | Skipped or ignored test (`#[ignore]`, `it.skip`, `DISABLED_*`, `[Fact(Skip=...)]`, `ignore(...)`) |
+
+## Cross-Language Text and Hook Relations
+
+| Relation | Domain | Columns | Kind | Supported By | Description |
+|---|---|---|---|---|---|
+| `text_line(File, Line, Kind, Text)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Neutral `heading` or `prose` line outside code fences with inline code stripped |
+| `hook_event(EventName, ToolName)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Copilot CLI hook event name and target tool |
+| `hook_command(ToolName, Command)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Shell or process command string inside a hook payload |
+| `hook_path(ToolName, Path)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Normalized file path targeted by a hook payload |
+| `hook_arg(ToolName, Key, Value)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Flattened `tool_input` key/value argument |
+| `hook_target_dir(ToolName, Dir)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Resolved target directory derived from tool `cwd`, `workingDirectory`, `possiblePaths`, or shell `cd`/`-C` segments |
+
+## Language-Specific Relations
+
+Language-specific extractors emit prefixed relations when a law needs syntax or format structure that does not generalize across languages:
+
+| Relation | Domain | Language | Columns | Description |
+|---|---|---|---|---|
+| `json_value(File, KeyPath, Value)` | `data` | `json` | `str, str, str` | Flattened recursive key path (`a.b`, `items[].field`) and primitive value from any JSON file |
+| `json_parse_error(File, Error)` | `data` | `json` | `str, str` | JSON syntax error reported when a `.json` file fails to parse |
+| `rust_unsafe(File, Line, Col, Kind)` | `code` | `rust` | `str, int, int, str` | Rust `unsafe` block, function, trait, or impl item |
+| `rust_glob_export(File, Line, Col, Path)` | `code` | `rust` | `str, int, int, str` | Rust `pub use ...::*` glob re-export |
+| `rust_unit_return(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust function with an explicit unit (`-> ()`) return type |
+| `rust_macro_call(File, Line, Col, Macro, InTest)` | `code` | `rust` | `str, int, int, str, bool` | Rust macro invocation (`println!`, `todo!`, etc.) |
+| `rust_struct_def(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust `struct` item definition |
+| `rust_const(File, Line, Col, Name, Type, InTest)` | `code` | `rust` | `str, int, int, str, str, bool` | Rust `const` or `static` declaration with normalized type string |
+| `ts_jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | JSX element attribute name and value |
+| `ts_global_access(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Access to browser or Node global object (`window.*`, `document.*`, `process.env`) |

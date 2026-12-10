@@ -1,0 +1,55 @@
+laws = ["../laws/lawgiver.dl"]
+
+[[case]]
+name = "flags hardcoded string slice wordlist in extractor"
+law = "lawgiver/no-policy-wordlists-in-extractors"
+file = "crates/lawgiver-extract/src/rust.rs"
+code = 'const BANNED: &[&str] = &["unwrap"];'
+expect_lines = [1]
+
+[[case]]
+name = "allows numeric constant in extractor"
+law = "lawgiver/no-policy-wordlists-in-extractors"
+file = "crates/lawgiver-extract/src/rust.rs"
+code = "const MAX_DEPTH: usize = 64;"
+expect = "pass"
+
+[[case]]
+name = "flags regex import in extractor"
+law = "lawgiver/no-regex-in-extractors"
+file = "crates/lawgiver-extract/src/text.rs"
+code = """
+use regex::Regex;
+pub fn parse() {}
+"""
+expect_count = 1
+
+[[case]]
+name = "allows core fact import in extractor"
+law = "lawgiver/no-regex-in-extractors"
+file = "crates/lawgiver-extract/src/text.rs"
+code = """
+use lawgiver_core::facts::RawFact;
+pub fn parse() {}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags datalog crate import in extractor"
+law = "lawgiver/no-law-coupling-in-extractors"
+file = "crates/lawgiver-extract/src/rust.rs"
+code = """
+use lawgiver_datalog::ast::LawProgram;
+pub fn parse() {}
+"""
+expect_count = 1
+
+[[case]]
+name = "allows lawgiver_core import in extractor"
+law = "lawgiver/no-law-coupling-in-extractors"
+file = "crates/lawgiver-extract/src/rust.rs"
+code = """
+use lawgiver_core::facts::RawFact;
+pub fn parse() {}
+"""
+expect = "pass"

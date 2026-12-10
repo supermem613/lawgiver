@@ -1,0 +1,149 @@
+laws = ["testing.dl"]
+
+[[case]]
+name = "flags ignored rust test on exact line"
+law = "testing/no-ignored-tests"
+file = "src/lib.rs"
+code = """
+#[test]
+fn active() {}
+#[test]
+#[ignore]
+fn skipped() {}
+"""
+expect_lines = [4]
+
+[[case]]
+name = "flags TypeScript test.skip on exact line"
+law = "testing/no-ignored-tests"
+file = "src/app.test.ts"
+code = """
+test("runs", () => {});
+test.skip("broken", () => {});
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows active tests without skip or ignore"
+law = "testing/no-ignored-tests"
+file = "src/lib.rs"
+code = "#[test]\nfn active() { assert_eq!(1, 1); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags focused it.only test on exact line"
+law = "testing/no-focused-tests"
+file = "src/app.test.ts"
+code = """
+describe("suite", () => {
+  it.only("focused", () => {});
+});
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows regular describe and it tests"
+law = "testing/no-focused-tests"
+file = "src/app.test.ts"
+code = 'describe("suite", () => { it("ok", () => {}); });'
+expect = "pass"
+
+[[case]]
+name = "flags test sleep on exact line and allows sleep in production code"
+law = "testing/no-test-sleep"
+file = "src/worker.rs"
+code = """
+pub fn backoff() {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+}
+
+#[test]
+fn flaky() {
+    std::thread::sleep(std::time::Duration::from_millis(10));
+}
+"""
+expect_lines = [7]
+
+[[case]]
+name = "allows test without sleep"
+law = "testing/no-test-sleep"
+file = "src/worker.rs"
+code = "#[test]\nfn fast() { assert_eq!(1, 1); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags networkidle in e2e spec on exact line"
+law = "testing/no-networkidle-wait"
+file = "e2e/login.spec.ts"
+code = """
+export async function check(page: any) {
+  await page.waitForLoadState("load");
+  await page.waitForLoadState("networkidle");
+}
+"""
+expect_lines = [3]
+
+[[case]]
+name = "allows networkidle string inside non-test production source"
+law = "testing/no-networkidle-wait"
+file = "src/browser.ts"
+code = 'export const STATES = ["load", "networkidle"];'
+expect = "pass"
+
+[[case]]
+name = "flags oracle model importing production src module"
+law = "testing/oracle-model-independence"
+file = "oracles/calc.oracle.ts"
+code = "import { calc } from '../src/calc'; export const run = calc;\n"
+expect_lines = [1]
+
+[[case]]
+name = "allows oracle model importing peer oracle helper"
+law = "testing/oracle-model-independence"
+file = "oracles/calc.oracle.ts"
+code = "import { helper } from './helper'; export const run = helper;\n"
+expect = "pass"
+
+[[case]]
+name = "flags malformed golden_paths.json"
+law = "testing/golden-registry-valid-json"
+file = "golden_paths.json"
+code = "{ invalid json"
+expect_lines = [1]
+
+[[case]]
+name = "allows valid golden_paths.json"
+law = "testing/golden-registry-valid-json"
+file = "golden_paths.json"
+code = '{"guard_paths": ["golden_paths.json"]}'
+expect = "pass"
+
+[[case]]
+name = "flags missing file referenced by golden_paths.json"
+law = "testing/golden-registry-no-missing-files"
+expect = "fail"
+expect_contains = "src/missing.rs"
+[case.files]
+"golden_paths.json" = '{"core_paths": ["src/missing.rs"]}'
+
+[[case]]
+name = "allows golden_paths.json when all referenced files exist"
+law = "testing/golden-registry-no-missing-files"
+expect = "pass"
+[case.files]
+"golden_paths.json" = '{"core_paths": ["src/app.rs"]}'
+"src/app.rs" = "pub fn main() {}\n"
+
+[[case]]
+name = "flags golden_paths.json missing self-guard entry"
+law = "testing/golden-registry-self-guarded"
+file = "golden_paths.json"
+code = '{"guard_paths": ["src/guards.rs"]}'
+expect_lines = [1]
+
+[[case]]
+name = "allows golden_paths.json listing itself in guard_paths"
+law = "testing/golden-registry-self-guarded"
+file = "golden_paths.json"
+code = '{"guard_paths": ["golden_paths.json"]}'
+expect = "pass"

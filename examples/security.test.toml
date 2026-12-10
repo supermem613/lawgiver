@@ -1,0 +1,169 @@
+laws = ["security.dl"]
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "flags unsafe blocks on exact lines outside FFI boundaries"
+law = "security/no-unsafe-code"
+file = "src/engine.rs"
+code = """
+pub fn safe_entry() -> usize { 1 }
+pub fn bad() {
+    unsafe { std::hint::unreachable_unchecked(); }
+}
+"""
+expect_lines = [3]
+
+[[case]]
+name = "allows unsafe inside ffi boundary module"
+law = "security/no-unsafe-code"
+file = "src/ffi/win32.rs"
+code = "pub fn ok() { unsafe { std::hint::unreachable_unchecked(); } }\n"
+expect = "pass"
+
+[[case]]
+name = "allows unsafe inside windows platform module"
+law = "security/no-unsafe-code"
+file = "src/platform/windows.rs"
+code = "pub fn ok() { unsafe { std::hint::unreachable_unchecked(); } }\n"
+expect = "pass"
+
+[[case]]
+name = "flags eval and window.eval on exact lines without false positives on evaluate"
+law = "security/no-dynamic-eval"
+file = "src/calc.ts"
+code = """
+export function evaluate(expr: string) { return expr.length; }
+export function run(s: string) {
+  const a = evaluate(s);
+  const b = eval(s);
+  const c = window.eval(s);
+  return a + b + c;
+}
+"""
+expect_lines = [4, 5]
+
+[[case]]
+name = "allows eval inside test files"
+law = "security/no-dynamic-eval"
+file = "src/calc.test.ts"
+code = "export function testEval() { return eval('1 + 1'); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags direct Command::new on exact line outside process runner"
+law = "security/no-process-spawn"
+file = "src/app.rs"
+code = """
+use std::process::Command;
+pub fn run() {
+    let _ = Command::new("sh");
+}
+"""
+expect_lines = [3]
+
+[[case]]
+name = "allows Command::new inside process runner and external.rs"
+law = "security/no-process-spawn"
+file = "src/process_runner.rs"
+code = "pub fn run() { let _ = std::process::Command::new(\"sh\"); }\n"
+expect = "pass"
+
+[[case]]
+name = "allows Command::new inside rust test functions"
+law = "security/no-process-spawn"
+file = "src/app.rs"
+code = """
+#[test]
+fn spawns_in_test() {
+    let _ = std::process::Command::new("sh");
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags direct fetch and axios outside transport boundaries"
+law = "security/no-raw-egress"
+file = "src/ui.ts"
+code = """
+export async function load(url: string) {
+  const a = await fetch(url);
+  const b = await axios(url);
+  return [a, b];
+}
+"""
+expect_lines = [2, 3]
+
+[[case]]
+name = "allows fetch inside approved transport module"
+law = "security/no-raw-egress"
+file = "src/transport/client.ts"
+code = "export async function load(url: string) { return fetch(url); }\n"
+expect = "pass"
+
+[[case]]
+name = "allows fetch inside test files"
+law = "security/no-raw-egress"
+file = "src/ui.spec.ts"
+code = "export async function load() { return fetch('https://example.test'); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags env::var outside config boundaries on exact line"
+law = "security/no-env-config-read"
+file = "src/service.rs"
+code = """
+pub fn mode() -> String {
+    std::env::var("MODE").unwrap_or_default()
+}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows env::var inside config module and loader.rs"
+law = "security/no-env-config-read"
+file = "src/config/mod.rs"
+code = "pub fn mode() -> String { std::env::var(\"MODE\").unwrap_or_default() }\n"
+expect = "pass"
+
+[[case]]
+name = "flags hardcoded github token, aws key, and private key header on exact lines"
+law = "security/no-hardcoded-secret-prefix"
+file = "src/auth.ts"
+code = """
+export const envName = "GITHUB_TOKEN";
+export const shortPrefix = "ghp_short";
+export const gh = "ghp_1234567890abcdef123456";
+export const aws = "AKIAIOSFODNN7EXAMPLE";
+export const pem = "-----BEGIN OPENSSH PRIVATE KEY-----";
+"""
+expect_lines = [3, 4, 5]
+
+[[case]]
+name = "allows dummy secret prefixes inside test fixtures"
+law = "security/no-hardcoded-secret-prefix"
+file = "src/auth.test.ts"
+code = 'export const fixture = "ghp_1234567890abcdef123456";'
+expect = "pass"
+
+[[case]]
+name = "flags dangerouslySetInnerHTML on exact line outside sanitizer"
+law = "security/no-dangerous-inner-html"
+file = "src/Card.tsx"
+code = """
+export function Card(h: string) {
+  return (
+    <section>
+      <div dangerouslySetInnerHTML={{ __html: h }} />
+    </section>
+  );
+}
+"""
+expect_lines = [4]
+
+[[case]]
+name = "allows dangerouslySetInnerHTML inside approved sanitizer component"
+law = "security/no-dangerous-inner-html"
+file = "src/sanitizer.tsx"
+code = "export function SafeHtml(h: string) { return <div dangerouslySetInnerHTML={{ __html: h }} />; }\n"
+expect = "pass"

@@ -1,0 +1,29 @@
+@law text/no-emoji-in-copy
+@severity warning
+@message "Emoji characters are not allowed in technical prose."
+@fix "Remove the emoji and state the meaning in plain text."
+@lang text
+
+violation(File, Line, 1, Text) :-
+    text_line(File, Line, _, Text),
+    matches(Text, "[\\x{1F300}-\\x{1FAFF}\\x{2600}-\\x{27BF}\\x{1F1E6}-\\x{1F1FF}]").
+
+@law text/no-llm-marketing-cliches
+@severity warning
+@message "Avoid marketing cliches in technical documentation."
+@fix "Replace the phrase with plain, concrete engineering language."
+@lang text
+
+violation(File, Line, 1, Text) :-
+    text_line(File, Line, _, Text),
+    matches(Text, "(?i)\\b(delve|tapestry|game-changer|revolutionize|supercharge|unlock the power|cutting-edge|next-gen|elevate your|empower your|reimagine|seamlessly)\\b").
+
+@law text/no-em-dash-in-prose
+@severity warning
+@message "Em-dash punctuation is not allowed in prose."
+@fix "Use a period, comma, colon, parentheses, or spaced hyphen instead."
+@lang text
+
+violation(File, Line, 1, Text) :-
+    text_line(File, Line, _, Text),
+    matches(Text, "\\x{2014}").

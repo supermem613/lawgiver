@@ -1,0 +1,11 @@
+# Dogfood guardrail configuration for the lawgiver repository itself.
+# Active repo laws live in .lawgiver/laws/*.dl.
+exclude = ["target/**", ".git/**", "crates/lawgiver-cli/tests/**"]
+
+[laws."core/max-file-lines"]
+enabled = true
+severity = "warning"
+
+[laws."text/no-llm-marketing-cliches"]
+enabled = true
+severity = "warning"

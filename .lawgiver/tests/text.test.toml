@@ -1,0 +1,47 @@
+laws = ["../laws/text.dl"]
+
+[[case]]
+name = "flags emoji in prose"
+law = "text/no-emoji-in-copy"
+file = "docs/guide.md"
+code = "Ship fast \U0001F680 today."
+expect_lines = [1]
+
+[[case]]
+name = "allows plain text prose"
+law = "text/no-emoji-in-copy"
+file = "docs/guide.md"
+code = "Ship reliable code today."
+expect = "pass"
+
+[[case]]
+name = "flags marketing cliches on exact lines"
+law = "text/no-llm-marketing-cliches"
+file = "docs/guide.md"
+code = """
+Plain opening line.
+Let us delve into this game-changer.
+Plain closing line.
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows concrete technical prose"
+law = "text/no-llm-marketing-cliches"
+file = "docs/guide.md"
+code = "This design reduces allocation overhead."
+expect = "pass"
+
+[[case]]
+name = "flags em-dash in prose"
+law = "text/no-em-dash-in-prose"
+file = "docs/guide.md"
+code = "Fast \u2014 and deterministic."
+expect_lines = [1]
+
+[[case]]
+name = "allows clean punctuation"
+law = "text/no-em-dash-in-prose"
+file = "docs/guide.md"
+code = "Fast and deterministic."
+expect = "pass"

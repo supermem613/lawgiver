@@ -1,0 +1,91 @@
+@law hooks/no-force-push
+@severity error
+@message "Force push commands are blocked by hook policy."
+@fix "Push without --force or -f, or confirm with the operator first."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    matches(Cmd, "(?i)\\bgit\\s+push\\b.*\\s(--force\\b|-f\\b)").
+
+@law hooks/no-destructive-rm
+@severity error
+@message "Destructive recursive root deletion is blocked by hook policy."
+@fix "Target a specific narrow path instead of a drive root or home directory."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    matches(Cmd, "(?i)(rm\\s+-rf\\s+(/|~)|Remove-Item.*-Recurse.*-Force.*([A-Za-z]:\\\\|~))").
+
+@law hooks/no-bypass-verify
+@severity error
+@message "Bypassing verification hooks with --no-verify is blocked."
+@fix "Run without --no-verify and resolve the failing check."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    contains(Cmd, "--no-verify").
+
+@law hooks/no-coauthored-by-trailer
+@severity error
+@message "Co-authored-by commit trailers are forbidden by policy."
+@fix "Remove the Co-authored-by trailer from the commit message."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    contains_ci(Cmd, "co-authored-by:").
+
+@law hooks/no-protected-guard-edit
+@severity warning
+@message "Tool invocation targets a protected guard or law file."
+@fix "Confirm guard edits intentionally and re-verify all guard integrity checks."
+@lang hook
+@locked true
+
+violation(Path, 1, 1, Tool) :-
+    hook_path(Tool, Path),
+    matches(Path, "(golden_paths\\.json|golden_guards\\.rs|golden-guards\\.js|\\.lawgiver/laws/.*\\.dl)$").
+
+@law hooks/no-secret-exfiltration
+@severity error
+@message "Shell command attempts to send local secret or environment material over the network."
+@fix "Remove secret file reads and environment dumps from outbound HTTP commands."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    matches(Cmd, "(?i)\\b(curl|wget|Invoke-WebRequest)\\b"),
+    matches(Cmd, "(?i)(\\.env\\b|id_rsa|printenv|\\$env:)").
+
+@law hooks/no-raw-vcs-in-managed-repo
+@severity error
+@message "Direct git commands are blocked inside wrapper-managed repositories."
+@fix "Use the repository wrapper VCS CLI instead of invoking raw git."
+@context "This repository uses a wrapper VCS CLI (detected via .vcs-wrapper/meta.json). Retry using the wrapper CLI instead of raw git."
+@lang hook
+@locked true
+
+raw_vcs_call(Tool, Tool) :-
+    hook_event(_, Tool),
+    matches(Tool, "(?i)^(.*\\.)?git(\\.exe)?$").
+
+raw_vcs_call(Tool, Cmd) :-
+    hook_command(Tool, Cmd),
+    matches(Cmd, "(?i)(^|[;&|(){}\\n`]\\s*)git(\\.exe)?(\\s|$)").
+
+raw_vcs_call(Tool, ArgTool) :-
+    hook_arg(Tool, "tool", ArgTool),
+    matches(ArgTool, "(?i)^git(\\.exe)?$").
+
+violation("<hook>", 1, 1, Detail) :-
+    raw_vcs_call(Tool, Detail),
+    hook_target_dir(Tool, Dir),
+    ancestor_has(Dir, ".vcs-wrapper/meta.json").

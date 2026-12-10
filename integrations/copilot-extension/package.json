@@ -1,0 +1,10 @@
+{
+  "name": "lawgiver-copilot-extension",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Thin Copilot CLI SDK adapter that streams hook and permission events to a persistent `lawgiver hook -S` child process.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

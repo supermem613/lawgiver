@@ -1,0 +1,79 @@
+@law security/no-unsafe-code
+@severity error
+@message "Unsafe Rust code is disallowed outside approved FFI boundaries."
+@fix "Use safe Rust abstractions or isolate FFI inside an approved platform module."
+@lang rust
+
+violation(File, Line, Col, Kind) :-
+    rust_unsafe(File, Line, Col, Kind),
+    !contains(File, "ffi"),
+    !contains(File, "windows").
+
+@law security/no-dynamic-eval
+@severity error
+@message "Dynamic code evaluation via eval or Function constructor is forbidden."
+@fix "Replace dynamic evaluation with a safe parser or explicit dispatch table."
+@lang ts
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, false),
+    matches(Callee, "^(eval|Function|globalThis\\.eval|window\\.eval)$").
+
+@law security/no-process-spawn
+@severity error
+@message "Direct process spawning outside approved process runner boundaries."
+@fix "Route process execution through the canonical process runner module."
+@lang any
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, false),
+    matches(Callee, "(^|::|\\.)(Command::new|execSync|spawnSync|child_process\\.exec|system)$"),
+    !contains(File, "process"),
+    !contains(File, "external.rs").
+
+@law security/no-raw-egress
+@severity error
+@message "Direct network egress call outside approved transport boundaries."
+@fix "Route outbound requests through the approved transport client."
+@lang ts
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, false),
+    matches(Callee, "^(fetch|axios|http\\.(request|get)|https\\.(request|get)|globalThis\\.fetch|window\\.fetch)$"),
+    !contains(File, "egress"),
+    !contains(File, "transport").
+
+@law security/no-env-config-read
+@severity error
+@message "Direct environment variable read outside configuration boundaries."
+@fix "Pass configuration through typed config structs, CLI flags, or constructor parameters."
+@lang any
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, false),
+    matches(Callee, "(^|::)(env::var(_os)?|getenv)$"),
+    !contains(File, "config"),
+    !contains(File, "loader.rs").
+
+@law security/no-hardcoded-secret-prefix
+@severity error
+@message "Hardcoded credential or private key literal detected in source code."
+@fix "Remove the secret literal and load credentials through the secret store."
+@lang any
+
+violation(File, Line, Col, Val) :-
+    string_lit(File, Line, Col, Val),
+    matches(Val, "(ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)"),
+    !contains(File, ".test."),
+    !contains(File, ".spec.").
+
+@law security/no-dangerous-inner-html
+@severity error
+@message "JSX dangerouslySetInnerHTML creates a cross-site scripting sink."
+@fix "Render structured React elements or sanitize through a dedicated sanitizer component."
+@lang ts
+
+violation(File, Line, Col, Attr) :-
+    ts_jsx_attr(File, Line, Col, _, Attr, _),
+    Attr == "dangerouslySetInnerHTML",
+    !contains(File, "sanitizer").

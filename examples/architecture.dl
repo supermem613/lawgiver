@@ -1,0 +1,103 @@
+@law arch/no-import-cycles
+@severity warning
+@message "Circular import detected between modules."
+@fix "Break the cycle by extracting shared types into a lower-level module."
+@lang any
+
+violation(File, 1, 1, Peer) :-
+    import_cycle(File, Peer).
+
+@law arch/no-runtime-builtins-in-shared
+@severity error
+@message "Shared and UI layers must not import Node.js runtime built-in modules."
+@fix "Expose the required operation through a typed host bridge."
+@lang ts
+
+violation(File, 1, 1, Spec) :-
+    import(File, Spec),
+    matches(File, "(^|/)(common|shared|renderer)/"),
+    matches(Spec, "^(node:|fs$|path$|os$|child_process$|net$|http$|https$|crypto$)").
+
+@law arch/no-host-bridge-globals
+@severity error
+@message "Direct window.api or window.electronAPI access outside the bridge layer."
+@fix "Import the typed client adapter instead of touching host globals directly."
+@lang ts
+
+violation(File, Line, Col, Access) :-
+    ts_global_access(File, Line, Col, Access),
+    matches(Access, "^window\\.(api|electronAPI)$"),
+    !contains(File, "bridge"),
+    !contains(File, "preload").
+
+@law arch/no-bare-ipc-registration
+@severity error
+@message "Direct ipcMain.handle registration outside the canonical IPC bridge."
+@fix "Register IPC handlers through the canonical IPC bridge helper."
+@lang ts
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, false),
+    Callee == "ipcMain.handle",
+    !contains(File, "ipc"),
+    !contains(File, "bridge").
+
+@law arch/no-public-glob-reexports
+@severity error
+@message "Public wildcard glob re-export obscures the module API surface."
+@fix "Re-export explicit symbols instead of `pub use ...::*`."
+@lang rust
+
+violation(File, Line, Col, Target) :-
+    rust_glob_export(File, Line, Col, Target).
+
+@law arch/single-owner-state-write
+@severity error
+@message "Canonical state or config writes must stay inside their owner module."
+@fix "Route writes through the single canonical owner module."
+@lang rust
+
+reaches_writer(Caller, Target) :-
+    call_edge(Caller, Target),
+    matches(Target, "(^|::)(write_config|save_config|write_state|save_state)$").
+reaches_writer(Caller, Target) :-
+    reaches_writer(Mid, Target),
+    call_edge(Caller, Mid).
+
+violation(File, Line, Col, Name) :-
+    reaches_writer(Name, _),
+    def(File, Line, Col, Name),
+    !contains(File, "config"),
+    !contains(File, "state").
+
+@law arch/single-owner-schema-struct
+@severity error
+@message "Canonical schema struct defined outside its owner module."
+@fix "Import the canonical schema struct from the schema owner module."
+@lang rust
+
+violation(File, Line, Col, Name) :-
+    rust_struct_def(File, Line, Col, Name),
+    matches(Name, "^(ConfigSchema|StateRecord)$"),
+    !contains(File, "schema").
+
+@law arch/single-owner-parser
+@severity error
+@message "Canonical document parser defined outside its owner module."
+@fix "Import and call the canonical parser from the frontmatter module."
+@lang ts
+
+violation(File, Line, Col, Name) :-
+    def(File, Line, Col, Name),
+    Name == "parseFrontmatter",
+    !contains(File, "frontmatter").
+
+@law arch/no-owned-style-override
+@severity error
+@message "Do not override design-system Button styling with owned utility classes."
+@fix "Use component props or design tokens instead of utility color or spacing overrides."
+@lang ts
+
+violation(File, Line, Col, Val) :-
+    ts_jsx_attr(File, Line, Col, "Button", "className", Val),
+    matches(Val, "(^|\\s)(bg-|px-|py-|rounded-|text-)").

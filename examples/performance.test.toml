@@ -1,0 +1,172 @@
+laws = ["performance.dl"]
+
+[[case]]
+name = "flags only await inside loop and not awaits before or after"
+law = "perf/no-await-in-loop"
+file = "src/fetch.ts"
+code = """
+export async function run(xs: string[]) {
+  const token = await getToken();
+  for (const x of xs) {
+    await fetch(x, { headers: { token } });
+  }
+  await flushMetrics();
+}
+"""
+expect_lines = [4]
+
+[[case]]
+name = "allows concurrent Promise.all without await in loop"
+law = "perf/no-await-in-loop"
+file = "src/fetch.ts"
+code = "export async function run(xs: string[]) { await Promise.all(xs.map(fetch)); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags Regex::new inside loop and ignores hoisted Regex::new outside"
+law = "perf/no-regex-compile-in-loop"
+file = "src/scan.rs"
+code = """
+pub fn scan(xs: &[&str]) {
+    let _hoisted = Regex::new("^ok$");
+    for x in xs {
+        let _re = Regex::new(x);
+    }
+}
+"""
+expect_lines = [4]
+
+[[case]]
+name = "allows RegExp compiled outside loop in TypeScript"
+law = "perf/no-regex-compile-in-loop"
+file = "src/scan.ts"
+code = """
+export function scan(xs: string[]) {
+  const re = new RegExp("^ok$");
+  for (const x of xs) { re.test(x); }
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags blocking readFileSync inside loop only"
+law = "perf/no-blocking-io-in-loop"
+file = "src/io.ts"
+code = """
+export function loadAll(paths: string[]) {
+  const header = readFileSync("header.txt");
+  for (const p of paths) {
+    readFileSync(p);
+  }
+  return header;
+}
+"""
+expect_lines = [4]
+
+[[case]]
+name = "allows blocking io inside test loop"
+law = "perf/no-blocking-io-in-loop"
+file = "src/io.test.ts"
+code = "export function loadAll(paths: string[]) { for (const p of paths) { readFileSync(p); } }\n"
+expect = "pass"
+
+[[case]]
+name = "flags blocking call inside async function on function line"
+law = "perf/no-blocking-in-async"
+file = "src/svc.ts"
+code = """
+export function syncRead(p: string) { return readFileSync(p); }
+export async function asyncRead(p: string) {
+  return readFileSync(p);
+}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows async function calling non-blocking readFile"
+law = "perf/no-blocking-in-async"
+file = "src/svc.ts"
+code = "export async function asyncRead(p: string) { return await readFile(p); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags loop nested 3 levels deep on exact inner line"
+law = "perf/no-deep-loop-nesting"
+file = "src/grid.rs"
+code = """
+pub fn run() {
+    for _ in 0..2 {
+        for _ in 0..2 {
+            for _ in 0..2 {}
+        }
+    }
+}
+"""
+expect_lines = [4]
+
+[[case]]
+name = "allows depth-2 nested loop at exact boundary"
+law = "perf/no-deep-loop-nesting"
+file = "src/grid.rs"
+code = "pub fn run() { for _ in 0..2 { for _ in 0..2 {} } }\n"
+expect = "pass"
+
+[[case]]
+name = "flags linear includes inside depth-2 loop and ignores depth-1 loop"
+law = "perf/no-linear-lookup-in-nested-loop"
+file = "src/match.ts"
+code = """
+export function f(a: number[], b: number[], c: number[]) {
+  for (const x of a) {
+    if (c.includes(x)) {}
+    for (const y of b) {
+      if (c.includes(y)) {}
+    }
+  }
+}
+"""
+expect_lines = [5]
+
+[[case]]
+name = "allows Set.has inside nested loop"
+law = "perf/no-linear-lookup-in-nested-loop"
+file = "src/match.ts"
+code = "export function f(a: number[], b: number[], s: Set<number>) { for (const x of a) { for (const y of b) { s.has(x + y); } } }\n"
+expect = "pass"
+
+[[case]]
+name = "flags namespace star import"
+law = "perf/no-wildcard-namespace-import"
+file = "src/app.ts"
+code = "import * as utils from './utils'; export const x = utils;\n"
+expect_count = 1
+
+[[case]]
+name = "allows named imports"
+law = "perf/no-wildcard-namespace-import"
+file = "src/app.ts"
+code = "import { helper } from './utils'; export const x = helper;\n"
+expect = "pass"
+
+[[case]]
+name = "flags clone in depth-2 loop and ignores clone in depth-1 loop"
+law = "perf/no-clone-in-nested-loop"
+file = "src/hot.rs"
+code = """
+pub fn f(s: String) {
+    for _ in 0..2 {
+        let _outer = s.clone();
+        for _ in 0..2 {
+            let _inner = s.clone();
+        }
+    }
+}
+"""
+expect_lines = [5]
+
+[[case]]
+name = "allows borrowing in nested loop"
+law = "perf/no-clone-in-nested-loop"
+file = "src/hot.rs"
+code = "pub fn f(s: &str) { for _ in 0..2 { for _ in 0..2 { let _ = s.len(); } } }\n"
+expect = "pass"

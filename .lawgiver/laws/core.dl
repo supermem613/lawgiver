@@ -1,0 +1,36 @@
+@law core/no-lint-suppression
+@severity error
+@message "Inline lint suppression is not allowed."
+@fix "Remove the suppression directive and fix the underlying violation."
+@lang any
+
+violation(File, Line, Col, Text) :-
+    suppression(File, Line, Col, Text).
+
+@law core/no-ignored-tests
+@severity error
+@message "Skipped or ignored tests are not allowed."
+@fix "Enable the test or remove the obsolete test case."
+@lang any
+
+violation(File, Line, Col, Name) :-
+    ignored_test(File, Line, Col, Name).
+
+@law core/max-file-lines
+@severity warning
+@message "Source file exceeds 1500 lines."
+@fix "Split the module along clear responsibility boundaries."
+@lang any
+
+violation(File, 1, 1, File) :-
+    line_count(File, Lines),
+    Lines > 1500.
+
+@law core/no-import-cycles
+@severity warning
+@message "Circular import detected between modules."
+@fix "Break the cycle by extracting shared types into a lower-level module."
+@lang any
+
+violation(File, 1, 1, Peer) :-
+    import_cycle(File, Peer).

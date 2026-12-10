@@ -1,0 +1,83 @@
+@law testing/no-ignored-tests
+@severity error
+@message "Skipped or ignored tests are not allowed."
+@fix "Enable the test or remove the obsolete test case."
+@lang any
+
+violation(File, Line, Col, Name) :-
+    ignored_test(File, Line, Col, Name).
+
+@law testing/no-focused-tests
+@severity error
+@message "Focused test (.only) silently skips the rest of the test suite."
+@fix "Remove .only so every test runs in CI."
+@lang ts
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, _),
+    matches(Callee, "^(test|it|describe)\\.only$").
+
+@law testing/no-test-sleep
+@severity error
+@message "Fixed sleep inside test code causes flaky timing and slow suites."
+@fix "Await an explicit completion signal or poll a condition with a bounded timeout."
+@lang any
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, true),
+    matches(Callee, "(^|::|\\.)(std::thread::sleep|tokio::time::sleep|async_std::task::sleep|waitForTimeout)$").
+
+@law testing/no-networkidle-wait
+@severity error
+@message "Waiting on networkidle masks asynchronous race conditions and flakes in CI."
+@fix "Wait for a deterministic DOM state or explicit response signal instead."
+@lang ts
+
+violation(File, Line, Col, Val) :-
+    string_lit(File, Line, Col, Val),
+    Val == "networkidle",
+    matches(File, "(^|/)(tests?|e2e)/|\\.(test|spec)\\.").
+
+@law testing/oracle-model-independence
+@severity error
+@message "Formal oracle models must not import production implementation modules."
+@fix "Keep the oracle reference model independent of production code to prevent tautological specs."
+@lang ts
+
+violation(File, 1, 1, Spec) :-
+    import(File, Spec),
+    matches(File, "(^|/)oracles/|\\.oracle\\.(ts|tsx|js)$"),
+    matches(Spec, "(^|/)src/").
+
+@law testing/golden-registry-valid-json
+@severity error
+@message "golden_paths.json contains malformed JSON."
+@fix "Fix the JSON syntax error in golden_paths.json."
+@lang json
+
+violation(File, 1, 1, Error) :-
+    json_parse_error(File, Error),
+    matches(File, "(^|/)golden_paths\\.json$").
+
+@law testing/golden-registry-no-missing-files
+@severity error
+@message "File referenced by golden_paths.json does not exist on disk."
+@fix "Update golden_paths.json or restore the missing referenced file."
+@lang json
+
+violation(File, 1, 1, RefPath) :-
+    json_value(File, KeyPath, RefPath),
+    matches(File, "(^|/)golden_paths\\.json$"),
+    matches(KeyPath, "^(core_paths\\[\\]|guard_paths\\[\\]|paths\\[\\]\\.(spec_module|owner_files\\[\\]|entry_points\\[\\]|drift_watch_files\\[\\]))$"),
+    !repo_file(RefPath).
+
+@law testing/golden-registry-self-guarded
+@severity error
+@message "golden_paths.json must list itself inside guard_paths."
+@fix "Add \"golden_paths.json\" to guard_paths in golden_paths.json."
+@lang json
+
+violation(File, 1, 1, "golden_paths.json") :-
+    file(File, "json"),
+    matches(File, "(^|/)golden_paths\\.json$"),
+    !json_value(File, "guard_paths[]", "golden_paths.json").

@@ -1,0 +1,170 @@
+laws = ["architecture.dl"]
+
+[[case]]
+name = "flags cross-module import cycle"
+law = "arch/no-import-cycles"
+expect = "fail"
+[case.files]
+"src/a.ts" = "import { b } from './b'; export const a = b;\n"
+"src/b.ts" = "import { a } from './a'; export const b = a;\n"
+
+[[case]]
+name = "allows acyclic module imports"
+law = "arch/no-import-cycles"
+expect = "pass"
+[case.files]
+"src/a.ts" = "import { b } from './b'; export const a = b;\n"
+"src/b.ts" = "export const b = 1;\n"
+
+[[case]]
+name = "flags node runtime builtin import in shared layer"
+law = "arch/no-runtime-builtins-in-shared"
+file = "src/shared/util.ts"
+code = "import fs from 'node:fs'; export const f = fs;\n"
+expect_lines = [1]
+
+[[case]]
+name = "allows node runtime builtin import in server main layer"
+law = "arch/no-runtime-builtins-in-shared"
+file = "src/main/io.ts"
+code = "import fs from 'node:fs'; export const f = fs;\n"
+expect = "pass"
+
+[[case]]
+name = "allows non-builtin package import in shared layer"
+law = "arch/no-runtime-builtins-in-shared"
+file = "src/shared/util.ts"
+code = "import { z } from 'zod'; export const s = z;\n"
+expect = "pass"
+
+[[case]]
+name = "flags window.api and window.electronAPI on exact lines outside bridge"
+law = "arch/no-host-bridge-globals"
+file = "src/renderer/app.ts"
+code = """
+export function boot() {
+  const w = window.location;
+  const a = window.api;
+  const b = window.electronAPI;
+  return [w, a, b];
+}
+"""
+expect_lines = [3, 4]
+
+[[case]]
+name = "allows window.api inside bridge and preload modules"
+law = "arch/no-host-bridge-globals"
+file = "src/bridge/client.ts"
+code = "export function boot() { return window.api; }\n"
+expect = "pass"
+
+[[case]]
+name = "flags bare ipcMain.handle outside ipc bridge on exact line"
+law = "arch/no-bare-ipc-registration"
+file = "src/main/app.ts"
+code = """
+export function init() {
+  ipcMain.handle("ping", () => "pong");
+}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows ipcMain.handle inside canonical ipc bridge"
+law = "arch/no-bare-ipc-registration"
+file = "src/main/ipc_bridge.ts"
+code = "export function init() { ipcMain.handle(\"ping\", () => \"pong\"); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags public wildcard glob re-export on exact line and allows explicit re-export"
+law = "arch/no-public-glob-reexports"
+file = "src/lib.rs"
+code = """
+pub use crate::types::Item;
+pub use crate::inner::*;
+"""
+expect_lines = [2]
+
+[[case]]
+name = "flags transitive state write outside config and state owners on exact def lines"
+law = "arch/single-owner-state-write"
+file = "src/api.rs"
+code = """
+pub fn write_config() {}
+fn helper() { write_config(); }
+pub fn handler() { helper(); }
+"""
+expect_lines = [2, 3]
+
+[[case]]
+name = "allows state write inside approved config owner"
+law = "arch/single-owner-state-write"
+file = "src/config/store.rs"
+code = "pub fn save() { write_config(); }\n"
+expect = "pass"
+
+[[case]]
+name = "allows state write inside approved state owner"
+law = "arch/single-owner-state-write"
+file = "src/state/io.rs"
+code = "pub fn save() { write_config(); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags canonical schema struct defined outside schema owner on exact line"
+law = "arch/single-owner-schema-struct"
+file = "src/other.rs"
+code = """
+pub struct LocalHelper;
+pub struct ConfigSchema;
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows canonical schema struct inside schema module"
+law = "arch/single-owner-schema-struct"
+file = "src/schema/mod.rs"
+code = "pub struct ConfigSchema;\n"
+expect = "pass"
+
+[[case]]
+name = "flags duplicate parseFrontmatter outside frontmatter owner on exact line"
+law = "arch/single-owner-parser"
+file = "src/notes.ts"
+code = """
+export function formatHeader() { return ""; }
+export function parseFrontmatter() { return {}; }
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows parseFrontmatter inside frontmatter owner"
+law = "arch/single-owner-parser"
+file = "src/frontmatter.ts"
+code = "export function parseFrontmatter() { return {}; }\n"
+expect = "pass"
+
+[[case]]
+name = "flags Button utility className override only and ignores div or custom semantic class"
+law = "arch/no-owned-style-override"
+file = "src/App.tsx"
+code = """
+export function App() {
+  return (
+    <div>
+      <div className="bg-red-500 px-4" />
+      <Button className="custom-icon" />
+      <Button className="bg-red-500 px-4" />
+    </div>
+  );
+}
+"""
+expect_lines = [6]
+
+[[case]]
+name = "allows Button using semantic variant prop"
+law = "arch/no-owned-style-override"
+file = "src/App.tsx"
+code = "export function App() { return <Button variant=\"danger\" />; }\n"
+expect = "pass"

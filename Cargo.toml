@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lawgiver-core",
+    "crates/lawgiver-datalog",
+    "crates/lawgiver-extract",
+    "crates/lawgiver-laws",
+    "crates/lawgiver-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Marcus Markiewicz"]
+
+[workspace.dependencies]
+blake3 = "1"
+globset = "0.4"
+oxc_allocator = "0.56"
+oxc_ast = "0.56"
+oxc_ast_visit = "0.56"
+oxc_parser = "0.56"
+oxc_span = "0.56"
+oxc_syntax = "0.56"
+postcard = { version = "1", features = ["alloc"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+rayon = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+tree-sitter = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-c-sharp = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-scala = "0.24"
+walkdir = "2"
+
+lawgiver-core = { path = "crates/lawgiver-core" }
+lawgiver-datalog = { path = "crates/lawgiver-datalog" }
+lawgiver-extract = { path = "crates/lawgiver-extract" }
+lawgiver-laws = { path = "crates/lawgiver-laws" }

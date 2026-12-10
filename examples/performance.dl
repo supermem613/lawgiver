@@ -1,0 +1,80 @@
+@law perf/no-await-in-loop
+@severity error
+@message "Await inside a loop serializes asynchronous operations."
+@fix "Collect promises or futures and execute them concurrently with bounded parallelism."
+@lang any
+
+violation(File, Line, Col, "await") :-
+    await_in_loop(File, Line, Col, _).
+
+@law perf/no-regex-compile-in-loop
+@severity error
+@message "Regex compilation inside a loop wastes CPU on every iteration."
+@fix "Compile the regular expression once outside the loop or in a static lazy cell."
+@lang any
+
+violation(File, Line, Col, Callee) :-
+    loop_call(File, Line, Col, Callee, _, false),
+    matches(Callee, "(^|::|\\.|new\\s+)(RegExp|Regex::new)$").
+
+@law perf/no-blocking-io-in-loop
+@severity error
+@message "Synchronous blocking I/O or sleep inside a loop degrades throughput."
+@fix "Batch I/O outside the loop or use non-blocking asynchronous APIs."
+@lang any
+
+violation(File, Line, Col, Callee) :-
+    loop_call(File, Line, Col, Callee, _, false),
+    matches(Callee, "(^|::|\\.)(readFileSync|writeFileSync|statSync|read_to_string|sleep)$").
+
+@law perf/no-blocking-in-async
+@severity error
+@message "Blocking synchronous call inside an async function stalls the executor."
+@fix "Replace with the async equivalent or offload to a blocking worker pool."
+@lang any
+
+violation(File, Line, Col, Target) :-
+    fn_meta(File, Line, Col, Name, true, _, _, _),
+    call_edge(Name, Target),
+    matches(Target, "(^|::|\\.)(readFileSync|writeFileSync|sleep|read_to_string)$").
+
+@law perf/no-deep-loop-nesting
+@severity warning
+@message "Loop nested 3 or more levels deep risks super-linear hot paths."
+@fix "Index inner lookups with a map or set, or decompose into bounded stages."
+@lang any
+
+violation(File, Line, Col, Kind) :-
+    loop_stmt(File, Line, Col, Depth, Kind),
+    Depth >= 3.
+
+@law perf/no-linear-lookup-in-nested-loop
+@severity warning
+@message "Linear array lookup inside a nested loop creates O(n^3) scanning."
+@fix "Pre-index the lookup collection in a Set or Map before the loop."
+@lang ts
+
+violation(File, Line, Col, Callee) :-
+    loop_call(File, Line, Col, Callee, Depth, false),
+    Depth >= 2,
+    matches(Callee, "(^|\\.)(includes|indexOf|find)$").
+
+@law perf/no-wildcard-namespace-import
+@severity warning
+@message "Namespace star import prevents tree-shaking and bloats bundles."
+@fix "Import only the explicit named symbols that the module uses."
+@lang ts
+
+violation(File, 1, 1, Spec) :-
+    import_symbol(File, Spec, "*").
+
+@law perf/no-clone-in-nested-loop
+@severity warning
+@message "Repeated .clone() inside a nested loop amplifies heap allocations."
+@fix "Borrow by reference inside the loop or clone once outside the inner loop."
+@lang rust
+
+violation(File, Line, Col, Callee) :-
+    loop_call(File, Line, Col, Callee, Depth, false),
+    Depth >= 2,
+    Callee == "clone".

@@ -1,0 +1,110 @@
+file = "docs/guide.md"
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "flags emoji in prose but ignores code fences and inline code"
+law = "docs/no-emoji-in-copy"
+code = """
+# Overview
+
+Ship fast \U0001F680 today.
+
+```rust
+let icon = "\U0001F680";
+```
+
+Inline `\U0001F680` token stays clean.
+Plain closing sentence.
+"""
+expect_lines = [3]
+
+[[case]]
+name = "allows clean technical prose without emoji"
+law = "docs/no-emoji-in-copy"
+code = "Ship deterministic builds today.\n"
+expect = "pass"
+
+[[case]]
+name = "flags marketing cliches on exact prose lines and ignores code spans"
+law = "docs/no-marketing-cliches"
+code = """
+# Design
+
+This design reduces allocation overhead.
+Let us delve into this game-changer.
+Inline `delve` and `seamlessly` inside backticks are safe.
+It seamlessly integrates with your pipeline.
+
+```txt
+Let us delve into cutting-edge tooling.
+```
+"""
+expect_lines = [4, 6]
+
+[[case]]
+name = "avoids false positives on partial word lookalikes"
+law = "docs/no-marketing-cliches"
+code = "We delved into the parser and reimagined nothing.\n"
+expect = "pass"
+
+[[case]]
+name = "flags em-dash in prose only and ignores fenced code"
+law = "docs/no-em-dash-in-prose"
+code = """
+Fast and deterministic.
+Fast \u2014 and deterministic.
+Inline `\u2014` in code span.
+
+```txt
+banner \u2014 literal
+```
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows standard hyphen punctuation"
+law = "docs/no-em-dash-in-prose"
+code = "Fast - and deterministic.\n"
+expect = "pass"
+
+[[case]]
+name = "flags semicolons in prose only and ignores code fences and backticks"
+law = "docs/no-semicolon-in-prose"
+code = """
+Run `a; b` inside inline code safely.
+Keep sentences short; split long clauses.
+
+```rust
+let x = 1;
+```
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows clean sentences without semicolons"
+law = "docs/no-semicolon-in-prose"
+code = "Keep sentences short. Split long clauses.\n"
+expect = "pass"
+
+[[case]]
+name = "flags TODO and TBD in prose on exact lines and ignores code spans"
+law = "docs/no-placeholder-markers"
+code = """
+# Spec
+
+TODO: fill in benchmark numbers.
+Inline `TODO` token stays clean.
+Section status is TBD.
+
+```txt
+FIXME: example code comment
+```
+"""
+expect_lines = [3, 5]
+
+[[case]]
+name = "avoids false positives on lowercase or embedded words"
+law = "docs/no-placeholder-markers"
+code = "All sections are complete. No mastodon or todos here.\n"
+expect = "pass"

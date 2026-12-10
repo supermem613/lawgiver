@@ -1,0 +1,138 @@
+# Law Authoring
+
+Lawgiver laws are written in Datalog inside `.dl` files. One file can contain one law or a full set of related laws.
+
+## Law Directives
+
+Each law starts with `@law <id>` followed by optional metadata directives and one or more Horn clauses:
+
+```prolog
+@law repo/no-direct-process-command
+@severity error
+@message "Direct std::process::Command calls outside the process runner are prohibited."
+@fix "Route external commands through the canonical process helper."
+@lang rust
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, false),
+    contains(Callee, "Command::new"),
+    !contains(File, "process_runner").
+```
+
+Supported directives:
+
+- `@law <id>`: Required unique identifier (convention: `<namespace>/<kebab-name>`).
+- `@severity error|warning|info`: Default is `error`. Only `error` findings cause non-zero exit codes.
+- `@message "<text>"`: Default diagnostic message when the `violation` head has four arguments.
+- `@fix "<text>"`: Fix guidance attached to each finding.
+- `@context "<text>"`: Optional extra guidance emitted as `additionalContext` when a Copilot CLI `PreToolUse` hook denies a call. When omitted, `additionalContext` falls back to `@fix`. Does not affect the law's semantic AST hash.
+- `@lang <tag>`: Active language filter tag (`rust`, `ts`, `c`, `cpp`, `csharp`, `scala`, `text`, `json`, `hook`). Lawgiver skips extractors that no active law needs, and filters evaluation results to files tagged with `<tag>`. Shared `.h` headers match both `c` and `cpp`.
+- `@locked true|false`: Prevents repository laws or `lawgiver.toml` overrides from disabling, weakening, or replacing a personal-layer law.
+
+## Law Unit Tests and Precision Suites (`lawgiver test`)
+
+`.dl` files stay pure policy with zero test-parsing overhead during `enforce` or `hook`. Optional unit tests and corpus benchmarks live in `*.test.toml` files under `.lawgiver/tests/` (or alongside `.dl` files) and run against the real built-in extractors and Datalog engine via `lawgiver test`.
+
+Plain unit tests need no precision fields, no `laws` path when a sibling `<stem>.dl` or workspace law exists, and no `file` when the law sets a single `@lang` tag (`@lang rust` defaults to `src/case.rs`, `@lang ts` to `src/case.ts`, `@lang text` to `docs/case.md`, `@lang json` to `data/case.json`, and external extractors use their first declared extension). When `min_precision` and `min_recall` are omitted, every case must pass while `lawgiver test` still reports `tp`, `fp`, `fnCount`, `precision`, and `recall`:
+
+```toml
+law = "perf/no-await-in-loop"
+
+[[case]]
+code = """
+export async function run(xs: string[]) {
+  for (const x of xs) {
+    await fetch(x);
+  }
+}
+"""
+expect_lines = [3]
+
+[[case]]
+code = "export async function run(xs: string[]) { await Promise.all(xs.map(fetch)); }"
+expect = "pass"
+```
+
+Top-level suite fields (all optional except `[[case]]`):
+
+- `laws = ["..."]`: relative `.dl` file or directory paths. Omit to load workspace laws or auto-discover sibling `<stem>.dl` or `../laws/<stem>.dl`.
+- `law = "..."`: default law ID inherited by cases that omit `law`.
+- `file = "..."`: default virtual file path inherited by cases that omit `file` (useful for multi-case suites testing one target path, or laws using `@lang any`).
+- `min_precision` / `min_recall` (`0.0..=1.0`): enable suite-level corpus gating instead of failing on individual metric mismatches. When a threshold fails, `failures` reports both the suite threshold failure and each offending case.
+
+Supported `[[case]]` input shapes:
+
+- `code` (with optional `file`): single virtual source file with inline code. Laws using `@lang any` require `file` on the case or suite.
+- `repeat = { prefix?, text, count, suffix? }` (with optional `file`): generated repeated lines for threshold laws (capped at 1 MiB).
+- `fixture = "rel/path"` (with optional `file` virtual path): external fixture file on disk relative to the `.test.toml` file.
+- `files = { ... }` / `[case.files]` or `[case.fixtures]`: multi-file virtual workspace for cross-file import-cycle, dead-code, or manifest laws. Place all scalar `[[case]]` fields before `[case.files]` or `[case.fixtures]` sub-table headers.
+- `hook = '''{...}'''` (with optional `markers = [".vcs-wrapper/meta.json"]`): hook event JSON payload evaluated with an isolated temporary marker directory for `ancestor_has(...)`.
+
+Supported `[[case]]` assertions (declare at least one of the first four):
+
+- `expect = "fail" | "pass"`: checks for at least one violation or zero violations.
+- `expect_lines = [3, 7]`: checks exact 1-based violation lines and computes line-level TP, FP, and FN counts.
+- `expect_count = 2`: checks exact violation count.
+- `expect_decision = "deny" | "allow"`: verifies hook blocking behavior (`deny` for `error`-severity violations, `allow` otherwise).
+- `expect_contains = "substr"`: requires at least one violation message or symbol to contain `"substr"`.
+- `expect_context_contains = "substr"`: verifies the rendered hook `additionalContext` (`@context` or fallback `@fix`) contains `"substr"`.
+
+Add `min_precision` or `min_recall` at the top of a `.test.toml` file when calibrating a labeled corpus benchmark. Lawgiver aggregates `tp`, `fp`, `fnCount`, `precision`, and `recall` across all cases in the suite and passes if both metrics meet their configured thresholds:
+
+```toml
+laws = ["../laws/security.dl"]
+law = "security/no-hardcoded-secret-prefix"
+min_precision = 0.95
+min_recall = 0.90
+
+[[case]]
+name = "real credential fixtures"
+file = "src/config.ts"
+fixture = "fixtures/credentials.ts"
+expect_lines = [4, 19]
+
+[[case]]
+name = "clean config corpus"
+file = "src/safe.ts"
+fixture = "fixtures/safe_config.ts"
+expect = "pass"
+```
+
+Run `lawgiver test` against workspace suites or explicit paths:
+
+```powershell
+lawgiver test
+lawgiver test examples
+lawgiver test -l perf/no-await-in-loop examples/performance.test.toml
+```
+
+See the eight pure `.dl` pillar files and sibling `*.test.toml` suites in `examples/` (`architecture`, `correctness`, `dead-code`, `performance`, `security`, `testing`, `hooks`, and `docs`) for both minimal unit tests and false-positive boundary suites.
+
+## Violation Head Shapes
+
+The engine collects findings from the `violation` predicate:
+
+- `violation(File, Line, Col, Symbol)`: Uses the law's `@message`.
+- `violation(File, Line, Col, Symbol, CustomMessage)`: Overrides `@message` per match.
+
+## Supported Datalog Features
+
+- **Stratified negation**: `!predicate(...)` and negated string predicates (`!contains(...)`, `!matches(...)`). Negative recursion cycles fail during stratification before evaluation.
+- **Recursive clauses**: Transitive reachability over `call_edge` or `import` converges via semi-naive delta tracking.
+- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` on integers, strings, and booleans.
+- **Built-in predicates**: `contains(S, Sub)`, `contains_ci(S, Sub)`, `starts_with(S, Prefix)`, `ends_with(S, Suffix)`, `matches(S, Regex)`, and `ancestor_has(Dir, RelMarker)` (walks `Dir` and its parent directories to test whether `RelMarker` exists, rejecting empty, absolute, or `..` markers and caching lookups across evaluations in stream mode).
+
+## Layering, Locks, and Deduplication
+
+No laws are active by default. Lawgiver loads `.dl` files in two layers from lowest to highest precedence:
+
+1. **Personal laws** (`~/.lawgiver/laws/*.dl` and `~/.lawgiver/lawgiver.toml`). Pass `-U` in CI to skip personal laws.
+2. **Per-repository laws** (`.lawgiver/laws/*.dl` and `lawgiver.toml` or `.lawgiver/lawgiver.toml`).
+
+Lawgiver deduplicates laws and findings at three levels:
+
+1. **Law ID (Level 1)**: Higher layers replace lower layers with the same `@law` ID, unless the lower law is `@locked true` (or `locked = true` in personal `lawgiver.toml`).
+2. **Semantic AST hash (Level 2)**: Every law is alpha-renamed into canonical variable order (`_v0`, `_v1`, ...) and hashed with BLAKE3. Distinct law IDs with identical Datalog logic collapse so the engine evaluates the query once.
+3. **Finding site (Level 3)**: Duplicate findings at the same `(file, line, column, symbol)` site from the same law or with the same message collapse before output, keeping the highest severity.
+
+Run `lawgiver laws` to inspect active laws, layers, lock status, semantic hashes, and deduplication events.

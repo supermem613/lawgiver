@@ -1,0 +1,70 @@
+@law dead-code/unused-exported-symbol
+@severity warning
+@message "Exported symbol is never imported by any other module."
+@fix "Remove the unused export or make it module-private."
+@lang ts
+
+used_export(Name) :-
+    import_symbol(_, _, Name).
+
+violation(File, Line, Col, Name) :-
+    export(File, Line, Col, Name, _),
+    !used_export(Name),
+    !matches(File, "(^|/)(index|main)\\.(ts|tsx|js|jsx)$"),
+    !contains(File, ".test."),
+    !contains(File, ".spec.").
+
+@law dead-code/unused-internal-module
+@severity warning
+@message "Internal TypeScript module exports symbols that no other file imports."
+@fix "Delete the dead module or wire it into an active entrypoint."
+@lang ts
+
+module_used(File) :-
+    export(File, _, _, Name, _),
+    import_symbol(Other, _, Name),
+    Other != File.
+
+violation(File, 1, 1, File) :-
+    file(File, "ts"),
+    export(File, _, _, _, _),
+    !module_used(File),
+    !matches(File, "(^|/)(index|main)\\.(ts|tsx|js|jsx)$"),
+    !contains(File, ".test."),
+    !contains(File, ".spec.").
+
+@law dead-code/unused-private-fn
+@severity warning
+@message "Private function is never called anywhere in the workspace."
+@fix "Remove the unused function or call it from its intended entrypoint."
+@lang rust
+
+called_name(Name) :-
+    call(_, _, _, Name, _).
+called_name(Name) :-
+    method_call(_, _, _, Name, _, _).
+
+violation(File, Line, Col, Name) :-
+    fn_meta(File, Line, Col, Name, _, false, _, _),
+    !called_name(Name),
+    !test_fn(File, _, _, Name),
+    Name != "main".
+
+@law dead-code/unreachable-helper
+@severity warning
+@message "Private helper is unreachable from any public entrypoint or main."
+@fix "Delete the dead call subgraph or expose an active caller."
+@lang rust
+
+reachable(Name) :-
+    fn_meta(_, _, _, Name, _, true, _, _).
+reachable("main").
+reachable(Name) :-
+    test_fn(_, _, _, Name).
+reachable(Callee) :-
+    reachable(Caller),
+    call_edge(Caller, Callee).
+
+violation(File, Line, Col, Name) :-
+    fn_meta(File, Line, Col, Name, _, false, _, _),
+    !reachable(Name).

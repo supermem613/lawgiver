@@ -1,0 +1,33 @@
+[package]
+name = "lawgiver-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Extensible language and artifact extractors (Rust, TypeScript/JS, Text/Markdown, JSON, Copilot CLI hooks, and external command adapters) for lawgiver."
+
+[dependencies]
+blake3.workspace = true
+globset.workspace = true
+lawgiver-core.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_ast_visit.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
+oxc_syntax.workspace = true
+proc-macro2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+thiserror.workspace = true
+tree-sitter.workspace = true
+tree-sitter-c.workspace = true
+tree-sitter-c-sharp.workspace = true
+tree-sitter-cpp.workspace = true
+tree-sitter-scala.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

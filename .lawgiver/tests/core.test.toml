@@ -1,0 +1,65 @@
+laws = ["../laws/core.dl"]
+
+[[case]]
+name = "flags rust inline allow attribute"
+law = "core/no-lint-suppression"
+file = "src/lib.rs"
+code = """
+#[allow(dead_code)]
+pub fn unused() {}
+"""
+expect_lines = [1]
+
+[[case]]
+name = "allows clean rust module"
+law = "core/no-lint-suppression"
+file = "src/lib.rs"
+code = "pub fn used() {}\n"
+expect = "pass"
+
+[[case]]
+name = "flags ignored rust test"
+law = "core/no-ignored-tests"
+file = "tests/a.rs"
+code = """
+#[test]
+#[ignore]
+fn skipped() {}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows active rust test"
+law = "core/no-ignored-tests"
+file = "tests/a.rs"
+code = """
+#[test]
+fn active() {}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags file over 1500 lines"
+law = "core/max-file-lines"
+file = "src/huge.rs"
+repeat = { text = "fn x() {}\n", count = 1501 }
+expect_count = 1
+
+[[case]]
+name = "allows file within line budget"
+law = "core/max-file-lines"
+file = "src/small.rs"
+code = "fn x() {}\n"
+expect = "pass"
+
+[[case]]
+name = "flags two-file typescript import cycle"
+law = "core/no-import-cycles"
+files = { "src/a.ts" = "import { b } from './b'; export const a = b;", "src/b.ts" = "import { a } from './a'; export const b = a;" }
+expect = "fail"
+
+[[case]]
+name = "allows acyclic typescript imports"
+law = "core/no-import-cycles"
+files = { "src/a.ts" = "import { b } from './b'; export const a = b;", "src/b.ts" = "export const b = 1;" }
+expect = "pass"

@@ -1,0 +1,205 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createLawgiverBridge } from "../copilot-lawgiver-bridge.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..", "..", "..");
+
+function resolveLawgiverBinary() {
+  const candidates = [
+    path.join(repoRoot, "target", "debug", process.platform === "win32" ? "lawgiver.exe" : "lawgiver"),
+    path.join(repoRoot, "target", "release", process.platform === "win32" ? "lawgiver.exe" : "lawgiver"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return "lawgiver";
+}
+
+function createFixtureWorkspace() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lawgiver-ext-test-"));
+  const managedDir = path.join(root, "managed", "crates", "app");
+  const plainDir = path.join(root, "plain", "src");
+  const lawsDir = path.join(root, ".lawgiver", "laws");
+
+  fs.mkdirSync(path.join(root, "managed", ".vcs-wrapper"), { recursive: true });
+  fs.writeFileSync(path.join(root, "managed", ".vcs-wrapper", "meta.json"), "{}");
+  fs.mkdirSync(managedDir, { recursive: true });
+  fs.mkdirSync(plainDir, { recursive: true });
+  fs.mkdirSync(lawsDir, { recursive: true });
+
+  const hooksLaw = fs.readFileSync(path.join(repoRoot, "examples", "hooks.dl"), "utf8");
+  fs.writeFileSync(path.join(lawsDir, "hooks.dl"), hooksLaw);
+
+  return { root, managedDir, plainDir };
+}
+
+test("streams PreToolUse and PermissionRequest decisions over one persistent lawgiver process", async () => {
+  const binary = resolveLawgiverBinary();
+  const { root, managedDir, plainDir } = createFixtureWorkspace();
+  const bridge = createLawgiverBridge({
+    binary,
+    cwd: root,
+    extraArgs: ["-U"],
+  });
+
+  try {
+    // 1. PreToolUse inside managed repo -> denied with additionalContext
+    const denied = await bridge.preToolUse({
+      toolName: "powershell",
+      workingDirectory: managedDir,
+      toolArgs: { command: "git status" },
+    });
+    assert.equal(denied?.permissionDecision, "deny");
+    assert.match(denied?.permissionDecisionReason ?? "", /hooks\/no-raw-vcs-in-managed-repo/);
+    assert.match(denied?.additionalContext ?? "", /wrapper VCS CLI/i);
+
+    // 2. PreToolUse inside plain repo -> allowed (undefined)
+    const allowed = await bridge.preToolUse({
+      toolName: "powershell",
+      workingDirectory: plainDir,
+      toolArgs: { command: "git status" },
+    });
+    assert.equal(allowed, undefined);
+
+    // 3. Shell `cd` out of managed repo into plain repo -> allowed
+    const cdPlain = await bridge.preToolUse({
+      toolName: "powershell",
+      workingDirectory: managedDir,
+      toolArgs: { command: `cd "${plainDir}" && git status` },
+    });
+    assert.equal(cdPlain, undefined);
+
+    // 4. atrium-run explicit cwd overrides outer workingDirectory
+    const atriumPlain = await bridge.preToolUse({
+      toolName: "atrium-run",
+      workingDirectory: managedDir,
+      toolArgs: { tool: "git", cwd: plainDir, args: ["status"] },
+    });
+    assert.equal(atriumPlain, undefined);
+
+    const atriumManaged = await bridge.preToolUse({
+      toolName: "atrium-run",
+      workingDirectory: plainDir,
+      toolArgs: { tool: "git", cwd: managedDir, args: ["status"] },
+    });
+    assert.equal(atriumManaged?.permissionDecision, "deny");
+
+    // 5. PermissionRequest inside managed repo -> reject with feedback
+    const permReject = await bridge.permissionRequest({
+      kind: "shell",
+      fullCommandText: "git status",
+      possiblePaths: [path.join(managedDir, "lib.rs")],
+    });
+    assert.equal(permReject.kind, "reject");
+    assert.match(permReject.feedback ?? "", /hooks\/no-raw-vcs-in-managed-repo/);
+
+    // 6. PermissionRequest in plain repo -> no-result
+    const permAllow = await bridge.permissionRequest({
+      kind: "shell",
+      fullCommandText: "git status",
+      possiblePaths: [path.join(plainDir, "main.rs")],
+    });
+    assert.deepEqual(permAllow, { kind: "no-result" });
+
+    // 7. Sustained warm calls stay fast over the single persistent stream
+    const started = performance.now();
+    for (let i = 0; i < 20; i += 1) {
+      const res = await bridge.preToolUse({
+        toolName: "powershell",
+        workingDirectory: plainDir,
+        toolArgs: { command: "cargo test" },
+      });
+      assert.equal(res, undefined);
+    }
+    const elapsedMs = performance.now() - started;
+    assert.ok(elapsedMs < 2000, `20 warm stream calls took too long: ${elapsedMs.toFixed(1)} ms`);
+  } finally {
+    await bridge.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fails closed when the lawgiver binary cannot be spawned", async () => {
+  const bridge = createLawgiverBridge({
+    binary: path.join(repoRoot, "does-not-exist-lawgiver-binary"),
+    cwd: repoRoot,
+  });
+
+  try {
+    const pre = await bridge.preToolUse({
+      toolName: "powershell",
+      toolArgs: { command: "echo hi" },
+    });
+    assert.equal(pre?.permissionDecision, "deny");
+    assert.match(pre?.permissionDecisionReason ?? "", /fail-closed/i);
+
+    const perm = await bridge.permissionRequest({
+      kind: "shell",
+      fullCommandText: "echo hi",
+    });
+    assert.equal(perm.kind, "reject");
+    assert.match(perm.feedback ?? "", /fail-closed/i);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("closes child after idle timeout and reloads updated laws on next call", async () => {
+  const binary = resolveLawgiverBinary();
+  const { root, plainDir } = createFixtureWorkspace();
+  const bridge = createLawgiverBridge({
+    binary,
+    cwd: root,
+    extraArgs: ["-U"],
+    idleTimeoutMs: 120,
+  });
+
+  try {
+    // First call allows `echo hello` and leaves stream warm.
+    const before = await bridge.preToolUse({
+      toolName: "powershell",
+      workingDirectory: plainDir,
+      toolArgs: { command: "echo hello" },
+    });
+    assert.equal(before, undefined);
+    assert.equal(bridge.isRunning(), true);
+
+    // Poll until the idle timeout releases the child process.
+    const deadline = Date.now() + 3000;
+    while (bridge.isRunning() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(bridge.isRunning(), false, "child must exit after idleTimeoutMs");
+
+    // Add a new law while idle; the next call must respawn and enforce it.
+    fs.writeFileSync(
+      path.join(root, ".lawgiver", "laws", "extra.dl"),
+      [
+        "@law hooks/no-echo-hello",
+        "@severity error",
+        '@message "echo hello is blocked."',
+        "@lang hook",
+        'violation("<hook>", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, "echo hello").',
+        "",
+      ].join("\n"),
+    );
+
+    const after = await bridge.preToolUse({
+      toolName: "powershell",
+      workingDirectory: plainDir,
+      toolArgs: { command: "echo hello" },
+    });
+    assert.equal(after?.permissionDecision, "deny");
+    assert.match(after?.permissionDecisionReason ?? "", /hooks\/no-echo-hello/);
+  } finally {
+    await bridge.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

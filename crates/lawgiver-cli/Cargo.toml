@@ -1,0 +1,25 @@
+[package]
+name = "lawgiver-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Standalone deterministic Datalog guardrail CLI binary for code, text, and Copilot CLI hooks."
+
+[[bin]]
+name = "lawgiver"
+path = "src/main.rs"
+
+[dependencies]
+lawgiver-core.workspace = true
+lawgiver-datalog.workspace = true
+lawgiver-extract.workspace = true
+lawgiver-laws.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

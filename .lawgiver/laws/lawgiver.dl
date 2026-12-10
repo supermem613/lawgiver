@@ -1,0 +1,33 @@
+@law lawgiver/no-policy-wordlists-in-extractors
+@severity error
+@message "Extractors must not hard-code string-slice wordlists; move policy lists into .dl laws."
+@fix "Emit neutral AST or text facts in the extractor and express the matched words in a Datalog law."
+@lang rust
+
+violation(File, Line, Col, Name) :-
+    rust_const(File, Line, Col, Name, Ty, false),
+    starts_with(File, "crates/lawgiver-extract/src/"),
+    !ends_with(File, "/lib.rs"),
+    matches(Ty, "(^|&)\\[&str(;.*)?\\]|Vec<&str>").
+
+@law lawgiver/no-regex-in-extractors
+@severity error
+@message "Extractors must not depend on regex matching; pattern matching belongs in Datalog laws."
+@fix "Emit neutral structural facts from the extractor and use matches(...) inside .dl laws."
+@lang rust
+
+violation(File, 1, 1, Spec) :-
+    import(File, Spec),
+    starts_with(File, "crates/lawgiver-extract/src/"),
+    matches(Spec, "^regex(::|$)").
+
+@law lawgiver/no-law-coupling-in-extractors
+@severity error
+@message "Extractors must not import lawgiver_laws or lawgiver_datalog."
+@fix "Keep extractors strictly neutral fact producers that depend only on lawgiver_core."
+@lang rust
+
+violation(File, 1, 1, Spec) :-
+    import(File, Spec),
+    starts_with(File, "crates/lawgiver-extract/src/"),
+    matches(Spec, "^lawgiver_(laws|datalog)(::|$)").

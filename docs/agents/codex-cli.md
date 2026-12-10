@@ -1,0 +1,144 @@
+# OpenAI Codex CLI Guide
+
+Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawgiver hook -f codex`. Codex CLI runs command hooks on `PreToolUse` and `PermissionRequest` with JSON on `stdin` and reads `hookSpecificOutput` JSON from `stdout`.
+
+## Setup
+
+1. Build and install `lawgiver` onto `PATH`:
+   ```powershell
+   .\build-install.cmd
+   ```
+2. Copy starter hook laws into your personal `~/.lawgiver/laws/` directory (or `<repo>/.lawgiver/laws/` for repository-local rules):
+   ```powershell
+   New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
+   Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
+   ```
+3. Configure hooks in either `hooks.json` or `config.toml`.
+
+### Option A: `~/.codex/hooks.json` or `<repo>/.codex/hooks.json`
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|apply_patch)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "lawgiver hook -f codex",
+            "timeout": 10,
+            "statusMessage": "Checking Lawgiver policy"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "lawgiver hook -f codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### Option B: `~/.codex/config.toml` or `<repo>/.codex/config.toml`
+
+```toml
+[[hooks.PreToolUse]]
+matcher = "^(Bash|apply_patch)$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "lawgiver hook -f codex"
+command_windows = "lawgiver hook -f codex"
+timeout = 10
+statusMessage = "Checking Lawgiver policy"
+
+[[hooks.PermissionRequest]]
+matcher = "^Bash$"
+
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "lawgiver hook -f codex"
+command_windows = "lawgiver hook -f codex"
+timeout = 10
+```
+
+## Supported Capabilities and Host Protocol
+
+`-f codex` emits the `hookSpecificOutput` JSON contract supported by Codex CLI and exits `0`:
+
+- **`PreToolUse` allow**: `{}` (empty JSON object so Lawgiver never bypasses Codex approval prompts or emits unsupported top-level fields such as `continue` or `stopReason`).
+- **`PreToolUse` deny**:
+  ```json
+  {
+    "hookSpecificOutput": {
+      "hookEventName": "PreToolUse",
+      "permissionDecision": "deny",
+      "permissionDecisionReason": "[hooks/no-force-push] Force push commands are blocked by hook policy. Fix: Push without --force or -f, or confirm with the operator first.",
+      "additionalContext": "Push without --force or -f, or confirm with the operator first."
+    }
+  }
+  ```
+- **`PermissionRequest` allow**: `{}`.
+- **`PermissionRequest` deny**:
+  ```json
+  {
+    "hookSpecificOutput": {
+      "hookEventName": "PermissionRequest",
+      "decision": {
+        "behavior": "deny",
+        "message": "[hooks/no-raw-vcs-in-managed-repo] Direct git commands are blocked inside wrapper-managed repositories."
+      }
+    }
+  }
+  ```
+- **Fail-closed safety**: Syntax errors or unreadable `.dl` files produce a `deny` `hookSpecificOutput` response with exit `0` rather than allowing execution.
+
+## Writing Portable Laws Across Codex, Claude, and Copilot
+
+Write hook laws against the neutral hook relations so one `~/.lawgiver/laws/*.dl` set guards every agent CLI you use:
+
+- `hook_command(ToolName, Command)`: Shell command text (works for Codex `Bash`, Claude `Bash`, and Copilot `powershell` or `bash`).
+- `hook_path(ToolName, Path)`: Target file paths normalized with `/`.
+- `hook_arg(ToolName, Key, Value)`: Flattened tool arguments for MCP tools and custom wrappers.
+- `hook_target_dir(ToolName, Dir)` + `ancestor_has(Dir, RelMarker)`: Workspace-aware rules that follow `cwd`, `cd`, and `-C <dir>` without hardcoded repo paths.
+- `@context "..."`: Emits `additionalContext` on `PreToolUse` denials so the model knows how to retry cleanly.
+- `@locked true`: Prevents any repository config from disabling a personal guardrail.
+
+### Example: block `Co-authored-by` trailers in commit commands
+
+```prolog
+@law hooks/no-coauthored-by-trailer
+@severity error
+@message "Commit commands must not add Co-authored-by trailers."
+@fix "Remove the Co-authored-by trailer from the commit message."
+@context "Retry the commit command with the Co-authored-by trailer removed."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    contains_ci(Cmd, "co-authored-by:").
+```
+
+## Verification
+
+Test Codex CLI payloads directly from your terminal:
+
+```powershell
+'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}' | lawgiver hook -f codex
+'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status"}}' | lawgiver hook -f codex
+lawgiver test examples/hooks.test.toml
+```
+
+- **Examples**: See [`examples/hooks.dl`](../../examples/hooks.dl) and [`examples/hooks.test.toml`](../../examples/hooks.test.toml) for 7 starter laws and 23 unit and false-positive test cases.
+- **Full hook contract**: See [Agent Contract](../AGENT-CONTRACT.md) and [Fact Schema](../FACT-SCHEMA.md).

@@ -1,0 +1,420 @@
+use lawgiver_extract::{
+    builtin_capability_matrix, DomainSummary, ExtractorInfo, RelationCapability,
+};
+use serde::Serialize;
+
+use crate::VERSION;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlagSchema {
+    pub flag: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<&'static str>,
+    pub repeatable: bool,
+    pub description: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandSchema {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub usage: &'static str,
+    pub exit_codes: &'static [&'static str],
+    pub flags: &'static [FlagSchema],
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliCatalog {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub flag_contract: &'static str,
+    pub default_cache_dir: &'static str,
+    pub default_user_laws_dir: &'static str,
+    pub global_flags: &'static [FlagSchema],
+    pub commands: &'static [CommandSchema],
+    pub domains: Vec<DomainSummary>,
+    pub extractors: Vec<ExtractorInfo>,
+    pub relations: Vec<RelationCapability>,
+}
+
+pub static GLOBAL_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-h",
+        value: None,
+        repeatable: false,
+        description: "Print human usage help to stderr and exit 0",
+    },
+    FlagSchema {
+        flag: "-V",
+        value: None,
+        repeatable: false,
+        description: "Print lawgiver version and exit 0",
+    },
+    FlagSchema {
+        flag: "-z",
+        value: None,
+        repeatable: false,
+        description: "Attach phase-level performance trace (`perf`) to JSON output",
+    },
+    FlagSchema {
+        flag: "-Z",
+        value: None,
+        repeatable: false,
+        description: "Attach verbose performance trace including every law timing",
+    },
+    FlagSchema {
+        flag: "-C",
+        value: Some("<dir>"),
+        repeatable: false,
+        description: "Run as if lawgiver was started in <dir>",
+    },
+];
+
+static ENFORCE_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-l",
+        value: Some("<law>"),
+        repeatable: true,
+        description: "Run only the specified law ID(s)",
+    },
+    FlagSchema {
+        flag: "-c",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Explicit lawgiver.toml config path",
+    },
+    FlagSchema {
+        flag: "-d",
+        value: Some("<dir>"),
+        repeatable: false,
+        description: "Override flat BLAKE3 cache directory (default ~/.lawgiver/cache)",
+    },
+    FlagSchema {
+        flag: "-N",
+        value: None,
+        repeatable: false,
+        description: "Bypass cache reads and writes for this run",
+    },
+    FlagSchema {
+        flag: "-U",
+        value: None,
+        repeatable: false,
+        description: "Disable per-user laws (~/.lawgiver/laws)",
+    },
+    FlagSchema {
+        flag: "-X",
+        value: None,
+        repeatable: false,
+        description: "Trust and execute repository-defined external extractors from lawgiver.toml",
+    },
+    FlagSchema {
+        flag: "-e",
+        value: Some("<glob>"),
+        repeatable: true,
+        description: "Additional path exclude substring or suffix",
+    },
+    FlagSchema {
+        flag: "-f",
+        value: Some("<fmt>"),
+        repeatable: false,
+        description: "Output format: json (default) or sarif",
+    },
+    FlagSchema {
+        flag: "-q",
+        value: None,
+        repeatable: false,
+        description: "Omit info-severity findings",
+    },
+];
+
+static HOOK_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-i",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Read hook JSON payload from <file> instead of stdin",
+    },
+    FlagSchema {
+        flag: "-l",
+        value: Some("<law>"),
+        repeatable: true,
+        description: "Run only the specified law ID(s)",
+    },
+    FlagSchema {
+        flag: "-c",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Explicit lawgiver.toml config path",
+    },
+    FlagSchema {
+        flag: "-U",
+        value: None,
+        repeatable: false,
+        description: "Disable per-user laws (~/.lawgiver/laws)",
+    },
+    FlagSchema {
+        flag: "-f",
+        value: Some("<fmt>"),
+        repeatable: false,
+        description: "Output format: copilot (default), claude, codex (hookSpecificOutput protocol), or json (diagnostic output)",
+    },
+    FlagSchema {
+        flag: "-S",
+        value: None,
+        repeatable: false,
+        description: "Stream mode: read one hook JSON payload per stdin line and emit one decision JSON line per response until EOF",
+    },
+];
+
+static LAWS_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-c",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Explicit lawgiver.toml config path",
+    },
+    FlagSchema {
+        flag: "-U",
+        value: None,
+        repeatable: false,
+        description: "Disable per-user laws (~/.lawgiver/laws)",
+    },
+];
+
+static TEST_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-l",
+        value: Some("<law>"),
+        repeatable: true,
+        description: "Run only test cases targeting the specified law ID(s)",
+    },
+    FlagSchema {
+        flag: "-c",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Explicit lawgiver.toml config path",
+    },
+    FlagSchema {
+        flag: "-U",
+        value: None,
+        repeatable: false,
+        description: "Disable per-user laws and tests (~/.lawgiver/laws, ~/.lawgiver/tests)",
+    },
+    FlagSchema {
+        flag: "-X",
+        value: None,
+        repeatable: false,
+        description: "Trust and execute repository-defined external extractors from lawgiver.toml",
+    },
+];
+
+static CACHE_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-d",
+        value: Some("<dir>"),
+        repeatable: false,
+        description: "Override cache directory (default ~/.lawgiver/cache)",
+    },
+    FlagSchema {
+        flag: "-c",
+        value: None,
+        repeatable: false,
+        description: "Clear all cached fact files",
+    },
+];
+
+static CLEAN_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-a",
+        value: Some("<days>"),
+        repeatable: false,
+        description: "Remove cache entries older than <days> days (default: 30)",
+    },
+    FlagSchema {
+        flag: "-n",
+        value: None,
+        repeatable: false,
+        description: "Dry run: report orphaned buckets and aged entries without deleting",
+    },
+    FlagSchema {
+        flag: "-A",
+        value: None,
+        repeatable: false,
+        description: "Remove all repo cache buckets regardless of backlink or age",
+    },
+    FlagSchema {
+        flag: "-d",
+        value: Some("<dir>"),
+        repeatable: false,
+        description: "Override cache directory (default ~/.lawgiver/cache)",
+    },
+];
+
+static DOCTOR_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-c",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Explicit lawgiver.toml config path",
+    },
+    FlagSchema {
+        flag: "-d",
+        value: Some("<dir>"),
+        repeatable: false,
+        description: "Override cache directory",
+    },
+    FlagSchema {
+        flag: "-U",
+        value: None,
+        repeatable: false,
+        description: "Disable per-user laws (~/.lawgiver/laws)",
+    },
+    FlagSchema {
+        flag: "-X",
+        value: None,
+        repeatable: false,
+        description: "Trust repository-defined external extractors",
+    },
+];
+
+static SCHEMA_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-s",
+        value: None,
+        repeatable: false,
+        description: "Emit compact summary without per-flag details",
+    },
+    FlagSchema {
+        flag: "-r",
+        value: None,
+        repeatable: false,
+        description: "Emit relation catalog and extractor capability matrix",
+    },
+];
+
+pub static COMMANDS: &[CommandSchema] = &[
+    CommandSchema {
+        name: "enforce",
+        summary: "Extract facts and evaluate active Datalog laws across repository files",
+        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-N] [-U] [-X] [-e <glob>] [-f json|sarif] [-q] [-z|-Z] [paths...]",
+        exit_codes: &[
+            "0: clean (zero error-severity findings)",
+            "1: one or more error-severity findings",
+            "2: invalid arguments or runtime/config error",
+        ],
+        flags: ENFORCE_FLAGS,
+    },
+    CommandSchema {
+        name: "hook",
+        summary: "Evaluate one agent CLI hook JSON payload (or an NDJSON stream with -S) against Datalog hook laws",
+        usage: "lawgiver hook [-i <file>] [-l <law>] [-c <file>] [-U] [-S] [-f copilot|claude|codex|json] [-z|-Z]",
+        exit_codes: &[
+            "0: evaluated in copilot/claude/codex host mode or -S stream mode (JSON carries allow/deny decision), or allowed in one-shot -f json mode",
+            "2: blocked in one-shot -f json mode, or invalid payload/args/runtime error",
+        ],
+        flags: HOOK_FLAGS,
+    },
+    CommandSchema {
+        name: "laws",
+        summary: "List active laws, layers, lock status, AST hashes, and dedup summary",
+        usage: "lawgiver laws [-c <file>] [-U] [-z|-Z]",
+        exit_codes: &["0: success", "2: invalid arguments or law error"],
+        flags: LAWS_FLAGS,
+    },
+    CommandSchema {
+        name: "test",
+        summary: "Run optional *.test.toml unit test and precision/recall suites against laws",
+        usage: "lawgiver test [-l <law>] [-c <file>] [-U] [-X] [-z|-Z] [paths...]",
+        exit_codes: &[
+            "0: all test cases and suite precision/recall thresholds passed",
+            "1: one or more test cases or precision/recall thresholds failed",
+            "2: invalid arguments, parse error, unknown law, or runtime error",
+        ],
+        flags: TEST_FLAGS,
+    },
+    CommandSchema {
+        name: "cache",
+        summary: "Inspect repo cache buckets or clear the sharded BLAKE3 fact cache",
+        usage: "lawgiver cache [-d <dir>] [-c] [-z|-Z]",
+        exit_codes: &["0: success", "2: invalid arguments or I/O error"],
+        flags: CACHE_FLAGS,
+    },
+    CommandSchema {
+        name: "clean",
+        summary: "Prune orphaned repo cache buckets (via repo.json backlinks) and aged-out entries",
+        usage: "lawgiver clean [-a <days>] [-n] [-A] [-d <dir>] [-z|-Z]",
+        exit_codes: &["0: success", "2: invalid arguments or I/O error"],
+        flags: CLEAN_FLAGS,
+    },
+    CommandSchema {
+        name: "doctor",
+        summary: "Verify extractors, workspace laws, configs, and cache health",
+        usage: "lawgiver doctor [-c <file>] [-d <dir>] [-U] [-X] [-z|-Z]",
+        exit_codes: &["0: healthy", "2: invalid arguments or broken health check"],
+        flags: DOCTOR_FLAGS,
+    },
+    CommandSchema {
+        name: "schema",
+        summary: "Emit machine-readable CLI schema and relation capability matrix as JSON",
+        usage: "lawgiver schema [-s|-r] [command]",
+        exit_codes: &["0: success", "2: unknown command or invalid args"],
+        flags: SCHEMA_FLAGS,
+    },
+];
+
+pub fn catalog() -> CliCatalog {
+    let matrix = builtin_capability_matrix();
+    CliCatalog {
+        name: "lawgiver",
+        version: VERSION,
+        flag_contract: "Matrix v5: single '-' + single-letter flags only. No --name or multi-character -word public flags.",
+        default_cache_dir: "~/.lawgiver/cache",
+        default_user_laws_dir: "~/.lawgiver/laws",
+        global_flags: GLOBAL_FLAGS,
+        commands: COMMANDS,
+        domains: matrix.domains,
+        extractors: matrix.extractors,
+        relations: matrix.relations,
+    }
+}
+
+pub fn render_root_help() -> String {
+    let mut out = String::new();
+    out.push_str(&format!("lawgiver v{VERSION} - Datalog static guardrail CLI\n\n"));
+    out.push_str("USAGE:\n  lawgiver [-C <dir>] [-z|-Z] <command> [flags] [args]\n\n");
+    out.push_str("GLOBAL FLAGS:\n");
+    for f in GLOBAL_FLAGS {
+        let val = f.value.map(|v| format!(" {v}")).unwrap_or_default();
+        out.push_str(&format!("  {:<10} {}\n", format!("{}{}", f.flag, val), f.description));
+    }
+    out.push_str("\nCOMMANDS:\n");
+    for c in COMMANDS {
+        out.push_str(&format!("  {:<10} {}\n", c.name, c.summary));
+    }
+    out.push_str("  help       Print usage help to stderr\n\n");
+    out.push_str("DISCOVERY:\n  lawgiver schema           Full JSON command and relation catalog\n  lawgiver schema -r        Relation catalog and extractor capability matrix\n  lawgiver schema <cmd>     JSON schema for one command\n");
+    out
+}
+
+pub fn render_command_help(name: &str) -> Option<String> {
+    let cmd = COMMANDS.iter().find(|c| c.name == name)?;
+    let mut out = String::new();
+    out.push_str(&format!("lawgiver {} - {}\n\n", cmd.name, cmd.summary));
+    out.push_str(&format!("USAGE:\n  {}\n\n", cmd.usage));
+    if !cmd.flags.is_empty() {
+        out.push_str("FLAGS:\n");
+        for f in cmd.flags {
+            let val = f.value.map(|v| format!(" {v}")).unwrap_or_default();
+            out.push_str(&format!("  {:<10} {}\n", format!("{}{}", f.flag, val), f.description));
+        }
+        out.push('\n');
+    }
+    out.push_str("EXIT CODES:\n");
+    for code in cmd.exit_codes {
+        out.push_str(&format!("  {code}\n"));
+    }
+    Some(out)
+}

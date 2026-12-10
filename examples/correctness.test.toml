@@ -1,0 +1,147 @@
+laws = ["correctness.dl"]
+
+[[case]]
+name = "flags rust lint suppression on exact line"
+law = "correctness/no-lint-suppression"
+file = "src/lib.rs"
+code = """
+pub fn clean() {}
+#[allow(dead_code)]
+pub fn unused() {}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows clean code without suppression"
+law = "correctness/no-lint-suppression"
+file = "src/lib.rs"
+code = "pub fn used() {}\n"
+expect = "pass"
+
+[[case]]
+name = "flags function with 6 parameters and allows 5 parameters at exact boundary"
+law = "correctness/max-fn-params"
+file = "src/api.rs"
+code = """
+pub fn five(a: i32, b: i32, c: i32, d: i32, e: i32) {}
+pub fn six(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) {}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "flags function body over 60 lines"
+law = "correctness/max-fn-body-lines"
+file = "src/big.rs"
+repeat = { prefix = "pub fn huge() {\n", text = "let a = 1;\n", count = 60, suffix = "}\n" }
+expect_count = 1
+
+[[case]]
+name = "allows concise function body"
+law = "correctness/max-fn-body-lines"
+file = "src/small.rs"
+code = "pub fn small() { let a = 1; }\n"
+expect = "pass"
+
+[[case]]
+name = "flags redundant explicit unit return on exact line"
+law = "correctness/no-explicit-unit-return"
+file = "src/lib.rs"
+code = """
+pub fn clean() {}
+pub fn redundant() -> () {}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "flags bare JSON.parse on exact line outside parser modules"
+law = "correctness/no-bare-json-parse"
+file = "src/service.ts"
+code = """
+export function load(raw: string) {
+  return JSON.parse(raw);
+}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows JSON.parse inside schema helper and test files"
+law = "correctness/no-bare-json-parse"
+file = "src/schema.ts"
+code = "export function load(raw: string) { return JSON.parse(raw); }\n"
+expect = "pass"
+
+[[case]]
+name = "allows JSON.parse inside TypeScript test file"
+law = "correctness/no-bare-json-parse"
+file = "src/service.test.ts"
+code = "export function fixture() { return JSON.parse('{}'); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags production println and dbg while allowing test macros"
+law = "correctness/no-production-stdout"
+file = "src/worker.rs"
+code = """
+pub fn run() {
+    println!("noise");
+    dbg!(42);
+}
+
+#[test]
+fn allowed_in_test() {
+    println!("ok in test");
+}
+"""
+expect_lines = [2, 3]
+
+[[case]]
+name = "allows println inside main.rs entrypoint"
+law = "correctness/no-production-stdout"
+file = "src/main.rs"
+code = "fn main() { println!(\"ok\"); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags production unwrap on exact line while allowing unwrap in tests"
+law = "correctness/no-production-unwrap"
+file = "src/lib.rs"
+code = """
+pub fn parse(s: &str) -> i32 {
+    s.parse::<i32>().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses() {
+        assert_eq!("1".parse::<i32>().unwrap(), 1);
+    }
+}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows Result propagation without unwrap"
+law = "correctness/no-production-unwrap"
+file = "src/lib.rs"
+code = "pub fn parse(s: &str) -> Result<i32, std::num::ParseIntError> { s.parse::<i32>() }\n"
+expect = "pass"
+
+[[case]]
+name = "flags TODO and FIXME in comments on exact lines and ignores string literals"
+law = "correctness/no-todo-comments"
+file = "src/lib.rs"
+code = """
+pub const LABEL: &str = "TODO: string literal is not a comment";
+// TODO: handle timeout
+pub fn run() {}
+// FIXME: retry backoff
+"""
+expect_lines = [2, 4]
+
+[[case]]
+name = "allows regular explanatory comments"
+law = "correctness/no-todo-comments"
+file = "src/lib.rs"
+code = "// Handles bounded retry timeout.\npub fn run() {}\n"
+expect = "pass"

@@ -1,0 +1,110 @@
+# Agent Contract
+
+Lawgiver uses single-letter flags, JSON output, and strict exit codes so coding agents and CI scripts can run it without scraping prose.
+
+## Scenario 1: Discover flags before invoking a command
+
+Agents should query `schema` instead of guessing long flags. Public flags use one hyphen and one character only. Long flags (`--law`, `--help`, `--json`) and multi-character short flags (`-law`, `-help`) fail before execution with exit code `2` and a JSON error pointing to `lawgiver schema <cmd>`.
+
+```powershell
+lawgiver schema -s        # Compact JSON list of all commands
+lawgiver schema -r        # Relation catalog and extractor capability matrix
+lawgiver schema enforce   # Exact switches and exit codes for enforce
+lawgiver help enforce     # Human usage text on stderr (stdout stays empty)
+```
+
+Global switches accepted before or with commands:
+
+| Flag | Effect |
+|---|---|
+| `-C <dir>` | Run against `<dir>` as the repository root |
+| `-z` | Include phase timings, counts, and the five slowest laws in JSON output |
+| `-Z` | Include timings for every evaluated law in JSON output |
+| `-h` | Write usage text to `stderr` (stdout empty) and exit `0` |
+| `-V` | Write `lawgiver v<version>` to `stdout` and exit `0` |
+
+## Scenario 2: Enforce laws in local runs or CI
+
+Run `lawgiver enforce` to scan files against laws in `~/.lawgiver/laws/` and `<repo>/.lawgiver/laws/` and read findings from `stdout`:
+
+```powershell
+lawgiver enforce
+lawgiver -C C:\repos\my-app enforce -l security/no-unsafe-code
+lawgiver enforce -U -q              # CI: skip ~/.lawgiver/laws, omit info findings
+lawgiver enforce -U -f sarif        # CI: emit OASIS SARIF 2.1.0 instead of Lawgiver JSON
+lawgiver enforce -X                 # Opt into repository-defined external extractors
+```
+
+Every standard JSON response uses the same top-level fields (`ok`, `command`, `data`, `timingMs`):
+
+```json
+{
+  "ok": true,
+  "command": "enforce",
+  "data": {
+    "summary": { "filesScanned": 44, "lawsEvaluated": 7, "errors": 0, "warnings": 0 },
+    "findings": []
+  },
+  "timingMs": 21
+}
+```
+
+Branch on exit code without parsing prose:
+
+- `0`: Zero `error`-severity findings.
+- `1`: One or more `error`-severity findings (`data.findings` lists file, line, column, `law_id`, message, and `fix`).
+- `2`: Invalid flags, config or `.dl` parse error, or I/O failure.
+
+## Scenario 3: Gate agent CLI tool calls with `hook`
+
+Place hook `.dl` laws (such as `examples/hooks.dl`) in `~/.lawgiver/laws/` or `<repo>/.lawgiver/laws/`, then connect `lawgiver hook` to your agent CLI:
+
+1. **Copilot CLI one-shot (`lawgiver hook`)**: Wire `lawgiver hook` into `~/.copilot/hooks/lawgiver.json` or `.github/hooks/lawgiver.json` under `preToolUse`. It reads hook JSON from `stdin` (supporting `tool_input`, `toolInput`, `toolArgs` as an object or JSON string, batched `toolCalls` arrays, and `PermissionRequest` payloads) or from `-i <file>`.
+2. **Copilot CLI persistent NDJSON stream (`lawgiver hook -S`)**: Run `lawgiver hook -S` from a long-lived host adapter such as `integrations/copilot-extension/extension.mjs` (using `copilot-lawgiver-bridge.mjs`). It loads `.dl` laws once, reuses one `ancestor_has` and regex cache across lines, evaluates one JSON event per stdin line, writes one JSON decision line to stdout, and exits `0` on stdin EOF. The bundled Copilot extension auto-closes the child after 30 seconds of inactivity so edited laws and new workspace markers reload on the next burst.
+3. **Claude Code and OpenAI Codex CLI (`lawgiver hook -f claude` / `-f codex`)**: Wire `lawgiver hook -f claude` into `~/.claude/settings.json` or `lawgiver hook -f codex` into `~/.codex/hooks.json` or `config.toml`. Both formats emit `hookSpecificOutput` JSON with exit `0` on denials (`PreToolUse` and `PermissionRequest`) and `{}` on allow so normal operator confirmation prompts are never bypassed.
+
+In default `-f copilot` host mode, `lawgiver hook` exits `0` and writes the exact decision JSON Copilot CLI expects:
+
+- Single `PreToolUse` denial: `{"permissionDecision":"deny","permissionDecisionReason":"...","additionalContext":"..."}` (`additionalContext` carries `@context` or falls back to `@fix`).
+- Single `PreToolUse` allow: `{"permissionDecision":"allow"}`.
+- Batched `toolCalls`: a JSON map of denied call IDs to reason strings (`{}` when every call passes).
+- `PermissionRequest`: `{"kind":"no-result"}` on allow, or `{"kind":"reject","feedback":"..."}` on block.
+
+```powershell
+'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook
+# {"permissionDecision":"deny","permissionDecisionReason":"[hooks/no-force-push] Force push commands are blocked by hook policy. Fix: Push without --force or -f, or confirm with the operator first.","additionalContext":"Push without --force or -f, or confirm with the operator first."}
+```
+
+Pass `-f json` in tests or wrapper scripts to receive `ok`, `data.decision` (`allow` or `block`), and `data.findings` with exit code `2` on block. Laws marked `@locked true` in `~/.lawgiver/laws/` cannot be weakened or disabled by a repository. See the dedicated host guides in [docs/agents/copilot-cli.md](agents/copilot-cli.md), [docs/agents/claude-code.md](agents/claude-code.md), and [docs/agents/codex-cli.md](agents/codex-cli.md).
+
+## Scenario 4: Profile a slow run
+
+Default output omits timing breakdowns to keep `stdout` small. Add `-z` to see per-phase durations, cache hit/miss counts, fact counts, and `perf.slowestLaws`, or `-Z` to add `perf.allLaws`:
+
+```powershell
+lawgiver enforce -z
+lawgiver enforce -Z -N    # Force full re-extraction without cache
+```
+
+## Scenario 5: Unit test and benchmark laws with `test`
+
+Run optional `*.test.toml` suites under `.lawgiver/tests/` (or pass explicit files and directories) to verify exact lines, violation counts, hook decisions, and corpus precision/recall:
+
+```powershell
+lawgiver test                     # Run *.test.toml suites for active workspace laws
+lawgiver test examples            # Run all sibling *.test.toml suites in examples/
+lawgiver test -l perf/no-await-in-loop examples/performance.test.toml
+```
+
+Exit codes for `test`: `0` when all suites pass (including when no `*.test.toml` suites exist), `1` when any assertion or precision/recall threshold fails, `2` on invalid flags, bad syntax, or I/O error.
+
+## Scenario 6: Inspect active laws and clean the cache
+
+```powershell
+lawgiver laws           # Active personal and repo laws, lock status, AST hashes, and dedup events
+lawgiver doctor -X      # Verify extractors (including repo extractors), workspace laws, config, and cache access
+lawgiver cache          # Inspect repo cache buckets and backlink status under ~/.lawgiver/cache
+lawgiver clean -n       # Preview deleted-repo buckets and entries older than 30 days
+lawgiver clean -a 14    # Delete orphaned buckets and entries older than 14 days
+lawgiver clean -A       # Wipe all cache buckets
+```

@@ -1,0 +1,81 @@
+@law correctness/no-lint-suppression
+@severity error
+@message "Inline lint suppression is not allowed."
+@fix "Remove the suppression directive and fix the underlying violation."
+@lang any
+
+violation(File, Line, Col, Text) :-
+    suppression(File, Line, Col, Text).
+
+@law correctness/max-fn-params
+@severity warning
+@message "Function declares more than 5 parameters."
+@fix "Group related parameters into a typed options or request struct."
+@lang any
+
+violation(File, Line, Col, Name) :-
+    fn_meta(File, Line, Col, Name, _, _, ParamCount, _),
+    ParamCount > 5.
+
+@law correctness/max-fn-body-lines
+@severity warning
+@message "Function body exceeds 60 lines."
+@fix "Extract focused helper functions to keep control flow readable."
+@lang any
+
+violation(File, Line, Col, Name) :-
+    fn_meta(File, Line, Col, Name, _, _, _, BodyLines),
+    BodyLines > 60.
+
+@law correctness/no-explicit-unit-return
+@severity warning
+@message "Redundant explicit `-> ()` return type on Rust function."
+@fix "Omit `-> ()` from the function signature."
+@lang rust
+
+violation(File, Line, Col, Name) :-
+    rust_unit_return(File, Line, Col, Name).
+
+@law correctness/no-bare-json-parse
+@severity warning
+@message "Unvalidated JSON.parse call in production TypeScript code."
+@fix "Use a schema-validated JSON parser helper."
+@lang ts
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, false),
+    Callee == "JSON.parse",
+    !contains(File, "parse"),
+    !contains(File, "schema").
+
+@law correctness/no-production-stdout
+@severity error
+@message "Direct stdout or stderr print macro in production Rust code."
+@fix "Use the structured output emitter or logger instead of raw print macros."
+@lang rust
+
+violation(File, Line, Col, Macro) :-
+    rust_macro_call(File, Line, Col, Macro, false),
+    matches(Macro, "^(println|print|eprintln|eprint|dbg)$"),
+    !ends_with(File, "main.rs"),
+    !contains(File, "envelope.rs").
+
+@law correctness/no-production-unwrap
+@severity error
+@message "Direct .unwrap() call in production Rust code can panic at runtime."
+@fix "Propagate the error with `?` or handle the None/Err branch explicitly."
+@lang rust
+
+violation(File, Line, Col, Method) :-
+    method_call(File, Line, Col, Method, _, false),
+    Method == "unwrap".
+
+@law correctness/no-todo-comments
+@severity warning
+@message "Unresolved TODO or FIXME marker in source comment."
+@fix "Complete the work or track it in an issue before merging."
+@lang any
+
+violation(File, Line, Col, Text) :-
+    comment(File, Line, Col, Text),
+    matches(Text, "(?i)\\b(TODO|FIXME|XXX)\\b").

@@ -1,0 +1,723 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::facts::FileFacts;
+use crate::CoreError;
+
+pub const BACKLINK_FILE: &str = "repo.json";
+pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub writes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheStatus {
+    pub directory: String,
+    pub entries: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoBacklink {
+    pub repo_root: String,
+    pub repo_hash: String,
+    pub last_accessed_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheBucketSummary {
+    pub bucket_dir: String,
+    pub repo_root: Option<String>,
+    pub repo_exists: bool,
+    pub last_accessed_unix: Option<u64>,
+    pub entries: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheRootStatus {
+    pub cache_root: String,
+    pub exists: bool,
+    pub buckets: usize,
+    pub orphaned_buckets: usize,
+    pub total_entries: usize,
+    pub total_bytes: u64,
+    pub details: Vec<CacheBucketSummary>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CleanOptions {
+    pub max_age_days: u64,
+    pub dry_run: bool,
+    pub all: bool,
+}
+
+impl Default for CleanOptions {
+    fn default() -> Self {
+        Self {
+            max_age_days: DEFAULT_MAX_AGE_DAYS,
+            dry_run: false,
+            all: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanReport {
+    pub cache_root: String,
+    pub dry_run: bool,
+    pub max_age_days: u64,
+    pub removed_buckets: usize,
+    pub orphaned_repos: Vec<String>,
+    pub expired_entries: usize,
+    pub freed_bytes: u64,
+    pub remaining_buckets: usize,
+    pub remaining_entries: usize,
+}
+
+/// Content-addressed flat binary file cache backed by BLAKE3 keys and `postcard`.
+///
+/// Uses plain sharded files on disk with zero database engines and zero daemon processes.
+#[derive(Debug, Clone)]
+pub struct FlatCache {
+    root: PathBuf,
+    repo_root: Option<PathBuf>,
+    repo_hash: Option<String>,
+}
+
+impl FlatCache {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            repo_root: None,
+            repo_hash: None,
+        }
+    }
+
+    /// Creates a per-repo namespaced cache bucket `<cache_root>/<repo_hash>/`
+    /// and records a `repo.json` backlink for `lawgiver clean`.
+    pub fn for_repo(cache_root: impl AsRef<Path>, repo_root: impl AsRef<Path>) -> Self {
+        let canonical = fs::canonicalize(repo_root.as_ref())
+            .unwrap_or_else(|_| repo_root.as_ref().to_path_buf());
+        let display = strip_verbatim_prefix(&canonical);
+        let repo_hash = repo_bucket_hash(&display);
+        let bucket = cache_root.as_ref().join(&repo_hash);
+        let cache = Self {
+            root: bucket,
+            repo_root: Some(PathBuf::from(&display)),
+            repo_hash: Some(repo_hash),
+        };
+        let _ = cache.touch_backlink();
+        cache
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn touch_backlink(&self) -> Result<(), CoreError> {
+        let (Some(repo_root), Some(repo_hash)) = (&self.repo_root, &self.repo_hash) else {
+            return Ok(());
+        };
+        fs::create_dir_all(&self.root)?;
+        let meta = RepoBacklink {
+            repo_root: repo_root.to_string_lossy().to_string(),
+            repo_hash: repo_hash.clone(),
+            last_accessed_unix: unix_now(),
+        };
+        let json = serde_json::to_vec_pretty(&meta)
+            .map_err(|err| CoreError::CacheCodec(err.to_string()))?;
+        fs::write(self.root.join(BACKLINK_FILE), json)?;
+        Ok(())
+    }
+
+    pub fn cache_key(
+        content_hash: &str,
+        extractor_id: &str,
+        extractor_version: &str,
+        rel_path: &str,
+    ) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"lawgiver-cache-v1\0");
+        hasher.update(content_hash.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(extractor_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(extractor_version.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(rel_path.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn entry_path(&self, key: &str) -> PathBuf {
+        let shard = &key[..2];
+        self.root.join(shard).join(format!("{key}.bin"))
+    }
+
+    pub fn get(
+        &self,
+        content_hash: &str,
+        extractor_id: &str,
+        extractor_version: &str,
+        rel_path: &str,
+    ) -> Option<FileFacts> {
+        let key = Self::cache_key(content_hash, extractor_id, extractor_version, rel_path);
+        let path = self.entry_path(&key);
+        let bytes = fs::read(path).ok()?;
+        let facts: FileFacts = postcard::from_bytes(&bytes).ok()?;
+        if facts.content_hash == content_hash
+            && facts.extractor_id == extractor_id
+            && facts.extractor_version == extractor_version
+            && facts.path == rel_path
+        {
+            Some(facts)
+        } else {
+            None
+        }
+    }
+
+    pub fn put(&self, facts: &FileFacts) -> Result<(), CoreError> {
+        let key = Self::cache_key(
+            &facts.content_hash,
+            &facts.extractor_id,
+            &facts.extractor_version,
+            &facts.path,
+        );
+        let path = self.entry_path(&key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let encoded =
+            postcard::to_allocvec(facts).map_err(|err| CoreError::CacheCodec(err.to_string()))?;
+        let tmp_name = format!(
+            ".{key}.{}.{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let tmp_path = path
+            .parent()
+            .unwrap_or(&self.root)
+            .join(tmp_name.replace(['(', ')'], "_"));
+        fs::write(&tmp_path, encoded)?;
+        // Windows rename fails if the destination exists; remove destination and retry once.
+        if fs::rename(&tmp_path, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if let Err(err) = fs::rename(&tmp_path, &path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CoreError::Io(err));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn status(&self) -> Result<CacheStatus, CoreError> {
+        let mut entries = 0usize;
+        let mut bytes = 0u64;
+        if self.root.exists() {
+            for shard in fs::read_dir(&self.root)? {
+                let shard = shard?;
+                if shard.file_type()?.is_dir() {
+                    for entry in fs::read_dir(shard.path())? {
+                        let entry = entry?;
+                        let meta = entry.metadata()?;
+                        if meta.is_file() {
+                            entries += 1;
+                            bytes += meta.len();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(CacheStatus {
+            directory: self.root.to_string_lossy().to_string(),
+            entries,
+            bytes,
+        })
+    }
+
+    pub fn clear(&self) -> Result<usize, CoreError> {
+        if !self.root.exists() {
+            return Ok(0);
+        }
+        let (removed, _, _) = remove_owned_bucket(&self.root, false)?;
+        Ok(removed)
+    }
+
+    /// Inspects all repo buckets under a shared cache root (e.g. `~/.lawgiver/cache`).
+    pub fn inspect_root(cache_root: &Path) -> Result<CacheRootStatus, CoreError> {
+        if !cache_root.exists() {
+            return Ok(CacheRootStatus {
+                cache_root: cache_root.to_string_lossy().to_string(),
+                exists: false,
+                buckets: 0,
+                orphaned_buckets: 0,
+                total_entries: 0,
+                total_bytes: 0,
+                details: Vec::new(),
+            });
+        }
+
+        let mut details = Vec::new();
+        let mut total_entries = 0usize;
+        let mut total_bytes = 0u64;
+        let mut orphaned_buckets = 0usize;
+
+        for entry in fs::read_dir(cache_root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let bucket_path = entry.path();
+            let backlink = read_backlink(&bucket_path);
+            let (entries, bytes) = count_bucket_files(&bucket_path)?;
+            let repo_exists = backlink
+                .as_ref()
+                .map(|b| Path::new(&b.repo_root).exists())
+                .unwrap_or(false);
+            if backlink.is_some() && !repo_exists {
+                orphaned_buckets += 1;
+            }
+            total_entries += entries;
+            total_bytes += bytes;
+            details.push(CacheBucketSummary {
+                bucket_dir: entry.file_name().to_string_lossy().to_string(),
+                repo_root: backlink.as_ref().map(|b| b.repo_root.clone()),
+                repo_exists,
+                last_accessed_unix: backlink.as_ref().map(|b| b.last_accessed_unix),
+                entries,
+                bytes,
+            });
+        }
+
+        details.sort_by(|a, b| a.bucket_dir.cmp(&b.bucket_dir));
+
+        Ok(CacheRootStatus {
+            cache_root: cache_root.to_string_lossy().to_string(),
+            exists: true,
+            buckets: details.len(),
+            orphaned_buckets,
+            total_entries,
+            total_bytes,
+            details,
+        })
+    }
+
+    /// Cleans orphaned repo buckets (deleted repo backlinks) and aged-out cache entries.
+    pub fn clean_root(cache_root: &Path, opts: CleanOptions) -> Result<CleanReport, CoreError> {
+        let mut report = CleanReport {
+            cache_root: cache_root.to_string_lossy().to_string(),
+            dry_run: opts.dry_run,
+            max_age_days: opts.max_age_days,
+            removed_buckets: 0,
+            orphaned_repos: Vec::new(),
+            expired_entries: 0,
+            freed_bytes: 0,
+            remaining_buckets: 0,
+            remaining_entries: 0,
+        };
+
+        if !cache_root.exists() {
+            return Ok(report);
+        }
+
+        let now = SystemTime::now();
+        let max_age = Duration::from_secs(opts.max_age_days.saturating_mul(86_400));
+
+        for entry in fs::read_dir(cache_root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let bucket_path = entry.path();
+            let bucket_name = entry.file_name().to_string_lossy().to_string();
+            // Verify both that `repo.json` parses AND that its recorded hash matches the bucket directory name.
+            let Some(backlink) = read_backlink(&bucket_path) else {
+                continue;
+            };
+            if backlink.repo_hash != bucket_name
+                || repo_bucket_hash(&backlink.repo_root) != backlink.repo_hash
+            {
+                continue;
+            }
+
+            // Full wipe mode (`-A`): remove only owned `.bin` files, empty 2-hex shards, and `repo.json`.
+            if opts.all {
+                let (removed_entries, freed, fully_removed) =
+                    remove_owned_bucket(&bucket_path, opts.dry_run)?;
+                if fully_removed {
+                    report.removed_buckets += 1;
+                } else {
+                    report.remaining_buckets += 1;
+                }
+                report.expired_entries += removed_entries;
+                report.freed_bytes += freed;
+                if !Path::new(&backlink.repo_root).exists() {
+                    report.orphaned_repos.push(backlink.repo_root.clone());
+                }
+                continue;
+            }
+
+            // Orphaned repo backlink check: prune owned cache files if target repository no longer exists.
+            if !Path::new(&backlink.repo_root).exists() {
+                let (removed_entries, freed, fully_removed) =
+                    remove_owned_bucket(&bucket_path, opts.dry_run)?;
+                if fully_removed {
+                    report.removed_buckets += 1;
+                } else {
+                    report.remaining_buckets += 1;
+                }
+                report.orphaned_repos.push(backlink.repo_root.clone());
+                report.expired_entries += removed_entries;
+                report.freed_bytes += freed;
+                continue;
+            }
+
+            // Age-out check on individual owned `<64-hex>.bin` entries inside valid 2-hex-char shards.
+            let mut remaining_in_bucket = 0usize;
+            for shard in fs::read_dir(&bucket_path)? {
+                let shard = shard?;
+                if !shard.file_type()?.is_dir() {
+                    continue;
+                }
+                let shard_name = shard.file_name().to_string_lossy().to_string();
+                if !is_valid_shard_name(&shard_name) {
+                    continue;
+                }
+                let mut shard_remaining = 0usize;
+                for file in fs::read_dir(shard.path())? {
+                    let file = file?;
+                    let meta = file.metadata()?;
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let fname = file.file_name().to_string_lossy().to_string();
+                    if !is_owned_cache_entry_file(&shard_name, &fname) {
+                        continue;
+                    }
+                    let age = meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| now.duration_since(m).ok())
+                        .unwrap_or_default();
+                    if age > max_age {
+                        if !opts.dry_run {
+                            fs::remove_file(file.path())?;
+                        }
+                        report.expired_entries += 1;
+                        report.freed_bytes += meta.len();
+                    } else {
+                        shard_remaining += 1;
+                        remaining_in_bucket += 1;
+                    }
+                }
+                if shard_remaining == 0 && !opts.dry_run {
+                    // Only removes empty shard dirs; preserves unknown files if any were placed there.
+                    let _ = fs::remove_dir(shard.path());
+                }
+            }
+
+            // If bucket has no remaining cache entries and its backlink is aged out, safely prune owned files.
+            let bucket_aged = unix_now().saturating_sub(backlink.last_accessed_unix)
+                > opts.max_age_days.saturating_mul(86_400);
+            if remaining_in_bucket == 0 && bucket_aged {
+                let (_, _, fully_removed) = remove_owned_bucket(&bucket_path, opts.dry_run)?;
+                if fully_removed {
+                    report.removed_buckets += 1;
+                } else {
+                    report.remaining_buckets += 1;
+                }
+            } else {
+                report.remaining_buckets += 1;
+                report.remaining_entries += remaining_in_bucket;
+            }
+        }
+
+        report.orphaned_repos.sort();
+        Ok(report)
+    }
+}
+
+/// Removes ONLY lawgiver-owned `<64-hex>.bin` entries whose prefix matches their 2-hex shard,
+/// empty shard dirs, and `repo.json`. Never removes unknown files (including unrelated `.bin`
+/// files) or non-empty dirs containing user data.
+fn remove_owned_bucket(bucket_path: &Path, dry_run: bool) -> Result<(usize, u64, bool), CoreError> {
+    let mut removed_entries = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut has_unknown = false;
+
+    for entry in fs::read_dir(bucket_path)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if entry.file_type()?.is_dir() && is_valid_shard_name(&name) {
+            let mut shard_has_unknown = false;
+            for child in fs::read_dir(&path)? {
+                let child = child?;
+                let cname = child.file_name().to_string_lossy().to_string();
+                let meta = child.metadata()?;
+                if meta.is_file() && is_owned_cache_entry_file(&name, &cname) {
+                    if !dry_run {
+                        fs::remove_file(child.path())?;
+                    }
+                    removed_entries += 1;
+                    freed_bytes += meta.len();
+                } else {
+                    shard_has_unknown = true;
+                }
+            }
+            if shard_has_unknown {
+                has_unknown = true;
+            } else if !dry_run {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if entry.file_type()?.is_file() && name == BACKLINK_FILE {
+            if !dry_run {
+                fs::remove_file(&path)?;
+            }
+        } else {
+            has_unknown = true;
+        }
+    }
+
+    if !has_unknown && !dry_run && fs::remove_dir(bucket_path).is_err() {
+        has_unknown = true;
+    }
+
+    Ok((removed_entries, freed_bytes, !has_unknown))
+}
+
+fn is_valid_shard_name(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_owned_cache_entry_file(shard_name: &str, file_name: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".bin") else {
+        return false;
+    };
+    is_valid_shard_name(shard_name)
+        && stem.len() == 64
+        && stem.starts_with(shard_name)
+        && stem
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn repo_bucket_hash(normalized_path: &str) -> String {
+    let key = if cfg!(windows) {
+        normalized_path.to_ascii_lowercase()
+    } else {
+        normalized_path.to_owned()
+    };
+    let hash = blake3::hash(key.as_bytes()).to_hex();
+    hash[..16].to_owned()
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    #[cfg(windows)]
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        return stripped.to_owned();
+    }
+    s
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_backlink(bucket_path: &Path) -> Option<RepoBacklink> {
+    let raw = fs::read_to_string(bucket_path.join(BACKLINK_FILE)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn count_bucket_files(bucket_path: &Path) -> Result<(usize, u64), CoreError> {
+    let mut entries = 0usize;
+    let mut bytes = 0u64;
+    for item in fs::read_dir(bucket_path)? {
+        let item = item?;
+        let ft = item.file_type()?;
+        if ft.is_dir() {
+            for file in fs::read_dir(item.path())? {
+                let file = file?;
+                let meta = file.metadata()?;
+                if meta.is_file() {
+                    entries += 1;
+                    bytes += meta.len();
+                }
+            }
+        } else if ft.is_file() {
+            bytes += item.metadata()?.len();
+        }
+    }
+    Ok((entries, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::{RawFact, RawValue};
+
+    #[test]
+    fn round_trip_and_version_invalidation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = FlatCache::new(dir.path().join("cache"));
+        let entry = FileFacts {
+            path: "src/lib.rs".into(),
+            language: "rust".into(),
+            extractor_id: "rust-syn".into(),
+            extractor_version: "1".into(),
+            content_hash: "abc123".into(),
+            facts: vec![RawFact::new(
+                "file",
+                vec![RawValue::str("src/lib.rs"), RawValue::str("rust")],
+            )],
+        };
+
+        assert!(cache.get("abc123", "rust-syn", "1", "src/lib.rs").is_none());
+        cache.put(&entry).expect("put");
+        let loaded = cache
+            .get("abc123", "rust-syn", "1", "src/lib.rs")
+            .expect("cache hit");
+        assert_eq!(loaded, entry);
+        // Changing extractor version must not return stale facts.
+        assert!(cache.get("abc123", "rust-syn", "2", "src/lib.rs").is_none());
+
+        let status = cache.status().expect("status");
+        assert_eq!(status.entries, 1);
+        assert!(status.bytes > 0);
+
+        let cleared = cache.clear().expect("clear");
+        assert_eq!(cleared, 1);
+        assert_eq!(cache.status().expect("status after clear").entries, 0);
+    }
+
+    #[test]
+    fn clean_removes_orphaned_repo_buckets_and_preserves_live_repos() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache_root = root.path().join("cache");
+        let live_repo = root.path().join("live-repo");
+        let gone_repo = root.path().join("gone-repo");
+        fs::create_dir_all(&live_repo).expect("mkdir live");
+        fs::create_dir_all(&gone_repo).expect("mkdir gone");
+
+        let live_cache = FlatCache::for_repo(&cache_root, &live_repo);
+        let gone_cache = FlatCache::for_repo(&cache_root, &gone_repo);
+
+        let sample = FileFacts {
+            path: "src/main.rs".into(),
+            language: "rust".into(),
+            extractor_id: "rust-syn".into(),
+            extractor_version: "1".into(),
+            content_hash: "deadbeef".into(),
+            facts: vec![],
+        };
+        live_cache.put(&sample).expect("put live");
+        gone_cache.put(&sample).expect("put gone");
+
+        // Delete the second repo to make its cache bucket orphaned.
+        fs::remove_dir_all(&gone_repo).expect("remove gone repo");
+
+        let dry = FlatCache::clean_root(
+            &cache_root,
+            CleanOptions {
+                max_age_days: 30,
+                dry_run: true,
+                all: false,
+            },
+        )
+        .expect("dry clean");
+        assert_eq!(dry.removed_buckets, 1);
+        assert_eq!(dry.orphaned_repos.len(), 1);
+        assert_eq!(dry.remaining_buckets, 1);
+        // Dry run must not delete anything yet.
+        assert_eq!(
+            FlatCache::inspect_root(&cache_root).expect("inspect").buckets,
+            2
+        );
+
+        let cleaned = FlatCache::clean_root(
+            &cache_root,
+            CleanOptions {
+                max_age_days: 30,
+                dry_run: false,
+                all: false,
+            },
+        )
+        .expect("real clean");
+        assert_eq!(cleaned.removed_buckets, 1);
+        assert_eq!(cleaned.remaining_buckets, 1);
+        assert_eq!(cleaned.remaining_entries, 1);
+        assert_eq!(
+            FlatCache::inspect_root(&cache_root).expect("inspect after").buckets,
+            1
+        );
+
+        // Unrelated directories lacking repo.json, forged repo.json hashes, and unknown files
+        // inside a real bucket must all survive even full wipe (-A).
+        let unrelated = cache_root.join("not-a-lawgiver-bucket");
+        fs::create_dir_all(&unrelated).expect("mkdir unrelated");
+        let keep_file = unrelated.join("important.txt");
+        fs::write(&keep_file, "do not delete").expect("write keep");
+
+        let forged = cache_root.join("forged-dir");
+        fs::create_dir_all(&forged).expect("mkdir forged");
+        fs::write(
+            forged.join(BACKLINK_FILE),
+            r#"{"repoRoot":"C:\\nonexistent","repoHash":"deadbeef00000000","lastAccessedUnix":1}"#,
+        )
+        .expect("write forged");
+        let forged_note = forged.join("keep.txt");
+        fs::write(&forged_note, "keep").expect("write forged keep");
+
+        let unknown_inside_live = live_cache.root().join("user-note.txt");
+        fs::write(&unknown_inside_live, "do not delete me").expect("write unknown");
+
+        // Unrelated `.bin` file inside a valid 2-hex shard (wrong hash length or wrong shard prefix)
+        // must also survive cleanup.
+        let shard_aa = live_cache.root().join("aa");
+        fs::create_dir_all(&shard_aa).expect("mkdir shard aa");
+        let unrelated_bin = shard_aa.join("unrelated-user-file.bin");
+        fs::write(&unrelated_bin, b"not a lawgiver cache entry").expect("write unrelated bin");
+        let wrong_prefix_bin = shard_aa.join(format!("{}.bin", "b".repeat(64)));
+        fs::write(&wrong_prefix_bin, b"wrong shard prefix").expect("write wrong prefix bin");
+
+        let wipe = FlatCache::clean_root(
+            &cache_root,
+            CleanOptions {
+                max_age_days: 30,
+                dry_run: false,
+                all: true,
+            },
+        )
+        .expect("wipe");
+        assert_eq!(wipe.expired_entries, 1);
+        assert!(keep_file.exists(), "unrelated dir must never be deleted");
+        assert!(forged_note.exists(), "forged repo.json dir must never be deleted");
+        assert!(
+            unknown_inside_live.exists(),
+            "unknown file inside bucket must survive full wipe"
+        );
+        assert!(
+            unrelated_bin.exists(),
+            "unrelated .bin file inside valid shard must survive cleanup"
+        );
+        assert!(
+            wrong_prefix_bin.exists(),
+            "64-hex .bin with mismatched shard prefix must survive cleanup"
+        );
+    }
+}

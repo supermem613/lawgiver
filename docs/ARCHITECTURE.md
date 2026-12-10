@@ -1,0 +1,43 @@
+# Lawgiver Architecture
+
+Lawgiver compiles into one standalone binary organized as a five-crate Cargo workspace.
+
+## Workspace Layout
+
+| Crate | Responsibility |
+|---|---|
+| `lawgiver-core` | Canonical relation names, string interning, `Extractor` trait, Tarjan SCC import graph, and `FlatCache` with `repo.json` backlinks |
+| `lawgiver-datalog` | Recursive-descent `.dl` parser, alpha-renamed semantic AST BLAKE3 hasher, and stratified semi-naive Datalog evaluator |
+| `lawgiver-extract` | `ExtractorRegistry`, `rayon` parallel runner, native Rust (`syn`), TS/JS/JSX (`oxc_parser`), Tree-sitter (`C`, `C++`, `C#`, `Scala`), text, JSON, hook JSON, and external process extractors |
+| `lawgiver-laws` | `lawgiver.toml` loader, layered personal and repository `.dl` loading, `@locked` protection, and three-level deduplication |
+| `lawgiver-cli` | Single-letter argument parser, `-z`/`-Z` performance trace collector, JSON/SARIF output, `*.test.toml` unit/precision runner, and command dispatch |
+
+## Execution Pipeline
+
+`lawgiver enforce` runs in four stages:
+
+1. **Load laws (`load_laws`).** Loads personal laws from `~/.lawgiver/laws/*.dl` and repository laws from `.lawgiver/laws/*.dl`. Applies `lawgiver.toml` overrides while enforcing `@locked true` laws, then collapses duplicates by law ID and canonical AST hash. No laws are enabled unless present in those directories.
+2. **Extract facts and build graph (`extract_and_graph`).** Walks target paths, matches files to extractors, checks the flat BLAKE3 cache, parses cache misses in parallel with `rayon`, merges `FileFacts` into one `FactDatabase`, and computes `import_cycle` and `scc` relations with Tarjan strongly connected components.
+3. **Evaluate laws (`evaluate_laws`).** Evaluates each active `LawProgram` in parallel against the read-only `FactDatabase`. Each worker thread uses a `LocalInterner` overlay so ground string constants do not mutate shared state.
+4. **Deduplicate findings (`dedup_findings`).** Collapses duplicate `(file, line, column, symbol)` findings from the same law or with identical messages while keeping the highest severity, sorts results by file, line, column, severity, and law ID, and exits with code `0` (clean), `1` (error findings), or `2` (invalid arguments or runtime error).
+
+## Flat Binary Cache and Backlink Cleanup
+
+Lawgiver stores cached facts outside repositories at `~/.lawgiver/cache/<repo_hash>/` by default. This keeps `git status` and `sd status` clean and works on read-only checkouts.
+
+Each repository bucket contains:
+
+- `repo.json`: Backlink metadata recording `repoRoot`, `repoHash`, and `lastAccessedUnix`.
+- `<shard>/<entry_hash>.bin`: Sharded `postcard`-serialized `FileFacts` keyed by BLAKE3 of `(content_hash, extractor_id, extractor_version, rel_path)`.
+
+Changing file contents or bumping an extractor version changes the key and invalidates stale entries. Repositories that need an in-repo or CI-local cache can set `cache_dir` in `lawgiver.toml` or pass `-d <dir>`.
+
+Run `lawgiver clean` to reclaim space:
+
+- Buckets whose `repo.json` backlink points to a deleted directory are removed.
+- Individual `.bin` files older than the `-a <days>` threshold (default `30` days) are removed.
+- Pass `-n` for a dry run without deleting files, or `-A` to wipe all buckets.
+
+## Performance Tracing
+
+Every command records wall-clock `timingMs`. Pass `-z` to include a `perf` object with phase durations, cache hit and miss counts, total facts, relation counts, and the five slowest laws. Pass `-Z` to include timings for every evaluated law.
