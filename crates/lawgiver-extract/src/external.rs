@@ -517,7 +517,9 @@ mod tests {
                     "-File".into(),
                     script.to_string_lossy().to_string(),
                 ],
-                Duration::from_millis(1800),
+                // Cold powershell.exe startup on GitHub windows-latest VMs exceeded 1800ms before
+                // writing the PID file. 5s clears cold startup while staying far below the 30s ping.
+                Duration::from_secs(5),
             )
         };
         #[cfg(not(windows))]
