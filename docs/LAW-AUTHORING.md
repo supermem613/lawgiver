@@ -28,7 +28,7 @@ Supported directives:
 - `@message "<text>"`: Default diagnostic message when the `violation` head has four arguments.
 - `@fix "<text>"`: Fix guidance attached to each finding.
 - `@context "<text>"`: Optional extra guidance emitted as `additionalContext` when a `PreToolUse` hook denies or warns on a call. When omitted, `additionalContext` falls back to `@fix`. Does not affect the law's semantic AST hash.
-- `@lang <tag>`: Active language filter tag (`rust`, `ts`, `c`, `cpp`, `csharp`, `scala`, `text`, `json`, `hook`). Lawgiver skips extractors that no active law needs, and filters evaluation results to files tagged with `<tag>`. Shared `.h` headers match both `c` and `cpp`.
+- `@lang <tag>`: Active language filter tag (`rust`, `ts`, `c`, `cpp`, `csharp`, `scala`, `text`, `json`, `yaml`, `toml`, `hook`). Lawgiver skips extractors that no active law needs, and filters evaluation results to files tagged with `<tag>`. Shared `.h` headers match both `c` and `cpp`.
 - `@locked true|false`: Prevents repository laws or `lawgiver.toml` overrides from disabling, weakening, or replacing a personal-layer law.
 
 ## Law Unit Tests and Precision Suites (`lawgiver test`)
@@ -109,7 +109,7 @@ lawgiver test examples
 lawgiver test -l perf/no-await-in-loop examples/performance.test.toml
 ```
 
-See the nine pure `.dl` pillar files and sibling `*.test.toml` suites in `examples/` (`architecture`, `correctness`, `dead-code`, `performance`, `security`, `testing`, `hooks`, `skills`, and `docs`) for both minimal unit tests and false-positive boundary suites.
+See the 13 pure `.dl` starter files and sibling `*.test.toml` suites in `examples/` (`architecture`, `correctness`, `data-registry`, `dead-code`, `docs`, `hooks`, `performance`, `rust-guards`, `security`, `skills`, `testing`, `toml-manifest`, and `yaml-ci`) for both minimal unit tests and false-positive boundary suites.
 
 ## Violation Head Shapes
 

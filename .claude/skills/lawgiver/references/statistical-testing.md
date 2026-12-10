@@ -44,7 +44,7 @@ Key test primitives:
 - **Exact line scoring:** Prefer `expect_lines = [L1, L2]` over `expect = "fail"`. `lawgiver test` computes true positives (expected lines hit), false positives (unexpected lines flagged), and false negatives (expected lines missed) across the whole suite.
 - **Multi-file and fixture cases:** Use `fixture = "fixtures/real_sample.rs"` or `[case.files]` / `[case.fixtures]` for real repository files and cross-file graph tests (`import` cycles, dead exports).
 - **Hook cases:** Set `hook = { event = "PreToolUse", tool = "Bash", command = "..." }`, optional `markers = [".sd"]`, `cwd = "/repo/sub"`, `sessionEdited = [...]`, `sessionTestRun = true`, and assert `expect_decision`, `expect_contains`, and `expect_context_contains`.
-- **Scaling cases:** Use `repeat = N` when testing line-count thresholds without pasting hundreds of lines.
+- **Scaling cases:** Use `repeat = { text = "...\n", count = N }` when testing line-count thresholds without pasting hundreds of lines.
 
 ## Step 3: Build a High-Signal Statistical Corpus
 

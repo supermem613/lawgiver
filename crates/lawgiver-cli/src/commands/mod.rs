@@ -6,9 +6,10 @@ pub mod diff;
 pub mod doctor;
 pub mod enforce;
 pub mod hook;
+pub mod hook_install;
+pub mod init;
 pub mod laws;
 pub mod schema;
-pub mod sync;
 pub mod test;
 
 use std::io::Write;
@@ -41,7 +42,10 @@ pub fn dispatch<W1: Write, W2: Write>(
         CommandSpec::Approve(opts) => approve::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Baseline(opts) => baseline::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Diff(opts) => diff::run(opts, &inv.global, cwd, started, stdout),
-        CommandSpec::Sync(opts) => sync::run(opts, &inv.global, cwd, started, stdout),
+        CommandSpec::HookInstall(opts) => {
+            hook_install::run(opts, &inv.global, cwd, started, stdout)
+        }
+        CommandSpec::Init(opts) => init::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Cache(opts) => cache::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Clean(opts) => clean::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Doctor(opts) => doctor::run(opts, &inv.global, cwd, started, stdout),

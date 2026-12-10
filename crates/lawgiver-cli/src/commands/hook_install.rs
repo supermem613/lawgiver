@@ -6,69 +6,86 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::args::{GlobalOpts, SyncAgent, SyncOpts};
+use crate::args::{GlobalOpts, HookInstallAgent, HookInstallOpts};
 use crate::commands::{write_err, write_ok};
 use crate::perf::PerfCollector;
 use crate::RunOutcome;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SyncFileResult {
-    agent: &'static str,
-    path: String,
-    action: &'static str,
+pub struct HookInstallFileResult {
+    pub agent: &'static str,
+    pub path: String,
+    pub action: &'static str,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SyncOutput {
+struct HookInstallOutput {
     dry_run: bool,
-    files: Vec<SyncFileResult>,
+    files: Vec<HookInstallFileResult>,
 }
 
 pub fn run<W: Write>(
-    opts: SyncOpts,
+    opts: HookInstallOpts,
     global: &GlobalOpts,
     cwd: &Path,
     started: Instant,
     stdout: &mut W,
 ) -> RunOutcome {
     let perf = PerfCollector::new(global.perf, started);
-    let agents: Vec<SyncAgent> = match opts.agent {
-        SyncAgent::All => vec![SyncAgent::Copilot, SyncAgent::Claude, SyncAgent::Codex],
+    match install_agent_hooks(opts.agent, opts.dry_run, cwd) {
+        Ok(files) => write_ok(
+            "hook-install",
+            HookInstallOutput {
+                dry_run: opts.dry_run,
+                files,
+            },
+            started,
+            perf.finish(),
+            0,
+            stdout,
+        ),
+        Err(err) => write_err(
+            "hook-install",
+            "io_error",
+            err,
+            None,
+            started,
+            perf.finish(),
+            stdout,
+        ),
+    }
+}
+
+pub fn install_agent_hooks(
+    agent: HookInstallAgent,
+    dry_run: bool,
+    cwd: &Path,
+) -> Result<Vec<HookInstallFileResult>, String> {
+    let agents: Vec<HookInstallAgent> = match agent {
+        HookInstallAgent::All => vec![
+            HookInstallAgent::Copilot,
+            HookInstallAgent::Claude,
+            HookInstallAgent::Codex,
+        ],
         other => vec![other],
     };
 
     let mut results = Vec::new();
-    for agent in agents {
-        let res = match agent {
-            SyncAgent::Claude => sync_claude(cwd, opts.dry_run),
-            SyncAgent::Codex => sync_codex(cwd, opts.dry_run),
-            SyncAgent::Copilot => sync_copilot(cwd, opts.dry_run),
-            SyncAgent::All => unreachable!(),
+    for target in agents {
+        let item = match target {
+            HookInstallAgent::Claude => install_claude(cwd, dry_run)?,
+            HookInstallAgent::Codex => install_codex(cwd, dry_run)?,
+            HookInstallAgent::Copilot => install_copilot(cwd, dry_run)?,
+            HookInstallAgent::All => unreachable!(),
         };
-        match res {
-            Ok(item) => results.push(item),
-            Err(err) => {
-                return write_err("sync", "io_error", err, None, started, perf.finish(), stdout);
-            }
-        }
+        results.push(item);
     }
-
-    write_ok(
-        "sync",
-        SyncOutput {
-            dry_run: opts.dry_run,
-            files: results,
-        },
-        started,
-        perf.finish(),
-        0,
-        stdout,
-    )
+    Ok(results)
 }
 
-fn sync_claude(cwd: &Path, dry_run: bool) -> Result<SyncFileResult, String> {
+fn install_claude(cwd: &Path, dry_run: bool) -> Result<HookInstallFileResult, String> {
     let path = cwd.join(".claude").join("settings.json");
     let mut root: Value = if path.is_file() {
         let raw = fs::read_to_string(&path)
@@ -103,10 +120,10 @@ fn sync_claude(cwd: &Path, dry_run: bool) -> Result<SyncFileResult, String> {
         }
     }
 
-    write_sync_json("claude", &path, &root, dry_run)
+    write_hook_json("claude", &path, &root, dry_run)
 }
 
-fn sync_codex(cwd: &Path, dry_run: bool) -> Result<SyncFileResult, String> {
+fn install_codex(cwd: &Path, dry_run: bool) -> Result<HookInstallFileResult, String> {
     let path = cwd.join(".codex").join("hooks.json");
     let mut root: Value = if path.is_file() {
         let raw = fs::read_to_string(&path)
@@ -140,10 +157,10 @@ fn sync_codex(cwd: &Path, dry_run: bool) -> Result<SyncFileResult, String> {
         }
     }
 
-    write_sync_json("codex", &path, &root, dry_run)
+    write_hook_json("codex", &path, &root, dry_run)
 }
 
-fn sync_copilot(cwd: &Path, dry_run: bool) -> Result<SyncFileResult, String> {
+fn install_copilot(cwd: &Path, dry_run: bool) -> Result<HookInstallFileResult, String> {
     let path = cwd.join(".github").join("hooks").join("lawgiver.json");
     let cmd = "lawgiver hook -f copilot";
     let entry = json!([{
@@ -160,20 +177,24 @@ fn sync_copilot(cwd: &Path, dry_run: bool) -> Result<SyncFileResult, String> {
             "agentStop": entry
         }
     });
-    write_sync_json("copilot", &path, &root, dry_run)
+    write_hook_json("copilot", &path, &root, dry_run)
 }
 
-fn write_sync_json(
+fn write_hook_json(
     agent: &'static str,
     path: &PathBuf,
     value: &Value,
     dry_run: bool,
-) -> Result<SyncFileResult, String> {
+) -> Result<HookInstallFileResult, String> {
     let existed = path.is_file();
     let rendered = serde_json::to_string_pretty(value)
         .map_err(|e| format!("failed to serialize JSON for {}: {e}", path.display()))?;
     let action = if dry_run {
-        if existed { "would_update" } else { "would_create" }
+        if existed {
+            "would_update"
+        } else {
+            "would_create"
+        }
     } else {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -181,9 +202,13 @@ fn write_sync_json(
         }
         fs::write(path, format!("{rendered}\n"))
             .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-        if existed { "updated" } else { "created" }
+        if existed {
+            "updated"
+        } else {
+            "created"
+        }
     };
-    Ok(SyncFileResult {
+    Ok(HookInstallFileResult {
         agent,
         path: path.to_string_lossy().to_string(),
         action,

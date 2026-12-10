@@ -2,6 +2,17 @@
 
 Introduce new laws without breaking existing developer flow by progressing through four stages.
 
+## Stage 0: Repository Scaffolding (`lawgiver init`)
+
+Bootstrap a new repository in one command:
+
+```bash
+lawgiver init -p core -g -w        # lawgiver.toml, starter law+test, GitHub Actions CI, zero-install wrapper
+lawgiver init -p hooks -a all      # starter hook laws + Copilot, Claude Code, and Codex CLI hook configs
+```
+
+In GitHub Actions, `uses: supermem613/lawgiver@main` installs `latest` by default with SHA-256 verification and `RUNNER_TOOL_CACHE` caching (or accepts `version: vX.Y.Z` to pin). For local contributors without `lawgiver` on `PATH`, `scripts/lawgiver.mjs` (from `-w`) prefers local `PATH` and otherwise downloads the latest verified release binary into `~/.lawgiver/bin/` once.
+
 ## Stage 1: Shadow Calibration
 
 Tag a new or heuristic law with `@severity shadow`. Violations append to `.lawgiver/shadow.jsonl` without failing CI or blocking hooks. Run over real commits and coding-agent sessions, inspect `.lawgiver/shadow.jsonl` for false positives, and fold every discovered FP into `<stem>.test.toml` before promotion.

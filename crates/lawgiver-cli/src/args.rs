@@ -79,7 +79,7 @@ pub struct DiffOpts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncAgent {
+pub enum HookInstallAgent {
     Copilot,
     Claude,
     Codex,
@@ -87,8 +87,28 @@ pub enum SyncAgent {
 }
 
 #[derive(Debug, Clone)]
-pub struct SyncOpts {
-    pub agent: SyncAgent,
+pub struct HookInstallOpts {
+    pub agent: HookInstallAgent,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitPack {
+    Core,
+    Hooks,
+    Skills,
+    Security,
+    Docs,
+    All,
+}
+
+#[derive(Debug, Clone)]
+pub struct InitOpts {
+    pub packs: Vec<InitPack>,
+    pub with_ci: bool,
+    pub with_wrapper: bool,
+    pub agent: Option<HookInstallAgent>,
+    pub force: bool,
     pub dry_run: bool,
 }
 
@@ -162,7 +182,8 @@ pub enum CommandSpec {
     Approve(ApproveOpts),
     Baseline(BaselineOpts),
     Diff(DiffOpts),
-    Sync(SyncOpts),
+    HookInstall(HookInstallOpts),
+    Init(InitOpts),
     Cache(CacheOpts),
     Clean(CleanOpts),
     Doctor(DoctorOpts),
@@ -333,7 +354,8 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
         "approve" => parse_approve(rest, &mut global)?,
         "baseline" => parse_baseline(rest, &mut global)?,
         "diff" => parse_diff(rest, &mut global)?,
-        "sync" => parse_sync(rest, &mut global)?,
+        "hook-install" => parse_hook_install(rest, &mut global)?,
+        "init" => parse_init(rest, &mut global)?,
         "cache" => parse_cache(rest, &mut global)?,
         "clean" => parse_clean(rest, &mut global)?,
         "doctor" => parse_doctor(rest, &mut global)?,
@@ -344,7 +366,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
                 command: Some(unknown.to_owned()),
                 message: format!("Unknown command `{unknown}`."),
                 hint: Some(
-                    "Valid commands: enforce, hook, laws, test, approve, baseline, diff, sync, cache, clean, doctor, schema, help."
+                    "Valid commands: enforce, hook, hook-install, init, laws, test, approve, baseline, diff, cache, clean, doctor, schema, help."
                         .into(),
                 ),
                 schema: Some("lawgiver schema".into()),
@@ -886,9 +908,25 @@ fn parse_diff(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
     Ok(CommandSpec::Diff(opts))
 }
 
-fn parse_sync(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
-    let mut opts = SyncOpts {
-        agent: SyncAgent::All,
+fn parse_agent_value(raw: &str, cmd: &str) -> Result<HookInstallAgent, MatrixError> {
+    match raw {
+        "copilot" => Ok(HookInstallAgent::Copilot),
+        "claude" => Ok(HookInstallAgent::Claude),
+        "codex" => Ok(HookInstallAgent::Codex),
+        "all" => Ok(HookInstallAgent::All),
+        other => Err(MatrixError {
+            code: "invalid_args".into(),
+            command: Some(cmd.into()),
+            message: format!("Unsupported agent `{other}` for `-a`."),
+            hint: Some("Valid agents: copilot, claude, codex, all.".into()),
+            schema: Some(format!("lawgiver schema {cmd}")),
+        }),
+    }
+}
+
+fn parse_hook_install(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+    let mut opts = HookInstallOpts {
+        agent: HookInstallAgent::All,
         dry_run: false,
     };
 
@@ -898,40 +936,90 @@ fn parse_sync(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
         match arg.as_str() {
             "-z" => global.perf = PerfMode::Summary,
             "-Z" => global.perf = PerfMode::Verbose,
-            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("sync"))?),
+            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("hook-install"))?),
             "-n" => opts.dry_run = true,
             "-a" => {
-                let raw = take_value(args, &mut i, "-a", Some("sync"))?;
-                opts.agent = match raw.as_str() {
-                    "copilot" => SyncAgent::Copilot,
-                    "claude" => SyncAgent::Claude,
-                    "codex" => SyncAgent::Codex,
-                    "all" => SyncAgent::All,
-                    other => {
-                        return Err(MatrixError {
-                            code: "invalid_args".into(),
-                            command: Some("sync".into()),
-                            message: format!("Unsupported agent `{other}` for `-a`."),
-                            hint: Some("Valid agents: copilot, claude, codex, all.".into()),
-                            schema: Some("lawgiver schema sync".into()),
-                        });
-                    }
-                };
+                let raw = take_value(args, &mut i, "-a", Some("hook-install"))?;
+                opts.agent = parse_agent_value(&raw, "hook-install")?;
             }
             other => {
                 return Err(MatrixError {
                     code: "invalid_args".into(),
-                    command: Some("sync".into()),
-                    message: format!("Unknown argument `{other}` for `sync`."),
-                    hint: Some("Run `lawgiver schema sync` to inspect valid flags.".into()),
-                    schema: Some("lawgiver schema sync".into()),
+                    command: Some("hook-install".into()),
+                    message: format!("Unknown argument `{other}` for `hook-install`."),
+                    hint: Some("Run `lawgiver schema hook-install` to inspect valid flags.".into()),
+                    schema: Some("lawgiver schema hook-install".into()),
                 });
             }
         }
         i += 1;
     }
 
-    Ok(CommandSpec::Sync(opts))
+    Ok(CommandSpec::HookInstall(opts))
+}
+
+fn parse_init(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+    let mut opts = InitOpts {
+        packs: Vec::new(),
+        with_ci: false,
+        with_wrapper: false,
+        agent: None,
+        force: false,
+        dry_run: false,
+    };
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-z" => global.perf = PerfMode::Summary,
+            "-Z" => global.perf = PerfMode::Verbose,
+            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("init"))?),
+            "-g" => opts.with_ci = true,
+            "-w" => opts.with_wrapper = true,
+            "-f" => opts.force = true,
+            "-n" => opts.dry_run = true,
+            "-a" => {
+                let raw = take_value(args, &mut i, "-a", Some("init"))?;
+                opts.agent = Some(parse_agent_value(&raw, "init")?);
+            }
+            "-p" => {
+                let raw = take_value(args, &mut i, "-p", Some("init"))?;
+                let pack = match raw.as_str() {
+                    "core" => InitPack::Core,
+                    "hooks" => InitPack::Hooks,
+                    "skills" => InitPack::Skills,
+                    "security" => InitPack::Security,
+                    "docs" => InitPack::Docs,
+                    "all" => InitPack::All,
+                    other => {
+                        return Err(MatrixError {
+                            code: "invalid_args".into(),
+                            command: Some("init".into()),
+                            message: format!("Unsupported pack `{other}` for `-p`."),
+                            hint: Some(
+                                "Valid packs: core, hooks, skills, security, docs, all.".into(),
+                            ),
+                            schema: Some("lawgiver schema init".into()),
+                        });
+                    }
+                };
+                opts.packs.push(pack);
+            }
+            other => {
+                return Err(MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("init".into()),
+                    message: format!("Unknown argument `{other}` for `init`."),
+                    hint: Some("Run `lawgiver schema init` to inspect valid flags.".into()),
+                    schema: Some("lawgiver schema init".into()),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CommandSpec::Init(opts))
 }
 
 #[cfg(test)]

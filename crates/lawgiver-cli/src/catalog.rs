@@ -426,7 +426,7 @@ static DIFF_FLAGS: &[FlagSchema] = &[
     },
 ];
 
-static SYNC_FLAGS: &[FlagSchema] = &[
+static HOOK_INSTALL_FLAGS: &[FlagSchema] = &[
     FlagSchema {
         flag: "-a",
         value: Some("<agent>"),
@@ -438,6 +438,45 @@ static SYNC_FLAGS: &[FlagSchema] = &[
         value: None,
         repeatable: false,
         description: "Dry run: report target files without writing",
+    },
+];
+
+static INIT_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-p",
+        value: Some("<pack>"),
+        repeatable: true,
+        description: "Starter law pack to install: core (default), hooks, skills, security, docs, or all",
+    },
+    FlagSchema {
+        flag: "-g",
+        value: None,
+        repeatable: false,
+        description: "Generate .github/workflows/lawgiver.yml CI workflow using supermem613/lawgiver",
+    },
+    FlagSchema {
+        flag: "-w",
+        value: None,
+        repeatable: false,
+        description: "Install cross-platform scripts/lawgiver.mjs bootstrap wrapper for zero-install clones",
+    },
+    FlagSchema {
+        flag: "-a",
+        value: Some("<agent>"),
+        repeatable: false,
+        description: "Also install hook configs for copilot, claude, codex, or all",
+    },
+    FlagSchema {
+        flag: "-f",
+        value: None,
+        repeatable: false,
+        description: "Overwrite existing files instead of skipping them",
+    },
+    FlagSchema {
+        flag: "-n",
+        value: None,
+        repeatable: false,
+        description: "Dry run: report planned files without writing",
     },
 ];
 
@@ -507,11 +546,18 @@ pub static COMMANDS: &[CommandSchema] = &[
         flags: DIFF_FLAGS,
     },
     CommandSchema {
-        name: "sync",
-        summary: "Generate or merge hook config files for Copilot CLI, Claude Code, and Codex CLI",
-        usage: "lawgiver sync [-a copilot|claude|codex|all] [-n] [-z|-Z]",
+        name: "hook-install",
+        summary: "Install or merge hook config files for Copilot CLI, Claude Code, and Codex CLI",
+        usage: "lawgiver hook-install [-a copilot|claude|codex|all] [-n] [-z|-Z]",
         exit_codes: &["0: success", "2: invalid arguments or I/O error"],
-        flags: SYNC_FLAGS,
+        flags: HOOK_INSTALL_FLAGS,
+    },
+    CommandSchema {
+        name: "init",
+        summary: "Scaffold lawgiver.toml, starter .lawgiver/laws packs, optional CI workflow, bootstrap wrapper, and agent hooks",
+        usage: "lawgiver init [-p core|hooks|skills|security|docs|all] [-g] [-w] [-a copilot|claude|codex|all] [-f] [-n] [-z|-Z]",
+        exit_codes: &["0: initialized", "2: invalid arguments or I/O error"],
+        flags: INIT_FLAGS,
     },
     CommandSchema {
         name: "cache",

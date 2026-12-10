@@ -1,0 +1,114 @@
+name: "Setup Lawgiver"
+description: "Install the Lawgiver Datalog policy engine CLI from GitHub Releases with SHA-256 verification and tool caching."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  version:
+    description: "Release tag to install (for example 'latest' or 'v0.1.0'). Defaults to 'latest'."
+    required: false
+    default: "latest"
+  repo:
+    description: "GitHub repository hosting Lawgiver releases."
+    required: false
+    default: "supermem613/lawgiver"
+  token:
+    description: "Optional GitHub token (needed only when fetching releases from a private fork)."
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: "Resolved Lawgiver release tag installed onto PATH."
+    value: ${{ steps.install.outputs.version }}
+  path:
+    description: "Directory added to PATH containing the lawgiver binary."
+    value: ${{ steps.install.outputs.path }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+
+        repo="${INPUT_REPO}"
+        requested="${INPUT_VERSION:-latest}"
+
+        curl_auth=()
+        if [ -n "${INPUT_TOKEN}" ]; then
+          curl_auth=(-H "Authorization: Bearer ${INPUT_TOKEN}")
+        fi
+
+        if [ "${requested}" = "latest" ]; then
+          resolved_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "${curl_auth[@]}" "https://github.com/${repo}/releases/latest")"
+          tag="${resolved_url##*/}"
+          if [ -z "${tag}" ] || [ "${tag}" = "latest" ] || [ "${tag}" = "releases" ]; then
+            echo "Failed to resolve latest release tag for ${repo}" >&2
+            exit 1
+          fi
+        else
+          tag="${requested}"
+          [[ "${tag}" == v* ]] || tag="v${tag}"
+        fi
+
+        case "${RUNNER_OS}" in
+          Linux)   os="linux"; ext="tar.gz"; bin="lawgiver" ;;
+          macOS)   os="darwin"; ext="tar.gz"; bin="lawgiver" ;;
+          Windows) os="windows"; ext="zip"; bin="lawgiver.exe" ;;
+          *) echo "Unsupported RUNNER_OS: ${RUNNER_OS}" >&2; exit 1 ;;
+        esac
+
+        case "${RUNNER_ARCH}" in
+          X64)   arch="x86_64" ;;
+          ARM64) arch="aarch64" ;;
+          *) echo "Unsupported RUNNER_ARCH: ${RUNNER_ARCH}" >&2; exit 1 ;;
+        esac
+
+        asset="lawgiver-${os}-${arch}.${ext}"
+        cache_dir="${RUNNER_TOOL_CACHE}/lawgiver/${tag}/${os}-${arch}"
+
+        if [ ! -f "${cache_dir}/${bin}" ]; then
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          base_url="https://github.com/${repo}/releases/download/${tag}"
+          curl -fsSL "${curl_auth[@]}" "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
+          curl -fsSL "${curl_auth[@]}" "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+
+          expected="$(awk -v f="${asset}" '$2 == f || $2 == "*"f { print $1; exit }' "${tmp_dir}/checksums.txt")"
+          if [ -z "${expected}" ]; then
+            echo "Checksum entry for ${asset} not found in checksums.txt" >&2
+            exit 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${tmp_dir}/${asset}" | awk '{ print $1 }')"
+          else
+            actual="$(shasum -a 256 "${tmp_dir}/${asset}" | awk '{ print $1 }')"
+          fi
+
+          if [ "${actual}" != "${expected}" ]; then
+            echo "SHA-256 mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
+            exit 1
+          fi
+
+          mkdir -p "${cache_dir}"
+          if [ "${ext}" = "zip" ]; then
+            unzip -oq "${tmp_dir}/${asset}" -d "${cache_dir}"
+          else
+            tar -xzf "${tmp_dir}/${asset}" -C "${cache_dir}"
+            chmod +x "${cache_dir}/${bin}"
+          fi
+        fi
+
+        echo "${cache_dir}" >> "${GITHUB_PATH}"
+        echo "version=${tag}" >> "${GITHUB_OUTPUT}"
+        echo "path=${cache_dir}" >> "${GITHUB_OUTPUT}"
+        echo "Installed lawgiver ${tag} (${os}-${arch}) to ${cache_dir}"

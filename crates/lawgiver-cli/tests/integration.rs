@@ -1883,7 +1883,7 @@ violation(F, L, C, T) :- suppression(F, L, C, T).
     assert!(kinds.contains(&"decision_weakened"));
     assert!(kinds.contains(&"unlocked"));
 
-    // 3. `lawgiver sync` preserves existing Claude settings keys and writes all 3 agent configs.
+    // 3. `lawgiver hook-install` preserves existing Claude settings keys and writes all 3 agent configs.
     let claude_dir = head_dir.path().join(".claude");
     fs::create_dir_all(&claude_dir).expect("mkdir .claude");
     fs::write(
@@ -1892,12 +1892,14 @@ violation(F, L, C, T) :- suppression(F, L, C, T).
     )
     .expect("seed claude settings");
 
-    let (dry_code, dry_out, _) = run_cli(&["-C", &head_s, "sync", "-a", "all", "-n"]);
-    assert_eq!(dry_code, 0, "sync dry-run must succeed:\n{dry_out}");
+    let (dry_code, dry_out, _) = run_cli(&["-C", &head_s, "hook-install", "-a", "all", "-n"]);
+    assert_eq!(dry_code, 0, "hook-install dry-run must succeed:\n{dry_out}");
     assert!(!head_dir.path().join(".codex").join("hooks.json").exists());
 
-    let (sync_code, sync_out, _) = run_cli(&["-C", &head_s, "sync", "-a", "all"]);
-    assert_eq!(sync_code, 0, "sync must succeed:\n{sync_out}");
+    let (hi_code, hi_out, _) = run_cli(&["-C", &head_s, "hook-install", "-a", "all"]);
+    assert_eq!(hi_code, 0, "hook-install must succeed:\n{hi_out}");
+    let hi_json = parse_json(&hi_out);
+    assert_eq!(hi_json["command"], "hook-install");
     let claude_json: Value = serde_json::from_str(
         &fs::read_to_string(claude_dir.join("settings.json")).expect("read claude settings"),
     )
@@ -2731,4 +2733,62 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
     assert_eq!(d2_code, 0, "doctor must be healthy on valid v1 artifacts:\n{d2_out}");
     let d2_json = parse_json(&d2_out);
     assert_eq!(d2_json["data"]["healthy"], true);
+}
+
+#[test]
+fn init_scaffolds_packs_ci_wrapper_and_hooks_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let root_s = root.to_string_lossy().to_string();
+
+    // 1. Dry-run reports planned files without writing anything.
+    let (dry_code, dry_out, _) = run_cli(&[
+        "-C", &root_s, "init", "-p", "all", "-g", "-w", "-a", "all", "-n",
+    ]);
+    assert_eq!(dry_code, 0, "init dry-run must succeed:\n{dry_out}");
+    let dry_json = parse_json(&dry_out);
+    assert_eq!(dry_json["command"], "init");
+    assert_eq!(dry_json["data"]["dryRun"], true);
+    assert!(!root.join("lawgiver.toml").exists());
+    assert!(!root.join(".lawgiver").exists());
+
+    // 2. Full init writes config, all 5 starter packs + tests, CI workflow, wrapper, and hooks.
+    let (code, out, _) = run_cli(&[
+        "-C", &root_s, "init", "-p", "all", "-g", "-w", "-a", "all",
+    ]);
+    assert_eq!(code, 0, "init must succeed:\n{out}");
+    assert!(root.join("lawgiver.toml").is_file());
+    for stem in ["core", "hooks", "skills", "security", "docs"] {
+        assert!(root.join(".lawgiver").join("laws").join(format!("{stem}.dl")).is_file());
+        assert!(root.join(".lawgiver").join("laws").join(format!("{stem}.test.toml")).is_file());
+    }
+    let ci_yml = fs::read_to_string(root.join(".github").join("workflows").join("lawgiver.yml"))
+        .expect("read lawgiver.yml");
+    assert!(ci_yml.contains("supermem613/lawgiver@main"));
+    assert!(ci_yml.contains("version: latest"));
+    assert!(root.join("scripts").join("lawgiver.mjs").is_file());
+    assert!(root.join(".claude").join("settings.json").is_file());
+    assert!(root.join(".codex").join("hooks.json").is_file());
+    assert!(root.join(".github").join("hooks").join("lawgiver.json").is_file());
+
+    // 3. Re-running init without -f skips existing files; -f overwrites.
+    let (skip_code, skip_out, _) = run_cli(&["-C", &root_s, "init"]);
+    assert_eq!(skip_code, 0, "repeat init must succeed:\n{skip_out}");
+    let skip_json = parse_json(&skip_out);
+    assert_eq!(skip_json["data"]["files"][0]["action"], "skipped");
+
+    let (force_code, force_out, _) = run_cli(&["-C", &root_s, "init", "-f"]);
+    assert_eq!(force_code, 0, "init -f must succeed:\n{force_out}");
+    let force_json = parse_json(&force_out);
+    assert_eq!(force_json["data"]["files"][0]["action"], "overwritten");
+
+    // 4. Every generated starter law pack passes `lawgiver test` out of the box.
+    let (test_code, test_out, test_err) =
+        run_cli(&["-C", &root_s, "test", "-U", ".lawgiver/laws"]);
+    assert_eq!(
+        test_code, 0,
+        "generated starter suites must pass lawgiver test:\n{test_err}\n{test_out}"
+    );
+    let test_json = parse_json(&test_out);
+    assert_eq!(test_json["data"]["summary"]["casesFailed"], 0);
 }

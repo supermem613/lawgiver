@@ -3,12 +3,12 @@ name: lawgiver
 description: Use when authoring Lawgiver Datalog (.dl) laws, harvesting existing repo lints or tests into Lawgiver rules, writing statistical precision and recall test suites (*.test.toml), wiring Copilot CLI, Claude Code, or Codex CLI hooks, linting SKILL.md or AGENTS.md files, or rolling out baselines and CI gates.
 compatibility: Requires lawgiver CLI on PATH.
 metadata:
-  version: 0.1.0
+  version: 0.2.0
 ---
 
 # Lawgiver - Deterministic Policy Authoring, Testing, and Rollout
 
-Lawgiver compiles declarative Datalog (`.dl`) laws over tree-sitter AST, Markdown, JSON, shell-AST, git-diff, and agent-hook facts into one deterministic enforcement engine.
+Lawgiver compiles declarative Datalog (`.dl`) laws over AST, Markdown, JSON, YAML, TOML, shell-AST, git-diff, and agent-hook facts into one deterministic enforcement engine.
 
 ## Route by Task
 

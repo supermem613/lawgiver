@@ -87,13 +87,14 @@ Pass `-f json` in tests or wrapper scripts to receive `ok`, `data.decision` (`al
 Use the rollout and CI commands to adopt laws incrementally without weakening protection:
 
 ```powershell
+lawgiver init -p core -g -w                                 # Scaffold config, starter laws/tests, CI workflow, and wrapper
 lawgiver baseline -o .lawgiver/baseline.json                # Capture line-independent finding counts
 lawgiver approve -l hooks/no-destructive-rm -c rm -t 900 -u 1 # Grant one scoped 900-second approval
 lawgiver approve -L                                         # List active approvals
 lawgiver approve -x <id>                                    # Revoke an approval early
 lawgiver diff -r origin/main                                # Fail (exit 1) if laws were weakened vs ref
-lawgiver sync -a all                                        # Generate or merge Copilot, Claude, and Codex hook configs
-lawgiver sync -a claude -n                                  # Dry-run sync preview
+lawgiver hook-install -a all                                # Generate or merge Copilot, Claude, and Codex hook configs
+lawgiver hook-install -a claude -n                          # Dry-run hook-install preview
 ```
 
 ## Scenario 5: Profile a slow run

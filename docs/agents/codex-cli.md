@@ -13,7 +13,7 @@ Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawg
    New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
    Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
    ```
-3. Run `lawgiver sync -a codex` to generate `.codex/hooks.json` automatically (wiring `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, and `Stop`), or configure hooks manually in `hooks.json` or `config.toml`.
+3. Run `lawgiver hook-install -a codex` to generate `.codex/hooks.json` automatically (wiring `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, and `Stop`), or configure hooks manually in `hooks.json` or `config.toml`.
 
 ### Option A: `~/.codex/hooks.json` or `<repo>/.codex/hooks.json`
 

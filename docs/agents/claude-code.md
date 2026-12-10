@@ -13,7 +13,7 @@ Lawgiver integrates directly with Claude Code command hooks through `lawgiver ho
    New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
    Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
    ```
-3. Run `lawgiver sync -a claude` to merge Lawgiver hooks into `.claude/settings.json` while preserving existing keys, or wire `lawgiver hook -f claude` manually into `~/.claude/settings.json` (global) or `.claude/settings.json` (project):
+3. Run `lawgiver hook-install -a claude` to merge Lawgiver hooks into `.claude/settings.json` while preserving existing keys, or wire `lawgiver hook -f claude` manually into `~/.claude/settings.json` (global) or `.claude/settings.json` (project):
 
 ```json
 {

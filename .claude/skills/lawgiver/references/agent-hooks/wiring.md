@@ -1,19 +1,19 @@
 # Wiring Hooks Across Copilot CLI, Claude Code, and Codex CLI
 
-One `.dl` law set enforces all three agent hosts via `lawgiver sync` and `lawgiver hook`.
+One `.dl` law set enforces all three agent hosts via `lawgiver hook-install` and `lawgiver hook`.
 
-## Automated Wiring with `lawgiver sync`
+## Automated Wiring with `lawgiver hook-install`
 
-Run `lawgiver schema sync` first to verify flags, then generate or refresh host hook configs:
+Run `lawgiver schema hook-install` first to verify flags, then generate or refresh host hook configs:
 
 ```bash
-lawgiver sync -a copilot   # writes .github/hooks/lawgiver.json
-lawgiver sync -a claude    # merges hooks into .claude/settings.json
-lawgiver sync -a codex     # writes .codex/hooks.json
-lawgiver sync -a all       # syncs all three hosts at once
+lawgiver hook-install -a copilot   # writes .github/hooks/lawgiver.json
+lawgiver hook-install -a claude    # merges hooks into .claude/settings.json
+lawgiver hook-install -a codex     # writes .codex/hooks.json
+lawgiver hook-install -a all       # installs hook configs for all three hosts at once
 ```
 
-Pass `-n` (`lawgiver sync -a all -n`) for a dry run that reports target files without writing. For user-global `@locked true` guardrails across every repository, place `.dl` laws in `~/.lawgiver/laws/` and add the `lawgiver hook` entry to your user-level host config (`~/.claude/settings.json`, etc.).
+Pass `-n` (`lawgiver hook-install -a all -n`) for a dry run that reports target files without writing. For user-global `@locked true` guardrails across every repository, place `.dl` laws in `~/.lawgiver/laws/` and add the `lawgiver hook` entry to your user-level host config (`~/.claude/settings.json`, etc.).
 
 ## Host-Specific Notes
 

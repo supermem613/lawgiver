@@ -8,9 +8,9 @@ Lawgiver compiles into one standalone binary organized as a five-crate Cargo wor
 |---|---|
 | `lawgiver-core` | Canonical relation names, string interning, `Extractor` trait, Tarjan SCC import graph, and `FlatCache` with `repo.json` backlinks |
 | `lawgiver-datalog` | Recursive-descent `.dl` parser, alpha-renamed semantic AST BLAKE3 hasher, and stratified semi-naive Datalog evaluator |
-| `lawgiver-extract` | `ExtractorRegistry`, `rayon` parallel runner, native Rust (`syn`), TS/JS/JSX (`oxc_parser`), Tree-sitter (`C`, `C++`, `C#`, `Scala`), Markdown/text (`md_*`), JSON, hook JSON + bypass-resistant shell lexer (`shell.rs`), demand-gated git diff facts, and external process extractors |
+| `lawgiver-extract` | `ExtractorRegistry`, `rayon` parallel runner, native Rust (`syn`), TS/JS/JSX (`oxc_parser`), Tree-sitter (`C`, `C++`, `C#`, `Scala`), Markdown/text (`md_*`), JSON, YAML, TOML, hook JSON + bypass-resistant shell lexer (`shell.rs`), demand-gated git diff facts, and external process extractors |
 | `lawgiver-laws` | `lawgiver.toml` loader, layered personal and repository `.dl` loading, `@locked` protection, and three-level deduplication |
-| `lawgiver-cli` | Single-letter argument parser, `-z`/`-Z` performance trace collector, JSON/SARIF/GitHub output, `*.test.toml` unit/precision runner, session state/shadow store (`session.rs`), rollout commands (`approve`, `baseline`, `diff`, `sync`), and `doctor` conflict checks (`W110`) |
+| `lawgiver-cli` | Single-letter argument parser, `-z`/`-Z` performance trace collector, JSON/SARIF/GitHub output, `*.test.toml` unit/precision runner, session state/shadow store (`session.rs`), onboarding and rollout commands (`init`, `approve`, `baseline`, `diff`, `hook-install`), and `doctor` conflict checks (`W110`) |
 
 ## Execution Pipeline
 

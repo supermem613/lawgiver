@@ -34,9 +34,9 @@ The repository ships a zero-dependency Copilot CLI SDK extension under [`integra
    ```
 4. Reload extensions in Copilot CLI (or start a new session). The extension logs `Lawgiver hook stream active (lawgiver hook -S)`.
 
-## Mode 2: One-Shot JSON Hook Command (or `lawgiver sync`)
+## Mode 2: One-Shot JSON Hook Command (or `lawgiver hook-install`)
 
-Run `lawgiver sync -a copilot` to generate `.github/hooks/lawgiver.json` automatically (wiring `preToolUse`, `postToolUse`, `sessionStart`, and `agentStop`), or save this file manually to `~/.copilot/hooks/lawgiver.json` (all repositories) or `.github/hooks/lawgiver.json` (one repository):
+Run `lawgiver hook-install -a copilot` to generate `.github/hooks/lawgiver.json` automatically (wiring `preToolUse`, `postToolUse`, `sessionStart`, and `agentStop`), or save this file manually to `~/.copilot/hooks/lawgiver.json` (all repositories) or `.github/hooks/lawgiver.json` (one repository):
 
 ```json
 {
