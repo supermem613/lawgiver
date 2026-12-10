@@ -217,6 +217,14 @@ Every starter law in `examples/` ships as pure `.dl` policy paired with a siblin
 | Claude Code | [docs/agents/claude-code.md](docs/agents/claude-code.md) | `lawgiver hook -f claude` (`lawgiver sync -a claude`) | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, non-bypassing `{}` allow, `@decision`, `@severity shadow` |
 | OpenAI Codex CLI | [docs/agents/codex-cli.md](docs/agents/codex-cli.md) | `lawgiver hook -f codex` (`lawgiver sync -a codex`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, `command_windows`, `@decision`, `@severity shadow`, shared `~/.lawgiver/laws/` |
 
+## Agentic Skills and Sub-Agents
+
+This repository ships a portable, lean router skill and specialized sub-agents for coding agents (Claude Code, GitHub Copilot CLI, and Codex CLI):
+
+- **Skill router:** [`.claude/skills/lawgiver/SKILL.md`](.claude/skills/lawgiver/SKILL.md) routes to focused references for authoring `.dl` laws, harvesting existing repo lints/scripts/tests into Lawgiver, calibrating statistical precision/recall test suites (`*.test.toml`), wiring agent hooks, linting `SKILL.md`/`AGENTS.md` files, and rolling out shadow/baseline/CI gates. Copy `.claude/skills/lawgiver/` into any project's `.claude/skills/` or your user `~/.claude/skills/` / `~/.copilot/skills/` directory to use it across repositories.
+- **Sub-agents:** [`.claude/agents/law-harvester.md`](.claude/agents/law-harvester.md) (read-only repo audit into ranked law candidates) and [`.claude/agents/law-calibrator.md`](.claude/agents/law-calibrator.md) (red-team bypass and statistical FP/FN calibration).
+- **Repo guidance:** [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md).
+
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)

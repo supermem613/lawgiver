@@ -1,0 +1,38 @@
+# Lawgiver
+
+Deterministic Datalog policy engine for codebases, documentation, agent skills, and AI coding-agent hooks (Copilot CLI, Claude Code, Codex CLI).
+
+## Build and Verify
+
+Run these commands from the repository root:
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p lawgiver-cli -- test examples
+cargo run -p lawgiver-cli -- enforce -U -z
+cargo run -p lawgiver-cli -- doctor
+```
+
+On Windows, rebuild and install the release `lawgiver.exe` onto `PATH` via `.\build-install.cmd`.
+
+## Repository Map
+
+- `crates/lawgiver-core/` - Fact schema (`FactStore`, 53 relations), violation model, config, and error types.
+- `crates/lawgiver-datalog/` - Stratified bottom-up Datalog parser, validator, and solver.
+- `crates/lawgiver-extract/` - Neutral fact extractors (tree-sitter AST for Rust/TS/JS/Python/Go/C#, Markdown, JSON, shell AST, git diff, and agent hook payloads).
+- `crates/lawgiver-laws/` - `.dl` loader, layered config resolution (`@locked`), and `*.test.toml` runner with TP/FP/FN precision and recall scoring.
+- `crates/lawgiver-cli/` - CLI subcommands (Matrix v5 single-letter flags), baseline/diff/approve/sync/doctor, and persistent stdio hook server (`lawgiver hook -S`).
+- `.lawgiver/laws/` - Self-enforced repository laws (checked by `lawgiver enforce -U`).
+- `examples/` - Ready-to-use `.dl` packs and sibling `*.test.toml` suites.
+- `docs/` - Authoritative references (`LAW-AUTHORING.md`, `FACT-SCHEMA.md`, `AGENT-CONTRACT.md`, `ARCHITECTURE.md`, and `docs/agents/`).
+
+## Authoring Laws, Hooks, and Statistical Tests
+
+Use the repository skill at [.claude/skills/lawgiver/SKILL.md](.claude/skills/lawgiver/SKILL.md) when authoring `.dl` laws, harvesting existing repo lints/tests into Lawgiver, calibrating precision/recall suites, linting skills, or wiring Copilot/Claude/Codex hooks. Specialized sub-agents live in `.claude/agents/`.
+
+## Guidelines
+
+- Keep `crates/lawgiver-extract/` strictly neutral: emit structural facts only, with zero policy wordlists, zero regex dependencies, and zero imports of `lawgiver_laws` or `lawgiver_datalog` (enforced by `.lawgiver/laws/lawgiver.dl`).
+- Keep documentation and prose free of emojis, em-dashes, and marketing cliches (enforced by `.lawgiver/laws/text.dl`).
+- Query `lawgiver schema -s` and `lawgiver schema -r` for live CLI flags and fact relations rather than hardcoding stale tables.
