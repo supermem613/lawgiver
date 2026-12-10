@@ -123,6 +123,7 @@ Exit codes for `test`: `0` when all suites pass (including when no `*.test.toml`
 ```powershell
 lawgiver laws           # Active personal and repo laws, lock status, AST hashes, and dedup events
 lawgiver doctor -X      # Verify extractors, guidance-vs-hook conflicts (W110), laws, config, and cache
+lawgiver update -n      # Preview self-update mode (local checkout pull+install vs GitHub Release)
 lawgiver cache          # Inspect repo cache buckets and backlink status under ~/.lawgiver/cache
 lawgiver clean -n       # Preview deleted-repo buckets and entries older than 30 days
 lawgiver clean -a 14    # Delete orphaned buckets and entries older than 14 days

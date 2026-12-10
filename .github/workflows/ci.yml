@@ -3,10 +3,29 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitattributes"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitattributes"
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Also run macOS test job"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,21 +35,50 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: ${{ matrix.os == 'ubuntu-latest' && 'clippy' || '' }}
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Verify example law suites
-        run: cargo run --release -p lawgiver-cli -- test examples
-      - name: Self-enforce repository laws
-        run: cargo run --release -p lawgiver-cli -- enforce -U -f github
-      - name: Run workspace doctor
-        run: cargo run --release -p lawgiver-cli -- doctor
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build CLI binary (debug)
+        run: cargo build --locked --bin lawgiver
+      - name: Verify example law suites, self-enforce, and doctor (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ./target/debug/lawgiver test examples
+          ./target/debug/lawgiver enforce -U -f github
+          ./target/debug/lawgiver doctor
+      - name: Verify example law suites, self-enforce, and doctor (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\debug\lawgiver.exe test examples
+          .\target\debug\lawgiver.exe enforce -U -f github
+          .\target\debug\lawgiver.exe doctor
+
+  test-macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+      - name: Build CLI binary (debug)
+        run: cargo build --locked --bin lawgiver
+      - name: Verify example law suites, self-enforce, and doctor
+        shell: bash
+        run: |
+          ./target/debug/lawgiver test examples
+          ./target/debug/lawgiver enforce -U -f github
+          ./target/debug/lawgiver doctor

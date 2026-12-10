@@ -1,17 +1,27 @@
 name: Release
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - "v*"
+  schedule:
+    # Weekly Monday 10:00 UTC release for all platforms if code changed since the last release.
+    - cron: "0 10 * * 1"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag to build (defaults to v<Cargo.toml version>)"
+      bump:
+        description: "Version bump before release (auto bumps patch only when current Cargo.toml version is already released)"
         required: false
-        type: string
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - none
+          - patch
+          - minor
+          - major
+      force:
+        description: "Release even if no code changes landed since the last tag"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -24,40 +34,86 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      ref: ${{ steps.resolve.outputs.ref }}
       should_release: ${{ steps.resolve.outputs.should_release }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Detect version change and resolve tag
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check changes and resolve release version
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          set -euo pipefail
           cargo_ver="$(grep -m1 '^version = "' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
           if [ -z "$cargo_ver" ]; then
             echo "Could not read workspace version from Cargo.toml" >&2
             exit 1
           fi
-          expected="v${cargo_ver}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            tag="${{ inputs.tag }}"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            tag="${GITHUB_REF#refs/tags/}"
-          else
-            tag="${expected}"
+
+          current_tag="v${cargo_ver}"
+          release_exists=false
+          if gh release view "$current_tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/${current_tag}" >/dev/null 2>&1; then
+            release_exists=true
           fi
-          if [ "$tag" != "$expected" ]; then
-            echo "Tag ${tag} does not match Cargo.toml workspace version ${expected}" >&2
-            exit 1
-          fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          if [[ "${GITHUB_REF}" == refs/heads/main ]] && [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            if gh release view "$tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
-              echo "Release ${tag} already exists; skipping."
-              echo "should_release=false" >> "$GITHUB_OUTPUT"
-              exit 0
+
+          last_tag="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          has_changes=true
+          if [ -n "$last_tag" ]; then
+            if [ -z "$(git rev-list "${last_tag}..HEAD" -- crates Cargo.toml Cargo.lock scripts)" ]; then
+              has_changes=false
             fi
           fi
+
+          force="${{ inputs.force || false }}"
+          bump="${{ inputs.bump || 'auto' }}"
+
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] && [ "$has_changes" = "false" ] && [ "$release_exists" = "true" ]; then
+            echo "No code changes since ${last_tag}; skipping weekly release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "$force" != "true" ] && [ "$has_changes" = "false" ] && [ "$release_exists" = "true" ] && [ "$bump" = "auto" ]; then
+            echo "No code changes since ${last_tag}; re-run with force=true or an explicit bump to cut a release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          need_bump="none"
+          if [ "$bump" = "patch" ] || [ "$bump" = "minor" ] || [ "$bump" = "major" ]; then
+            need_bump="$bump"
+          elif [ "$bump" = "auto" ] && [ "$release_exists" = "true" ]; then
+            need_bump="patch"
+          fi
+
+          if [ "$need_bump" != "none" ]; then
+            IFS='.' read -r maj min pat <<< "$cargo_ver"
+            case "$need_bump" in
+              major) maj=$((maj + 1)); min=0; pat=0 ;;
+              minor) min=$((min + 1)); pat=0 ;;
+              patch) pat=$((pat + 1)) ;;
+            esac
+            next_ver="${maj}.${min}.${pat}"
+            sed -i -E "0,/^version = \"[^\"]+\"/s//version = \"${next_ver}\"/" Cargo.toml
+            if [ -f .claude/skills/lawgiver/SKILL.md ]; then
+              sed -i -E "s/^  version: \"[^\"]+\"/  version: \"${next_ver}\"/" .claude/skills/lawgiver/SKILL.md
+            fi
+            cargo update --workspace
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock .claude/skills/lawgiver/SKILL.md
+            git commit -m "chore(release): bump to v${next_ver} [skip ci]"
+            git push origin HEAD:main
+            cargo_ver="$next_ver"
+          fi
+
+          target_sha="$(git rev-parse HEAD)"
+          echo "tag=v${cargo_ver}" >> "$GITHUB_OUTPUT"
+          echo "ref=${target_sha}" >> "$GITHUB_OUTPUT"
           echo "should_release=true" >> "$GITHUB_OUTPUT"
 
   build:
@@ -77,16 +133,6 @@ jobs:
             asset: lawgiver-linux-aarch64
             ext: tar.gz
             bin: lawgiver
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            asset: lawgiver-darwin-aarch64
-            ext: tar.gz
-            bin: lawgiver
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            asset: lawgiver-darwin-x86_64
-            ext: tar.gz
-            bin: lawgiver
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             asset: lawgiver-windows-x86_64
@@ -94,7 +140,9 @@ jobs:
             bin: lawgiver.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -113,18 +161,47 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "dist/${{ matrix.asset }}.${{ matrix.ext }}" -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}.${{ matrix.ext }}
 
+  build-macos:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Run macOS workspace tests
+        run: cargo test --workspace --locked
+      - name: Build and package macOS binaries (arm64 + x86_64)
+        shell: bash
+        run: |
+          mkdir -p dist
+          cargo build --release --locked --target aarch64-apple-darwin -p lawgiver-cli
+          tar -C "target/aarch64-apple-darwin/release" -czf "dist/lawgiver-darwin-aarch64.tar.gz" lawgiver
+          cargo build --release --locked --target x86_64-apple-darwin -p lawgiver-cli
+          tar -C "target/x86_64-apple-darwin/release" -czf "dist/lawgiver-darwin-x86_64.tar.gz" lawgiver
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lawgiver-darwin
+          path: dist/lawgiver-darwin-*.tar.gz
+
   publish:
-    needs: [prepare, build]
+    needs: [prepare, build, build-macos]
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -143,11 +220,12 @@ jobs:
         shell: bash
         run: |
           tag="${{ needs.prepare.outputs.tag }}"
+          target_sha="${{ needs.prepare.outputs.ref }}"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" release-assets/* --clobber
           else
             gh release create "$tag" release-assets/* \
-              --target "${GITHUB_SHA}" \
+              --target "$target_sha" \
               --title "Lawgiver ${tag}" \
               --generate-notes
           fi

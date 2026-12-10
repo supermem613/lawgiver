@@ -2792,3 +2792,41 @@ fn init_scaffolds_packs_ci_wrapper_and_hooks_end_to_end() {
     let test_json = parse_json(&test_out);
     assert_eq!(test_json["data"]["summary"]["casesFailed"], 0);
 }
+
+#[test]
+fn update_dry_run_supports_source_and_release_modes() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root");
+    let ws_str = workspace_root.to_str().expect("utf8 workspace root");
+
+    // 1. Explicit source mode dry-run works everywhere (including CI where build root is omitted).
+    let (code, out, err) = run_cli(&["update", "-n", "-s", ws_str]);
+    assert_eq!(code, 0, "update -n -s must succeed:\n{err}\n{out}");
+    let json = parse_json(&out);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "update");
+    assert_eq!(json["data"]["mode"], "source");
+    assert_eq!(json["data"]["status"], "planned");
+    assert_eq!(json["data"]["dryRun"], true);
+
+    // 2. Explicit release tag dry-run does not require network access.
+    let (rc, rout, rerr) = run_cli(&["update", "-n", "-v", "9.9.9"]);
+    assert_eq!(rc, 0, "update -n -v must succeed:\n{rerr}\n{rout}");
+    let rjson = parse_json(&rout);
+    assert_eq!(rjson["data"]["mode"], "release");
+    assert_eq!(rjson["data"]["status"], "update-available");
+    assert_eq!(rjson["data"]["targetVersion"], "v9.9.9");
+
+    // 3. Conflicting -s and -v flags fail cleanly with exit 2.
+    let (cc, cout, _) = run_cli(&["update", "-n", "-s", ws_str, "-v", "0.2.0"]);
+    assert_eq!(cc, 2, "conflicting -s and -v must fail:\n{cout}");
+
+    // 4. Schema documents `update`.
+    let (sc, sout, _) = run_cli(&["schema", "update"]);
+    assert_eq!(sc, 0, "schema update must succeed:\n{sout}");
+    let sjson = parse_json(&sout);
+    assert_eq!(sjson["data"]["name"], "update");
+}

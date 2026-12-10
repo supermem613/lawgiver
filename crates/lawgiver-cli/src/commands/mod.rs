@@ -11,6 +11,7 @@ pub mod init;
 pub mod laws;
 pub mod schema;
 pub mod test;
+pub mod update;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,7 @@ pub fn dispatch<W1: Write, W2: Write>(
         CommandSpec::Cache(opts) => cache::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Clean(opts) => clean::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Doctor(opts) => doctor::run(opts, &inv.global, cwd, started, stdout),
+        CommandSpec::Update(opts) => update::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Schema(opts) => schema::run(opts, &inv.global, started, stdout),
     }
 }

@@ -210,6 +210,7 @@ lawgiver cache          # Show cached repo buckets and backlink status under ~/.
 lawgiver clean -n       # Dry-run prune of deleted repos and cache entries older than 30 days
 lawgiver clean -a 14    # Prune deleted repos and cache entries older than 14 days
 lawgiver doctor         # Verify extractors, workspace laws, guidance/hook conflicts, config, and cache
+lawgiver update -n      # Dry-run self-update (pulls + rebuilds local checkout, or downloads GitHub Release)
 ```
 
 ## Example Law Files (`examples/`)

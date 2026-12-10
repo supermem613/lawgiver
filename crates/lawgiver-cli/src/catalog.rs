@@ -480,6 +480,33 @@ static INIT_FLAGS: &[FlagSchema] = &[
     },
 ];
 
+static UPDATE_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-n",
+        value: None,
+        repeatable: false,
+        description: "Dry run: detect mode and report planned update without modifying the binary",
+    },
+    FlagSchema {
+        flag: "-v",
+        value: Some("<tag>"),
+        repeatable: false,
+        description: "Pin a specific GitHub release tag (forces release mode)",
+    },
+    FlagSchema {
+        flag: "-r",
+        value: Some("<owner/repo>"),
+        repeatable: false,
+        description: "Override GitHub release repository (default supermem613/lawgiver; forces release mode)",
+    },
+    FlagSchema {
+        flag: "-s",
+        value: Some("<dir>"),
+        repeatable: false,
+        description: "Pull and rebuild from an explicit local Lawgiver checkout (forces source mode)",
+    },
+];
+
 pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "enforce",
@@ -579,6 +606,13 @@ pub static COMMANDS: &[CommandSchema] = &[
         usage: "lawgiver doctor [-c <file>] [-d <dir>] [-U] [-X] [-z|-Z]",
         exit_codes: &["0: healthy", "2: invalid arguments or broken health check"],
         flags: DOCTOR_FLAGS,
+    },
+    CommandSchema {
+        name: "update",
+        summary: "Self-update lawgiver from its local source checkout (if built locally) or GitHub Releases (with SHA-256 verification)",
+        usage: "lawgiver update [-n] [-v <tag>] [-r <owner/repo>] [-s <dir>] [-z|-Z]",
+        exit_codes: &["0: updated, up-to-date, or dry-run planned", "2: invalid arguments or update failure"],
+        flags: UPDATE_FLAGS,
     },
     CommandSchema {
         name: "schema",

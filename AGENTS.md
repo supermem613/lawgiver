@@ -22,7 +22,7 @@ On Windows, rebuild and install the release `lawgiver.exe` onto `PATH` via `.\bu
 - `crates/lawgiver-datalog/` - Stratified bottom-up Datalog parser, validator, and solver.
 - `crates/lawgiver-extract/` - Neutral fact extractors (native Rust `syn`, TS/JS/JSX `oxc_parser`, Tree-sitter for C/C++/C#/Scala, Markdown, JSON, YAML, TOML, shell AST, git diff, and agent hook payloads).
 - `crates/lawgiver-laws/` - `.dl` loader, layered config resolution (`@locked`), and `*.test.toml` runner with TP/FP/FN precision and recall scoring.
-- `crates/lawgiver-cli/` - CLI subcommands (Matrix v5 single-letter flags), `init`/`baseline`/`diff`/`approve`/`hook-install`/`doctor`, and persistent stdio hook server (`lawgiver hook -S`).
+- `crates/lawgiver-cli/` - CLI subcommands (Matrix v5 single-letter flags), `init`/`baseline`/`diff`/`approve`/`hook-install`/`doctor`/`update`, and persistent stdio hook server (`lawgiver hook -S`).
 - `.lawgiver/laws/` - Self-enforced repository laws (checked by `lawgiver enforce -U`).
 - `examples/` - Ready-to-use `.dl` packs and sibling `*.test.toml` suites.
 - `docs/` - Authoritative references (`LAW-AUTHORING.md`, `FACT-SCHEMA.md`, `AGENT-CONTRACT.md`, `ARCHITECTURE.md`, and `docs/agents/`).

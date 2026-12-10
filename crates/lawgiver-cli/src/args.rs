@@ -174,6 +174,14 @@ pub struct SchemaOpts {
 }
 
 #[derive(Debug, Clone)]
+pub struct UpdateOpts {
+    pub dry_run: bool,
+    pub version: Option<String>,
+    pub repo: Option<String>,
+    pub source_dir: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum CommandSpec {
     Enforce(EnforceOpts),
     Hook(HookOpts),
@@ -187,6 +195,7 @@ pub enum CommandSpec {
     Cache(CacheOpts),
     Clean(CleanOpts),
     Doctor(DoctorOpts),
+    Update(UpdateOpts),
     Schema(SchemaOpts),
 }
 
@@ -359,6 +368,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
         "cache" => parse_cache(rest, &mut global)?,
         "clean" => parse_clean(rest, &mut global)?,
         "doctor" => parse_doctor(rest, &mut global)?,
+        "update" => parse_update(rest, &mut global)?,
         "schema" => parse_schema(rest, &mut global)?,
         unknown => {
             return Err(MatrixError {
@@ -366,7 +376,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
                 command: Some(unknown.to_owned()),
                 message: format!("Unknown command `{unknown}`."),
                 hint: Some(
-                    "Valid commands: enforce, hook, hook-install, init, laws, test, approve, baseline, diff, cache, clean, doctor, schema, help."
+                    "Valid commands: enforce, hook, hook-install, init, laws, test, approve, baseline, diff, cache, clean, doctor, update, schema, help."
                         .into(),
                 ),
                 schema: Some("lawgiver schema".into()),
@@ -1020,6 +1030,41 @@ fn parse_init(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
     }
 
     Ok(CommandSpec::Init(opts))
+}
+
+fn parse_update(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+    let mut opts = UpdateOpts {
+        dry_run: false,
+        version: None,
+        repo: None,
+        source_dir: None,
+    };
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-z" => global.perf = PerfMode::Summary,
+            "-Z" => global.perf = PerfMode::Verbose,
+            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("update"))?),
+            "-n" => opts.dry_run = true,
+            "-v" => opts.version = Some(take_value(args, &mut i, "-v", Some("update"))?),
+            "-r" => opts.repo = Some(take_value(args, &mut i, "-r", Some("update"))?),
+            "-s" => opts.source_dir = Some(take_value(args, &mut i, "-s", Some("update"))?),
+            other => {
+                return Err(MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("update".into()),
+                    message: format!("Unknown argument `{other}` for `update`."),
+                    hint: Some("Run `lawgiver schema update` to inspect valid flags.".into()),
+                    schema: Some("lawgiver schema update".into()),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CommandSpec::Update(opts))
 }
 
 #[cfg(test)]

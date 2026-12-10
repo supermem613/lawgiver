@@ -16,10 +16,10 @@ lawgiver-datalog.workspace = true
 lawgiver-extract.workspace = true
 lawgiver-laws.workspace = true
 rayon.workspace = true
-serde.workspace = true
+serde = { workspace = true }
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
