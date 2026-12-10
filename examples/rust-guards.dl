@@ -1,0 +1,66 @@
+@law rust/single-owner-canonical-fn
+@severity error
+@message "Canonical commit function defined in production code outside src/submit.rs."
+@fix "Move or delegate canonical_commit to src/submit.rs."
+@lang rust
+
+violation(File, Line, Col, Name) :-
+    rust_def(File, Line, Col, Name, _, _, false),
+    Name == "canonical_commit",
+    !matches(File, "(^|/)src/submit\\.rs$").
+
+@law rust/no-raw-git-command-outside-owner
+@severity error
+@message "Direct Command::new(\"git\") invocation outside the canonical src/git.rs owner."
+@fix "Route git execution through the typed wrapper in src/git.rs."
+@lang rust
+
+violation(File, Line, Col, Callee) :-
+    rust_call_arg(File, Line, Col, Callee, 0, "string", "git", false),
+    matches(Callee, "(^|::)Command::new$"),
+    !matches(File, "(^|/)src/git\\.rs$").
+
+@law rust/no-git-no-verify-flag
+@severity error
+@message "Command builder passes --no-verify, bypassing repository hooks."
+@fix "Remove --no-verify so git hooks always execute."
+@lang rust
+
+violation(File, Line, Col, FullChain) :-
+    rust_method_chain(File, Line, Col, Root, "arg", FullChain, false),
+    matches(Root, "(^|::)Command::new$"),
+    rust_call_arg(File, Line, Col, "arg", 0, "string", "--no-verify", false).
+
+@law rust/mod-file-must-exist
+@severity error
+@message "External mod declaration in lib.rs does not have a matching module file."
+@fix "Create <dir>/<name>.rs or <dir>/<name>/mod.rs, or remove the stale mod declaration."
+@lang rust
+
+mod_file_exists(File, Name) :-
+    rust_mod(File, _, _, Name, false, false),
+    concat(Name, ".rs", DirectRel),
+    resolve_path(File, DirectRel, DirectPath),
+    repo_file(DirectPath).
+
+mod_file_exists(File, Name) :-
+    rust_mod(File, _, _, Name, false, false),
+    concat(Name, "/mod.rs", NestedRel),
+    resolve_path(File, NestedRel, NestedPath),
+    repo_file(NestedPath).
+
+violation(File, Line, Col, Name) :-
+    matches(File, "(^|/)lib\\.rs$"),
+    rust_mod(File, Line, Col, Name, false, false),
+    !mod_file_exists(File, Name).
+
+@law rust/no-hardcoded-bypass-in-macros
+@severity error
+@message "Hardcoded --no-verify flag found inside a string literal or macro invocation."
+@fix "Remove --no-verify from command strings and macro arguments."
+@lang rust
+
+violation(File, Line, Col, Val) :-
+    string_lit(File, Line, Col, Val),
+    contains(Val, "--no-verify"),
+    !contains(File, "test").

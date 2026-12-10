@@ -1,0 +1,167 @@
+laws = ["data-registry.dl"]
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "flags drift_watch_file owned only by a different entry in json registry"
+law = "registry/drift-watch-subset-of-owners"
+file = "golden-paths.json"
+code = """
+{
+  "paths": [
+    {
+      "id": "submit",
+      "owner_files": ["src/submit.rs"],
+      "drift_watch_files": ["src/submit.rs", "src/sync.rs"]
+    },
+    {
+      "id": "sync",
+      "owner_files": ["src/sync.rs"],
+      "drift_watch_files": ["src/sync.rs"]
+    }
+  ]
+}
+"""
+expect_lines = [6]
+
+[[case]]
+name = "passes when every drift_watch_file belongs to its own entry in yaml registry"
+law = "registry/drift-watch-subset-of-owners"
+file = "golden-paths.yaml"
+code = """
+paths:
+  - id: submit
+    owner_files:
+      - src/submit.rs
+    drift_watch_files:
+      - src/submit.rs
+  - id: sync
+    owner_files:
+      - src/sync.rs
+    drift_watch_files:
+      - src/sync.rs
+"""
+expect = "pass"
+
+[[case]]
+name = "flags drift_watch_file missing from same entry owners in toml registry"
+law = "registry/drift-watch-subset-of-owners"
+file = "golden-paths.toml"
+code = """
+[[paths]]
+id = "submit"
+owner_files = ["src/submit.rs"]
+drift_watch_files = [
+  "src/submit.rs",
+  "src/orphan.rs",
+]
+"""
+expect_lines = [6]
+
+[[case]]
+name = "flags duplicate command ownership across two yaml entries on both lines"
+law = "registry/no-duplicate-command-owners"
+file = "golden-paths.yaml"
+code = """
+paths:
+  - id: submit
+    commands:
+      - submit
+      - status
+  - id: review
+    commands:
+      - review
+      - submit
+"""
+expect_lines = [4, 9]
+
+[[case]]
+name = "allows distinct command ownership across entries"
+law = "registry/no-duplicate-command-owners"
+file = "golden-paths.json"
+code = """
+{
+  "paths": [
+    { "id": "submit", "commands": ["submit", "status"] },
+    { "id": "sync", "commands": ["sync", "pull"] }
+  ]
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags missing owner file and allows existing owner file"
+law = "registry/owner-files-must-exist"
+expect_lines = [7]
+[case.files]
+"src/submit.rs" = "pub fn submit() {}\n"
+"golden-paths.json" = """
+{
+  "paths": [
+    {
+      "id": "submit",
+      "owner_files": [
+        "src/submit.rs",
+        "src/missing.rs"
+      ]
+    }
+  ]
+}
+"""
+
+[[case]]
+name = "flags missing specs/<id>.md via concat across toml entries"
+law = "registry/spec-artifact-must-exist"
+expect_lines = [5]
+[case.files]
+"specs/submit.md" = "# Submit Spec\n"
+"golden-paths.toml" = """
+[[paths]]
+id = "submit"
+
+[[paths]]
+id = "sync"
+"""
+
+[[case]]
+name = "flags pr drift when watched owner file changes without its entry oracle"
+law = "registry/drift-lock-requires-oracle-update"
+changed_files = ["src/submit.rs", "tests/sync_oracle.rs"]
+expect_lines = [8]
+[case.files]
+"golden-paths.yaml" = """
+paths:
+  - id: submit
+    owner_files:
+      - src/submit.rs
+    oracle_files:
+      - tests/submit_oracle.rs
+    drift_watch_files:
+      - src/submit.rs
+  - id: sync
+    owner_files:
+      - src/sync.rs
+    oracle_files:
+      - tests/sync_oracle.rs
+    drift_watch_files:
+      - src/sync.rs
+"""
+
+[[case]]
+name = "passes pr drift lock when watched file and matching oracle both change"
+law = "registry/drift-lock-requires-oracle-update"
+changed_files = ["src/submit.rs", "tests/submit_oracle.rs"]
+expect = "pass"
+[case.files]
+"golden-paths.json" = """
+{
+  "paths": [
+    {
+      "id": "submit",
+      "owner_files": ["src/submit.rs"],
+      "oracle_files": ["tests/submit_oracle.rs"],
+      "drift_watch_files": ["src/submit.rs"]
+    }
+  ]
+}
+"""

@@ -68,7 +68,7 @@ where
                 Some(dir) => PathBuf::from(dir),
                 None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             };
-            commands::dispatch(inv, &cwd, started, stdout, stderr)
+            commands::dispatch(*inv, &cwd, started, stdout, stderr)
         }
     }
 }

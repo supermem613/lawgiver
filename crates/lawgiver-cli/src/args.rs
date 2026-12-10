@@ -38,6 +38,8 @@ pub struct EnforceOpts {
     pub config: Option<String>,
     pub cache_dir: Option<String>,
     pub baseline: Option<String>,
+    pub base_ref: Option<String>,
+    pub changed_files: Vec<String>,
     pub no_cache: bool,
     pub no_user_laws: bool,
     pub allow_repo_extractors: bool,
@@ -177,7 +179,7 @@ pub struct Invocation {
 pub enum CliAction {
     Help(Option<String>),
     Version,
-    Execute(Invocation),
+    Execute(Box<Invocation>),
 }
 
 fn is_public_long_flag(arg: &str) -> bool {
@@ -350,7 +352,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
         }
     };
 
-    Ok(CliAction::Execute(Invocation { global, command }))
+    Ok(CliAction::Execute(Box::new(Invocation { global, command })))
 }
 
 fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
@@ -360,6 +362,8 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
         config: None,
         cache_dir: None,
         baseline: None,
+        base_ref: None,
+        changed_files: Vec::new(),
         no_cache: false,
         no_user_laws: false,
         allow_repo_extractors: false,
@@ -393,6 +397,11 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
             "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("enforce"))?),
             "-d" => opts.cache_dir = Some(take_value(args, &mut i, "-d", Some("enforce"))?),
             "-b" => opts.baseline = Some(take_value(args, &mut i, "-b", Some("enforce"))?),
+            "-r" => opts.base_ref = Some(take_value(args, &mut i, "-r", Some("enforce"))?),
+            "-G" => {
+                let v = take_value(args, &mut i, "-G", Some("enforce"))?;
+                push_csv(&mut opts.changed_files, &v);
+            }
             "-N" => opts.no_cache = true,
             "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,

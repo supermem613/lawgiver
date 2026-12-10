@@ -1,0 +1,142 @@
+laws = ["rust-guards.dl"]
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "flags non-test canonical_commit outside src/submit.rs while allowing cfg(test) helper"
+law = "rust/single-owner-canonical-fn"
+file = "src/other.rs"
+code = """
+pub fn canonical_commit() {}
+
+#[cfg(test)]
+mod tests {
+    fn canonical_commit() {}
+}
+"""
+expect_lines = [1]
+
+[[case]]
+name = "allows canonical_commit inside src/submit.rs"
+law = "rust/single-owner-canonical-fn"
+file = "src/submit.rs"
+code = """
+pub fn canonical_commit() {}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags Command::new(\"git\") outside src/git.rs while allowing cargo and test calls"
+law = "rust/no-raw-git-command-outside-owner"
+file = "src/runner.rs"
+code = """
+use std::process::Command;
+
+pub fn bad() {
+    let _ = Command::new("git").arg("status").output();
+}
+
+pub fn ok_cargo() {
+    let _ = Command::new("cargo").arg("test").output();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    #[test]
+    fn ok_in_test() {
+        let _ = Command::new("git").arg("status").output();
+    }
+}
+"""
+expect_lines = [4]
+
+[[case]]
+name = "allows Command::new(\"git\") inside canonical src/git.rs owner"
+law = "rust/no-raw-git-command-outside-owner"
+file = "src/git.rs"
+code = """
+use std::process::Command;
+
+pub fn status() {
+    let _ = Command::new("git").arg("status").output();
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags --no-verify on multi-line Command::new chain on exact .arg line"
+law = "rust/no-git-no-verify-flag"
+file = "src/git.rs"
+code = """
+use std::process::Command;
+
+pub fn commit() {
+    let _ = Command::new("git")
+        .arg("commit")
+        .arg("--no-verify")
+        .output();
+}
+
+pub fn unrelated_builder(b: &mut Builder) {
+    b.arg("--no-verify");
+}
+"""
+expect_lines = [6]
+
+[[case]]
+name = "allows Command::new chain without --no-verify"
+law = "rust/no-git-no-verify-flag"
+file = "src/git.rs"
+code = """
+use std::process::Command;
+
+pub fn commit() {
+    let _ = Command::new("git")
+        .arg("commit")
+        .arg("-m")
+        .arg("msg")
+        .output();
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags missing external mod file while allowing direct, nested, and inline mods"
+law = "rust/mod-file-must-exist"
+expect_lines = [4]
+[case.files]
+"src/alpha.rs" = "pub fn a() {}\n"
+"src/beta/mod.rs" = "pub fn b() {}\n"
+"src/lib.rs" = """
+mod alpha;
+mod beta;
+mod inline_ok { pub fn c() {} }
+mod phantom;
+"""
+
+[[case]]
+name = "flags --no-verify smuggled inside macro invocations on exact lines"
+law = "rust/no-hardcoded-bypass-in-macros"
+file = "src/cli.rs"
+code = """
+pub fn build_cmd() -> Vec<&'static str> {
+    let msg = format!("git commit {}", "--no-verify");
+    let _ = msg;
+    vec!["git", "commit", "--no-verify"]
+}
+"""
+expect_lines = [2, 4]
+
+[[case]]
+name = "allows normal macro invocations without forbidden flag"
+law = "rust/no-hardcoded-bypass-in-macros"
+file = "src/cli.rs"
+code = """
+pub fn build_cmd() -> Vec<&'static str> {
+    let msg = format!("git commit {}", "--amend");
+    let _ = msg;
+    vec!["git", "commit", "--stat"]
+}
+"""
+expect = "pass"

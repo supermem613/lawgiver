@@ -631,7 +631,7 @@ fn schema_exposes_relation_catalog_and_extractor_capability_matrix() {
     let extractors = json["data"]["extractors"]
         .as_array()
         .expect("extractors array");
-    assert_eq!(extractors.len(), 9);
+    assert_eq!(extractors.len(), 11);
     for expected in [
         "rust-syn",
         "ts-oxc",
@@ -641,6 +641,8 @@ fn schema_exposes_relation_catalog_and_extractor_capability_matrix() {
         "scala-ts",
         "text-markdown",
         "json-manifest",
+        "yaml-manifest",
+        "toml-manifest",
         "hook-copilot",
     ] {
         assert!(
@@ -940,12 +942,17 @@ fn all_example_pillar_laws_pass_toml_tests() {
     let expected_pillars = [
         "architecture",
         "correctness",
+        "data-registry",
         "dead-code",
         "docs",
         "hooks",
         "performance",
+        "rust-guards",
         "security",
+        "skills",
         "testing",
+        "toml-manifest",
+        "yaml-ci",
     ];
     for pillar in expected_pillars {
         assert!(
@@ -964,7 +971,7 @@ fn all_example_pillar_laws_pass_toml_tests() {
     let json = parse_json(&out);
     assert_eq!(json["ok"], true);
     assert_eq!(json["command"], "test");
-    assert_eq!(json["data"]["summary"]["suitesRun"], 9);
+    assert_eq!(json["data"]["summary"]["suitesRun"], 13);
     assert_eq!(json["data"]["summary"]["lawsUntested"], 0);
     assert_eq!(json["data"]["summary"]["casesFailed"], 0);
     assert_eq!(json["data"]["summary"]["precision"], 1.0);
@@ -2058,4 +2065,314 @@ violation(File, Line, Col, "unwrap") :-
     assert_eq!(findings[0]["line"], 5);
 }
 
+#[test]
+fn enforce_evaluates_yaml_toml_and_indexed_json_laws_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let root_s = root.to_string_lossy().to_string();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws_dir).expect("laws dir");
+    fs::create_dir_all(root.join(".github").join("workflows")).expect("workflows dir");
+    fs::create_dir_all(root.join("specs")).expect("specs dir");
+    fs::create_dir_all(root.join("src")).expect("src dir");
 
+    fs::write(root.join("specs").join("submit.md"), "# Submit\n").expect("spec");
+    fs::write(root.join("src").join("submit.rs"), "pub fn run() {}\n").expect("submit.rs");
+
+    fs::write(
+        root.join(".github").join("workflows").join("ci.yml"),
+        "name: CI\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Bypass\n        continue-on-error: true\n        run: cargo test\n",
+    )
+    .expect("ci.yml");
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n[dependencies]\nfoo = { version = \"*\" }\n",
+    )
+    .expect("Cargo.toml");
+
+    fs::write(
+        root.join("golden-paths.json"),
+        "{\n  \"paths\": [\n    {\n      \"id\": \"submit\",\n      \"owner_files\": [\"src/submit.rs\"],\n      \"drift_watch_files\": [\"src/submit.rs\"]\n    },\n    {\n      \"id\": \"missing-spec\",\n      \"owner_files\": [\"src/submit.rs\"],\n      \"drift_watch_files\": [\"src/other.rs\"]\n    }\n  ]\n}\n",
+    )
+    .expect("golden-paths.json");
+
+    fs::write(
+        laws_dir.join("data_suite.dl"),
+        r#"@law test/yaml-no-continue-on-error
+@severity error
+@message "CI workflow cannot enable continue-on-error: true."
+@lang yaml
+
+violation(File, Line, 1, ChildPath) :-
+    data_field(File, Line, _, "continue-on-error", ChildPath, "bool"),
+    data_scalar(File, _, ChildPath, "true", "bool").
+
+@law test/toml-no-wildcard
+@severity error
+@message "Cargo.toml cannot use wildcard version."
+@lang toml
+
+violation(File, Line, 1, Dep) :-
+    data_field(File, _, "dependencies", Dep, DepPath, "object"),
+    data_field(File, Line, DepPath, "version", VerPath, "string"),
+    data_scalar(File, _, VerPath, "*", "string").
+
+@law test/json-spec-exists
+@severity error
+@message "Missing specs/<id>.md for golden path."
+@lang any
+
+violation(File, Line, 1, SpecPath) :-
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, Line, EntryPath, "id", IdPath, "string"),
+    data_scalar(File, _, IdPath, Id, "string"),
+    concat("specs/", Id, ".md", SpecPath),
+    !repo_file(SpecPath).
+"#,
+    )
+    .expect("write data_suite.dl");
+
+    let (code, out, err) = run_cli(&["-C", &root_s, "enforce", "-U", "-f", "json"]);
+    assert_eq!(code, 1, "expected findings across yaml/toml/json: {err}\n{out}");
+    let j = parse_json(&out);
+    let findings = j["data"]["findings"].as_array().expect("findings array");
+    assert_eq!(findings.len(), 3, "expected 3 findings, got: {findings:?}");
+
+    let by_law: std::collections::BTreeMap<&str, (&str, i64)> = findings
+        .iter()
+        .map(|f| {
+            (
+                f["law_id"].as_str().unwrap(),
+                (f["file"].as_str().unwrap(), f["line"].as_i64().unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_law.get("test/yaml-no-continue-on-error"),
+        Some(&(".github/workflows/ci.yml", 7))
+    );
+    assert_eq!(by_law.get("test/toml-no-wildcard"), Some(&("Cargo.toml", 7)));
+    assert_eq!(
+        by_law.get("test/json-spec-exists"),
+        Some(&("golden-paths.json", 9))
+    );
+}
+
+#[test]
+fn enforce_supports_git_base_ref_and_explicit_changed_files_for_committed_pr_drift_lock() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let root_s = root.to_string_lossy().to_string();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    let src_dir = root.join("src");
+    let tests_dir = root.join("tests");
+    fs::create_dir_all(&laws_dir).expect("laws dir");
+    fs::create_dir_all(&src_dir).expect("src dir");
+    fs::create_dir_all(&tests_dir).expect("tests dir");
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    fs::write(
+        root.join("golden-paths.yaml"),
+        "paths:\n  - id: submit\n    owner_files:\n      - src/submit.rs\n    oracle_files:\n      - tests/submit_oracle.rs\n    drift_watch_files:\n      - src/submit.rs\n",
+    )
+    .expect("write golden-paths.yaml");
+    fs::write(src_dir.join("submit.rs"), "pub fn submit() {}\n").expect("write submit.rs");
+    fs::write(tests_dir.join("submit_oracle.rs"), "#[test] fn ok() {}\n").expect("write oracle");
+    fs::write(
+        laws_dir.join("drift.dl"),
+        r#"@law registry/drift-lock
+@severity error
+@message "Drift-watched file changed without updating its oracle."
+@lang any
+
+oracle_updated(File, EntryPath) :-
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, _, EntryPath, "oracle_files", OraclesPath, "array"),
+    data_array_item(File, _, OraclesPath, _, ItemPath, "string"),
+    data_scalar(File, _, ItemPath, Oracle, "string"),
+    git_changed_file(Oracle, _).
+
+violation(File, Line, 1, Watched) :-
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, _, EntryPath, "drift_watch_files", WatchPath, "array"),
+    data_array_item(File, Line, WatchPath, _, ItemPath, "string"),
+    data_scalar(File, _, ItemPath, Watched, "string"),
+    git_changed_file(Watched, _),
+    !oracle_updated(File, EntryPath).
+"#,
+    )
+    .expect("write drift.dl");
+
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "base"]);
+
+    // Commit a change ONLY to src/submit.rs (working tree is now completely clean).
+    fs::write(src_dir.join("submit.rs"), "pub fn submit() { let _ = 1; }\n").expect("edit submit");
+    run_git(&["add", "src/submit.rs"]);
+    run_git(&["commit", "-q", "-m", "pr change without oracle"]);
+
+    // Without -r, working tree is clean so git_changed_file is empty.
+    let (code_clean, out_clean, err_clean) = run_cli(&["-C", &root_s, "enforce", "-U", "-f", "json"]);
+    assert_eq!(code_clean, 0, "clean tree without -r should pass: {err_clean}\n{out_clean}");
+
+    // With -r HEAD~1, committed PR change triggers drift lock on exact line 8.
+    let (code_ref, out_ref, err_ref) =
+        run_cli(&["-C", &root_s, "enforce", "-U", "-r", "HEAD~1", "-f", "json"]);
+    assert_eq!(code_ref, 1, "-r HEAD~1 must catch committed drift: {err_ref}\n{out_ref}");
+    let j_ref = parse_json(&out_ref);
+    let findings = j_ref["data"]["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["file"], "golden-paths.yaml");
+    assert_eq!(findings[0]["line"], 8);
+
+    // With explicit -G src/submit.rs, drift lock triggers without git diff.
+    let (code_g, out_g, err_g) = run_cli(&[
+        "-C",
+        &root_s,
+        "enforce",
+        "-U",
+        "-G",
+        "src/submit.rs",
+        "-f",
+        "json",
+    ]);
+    assert_eq!(code_g, 1, "-G src/submit.rs must trigger drift lock: {err_g}\n{out_g}");
+
+    // With explicit -G src/submit.rs,tests/submit_oracle.rs, drift lock passes.
+    let (code_g_ok, out_g_ok, err_g_ok) = run_cli(&[
+        "-C",
+        &root_s,
+        "enforce",
+        "-U",
+        "-G",
+        "src/submit.rs,tests/submit_oracle.rs",
+        "-f",
+        "json",
+    ]);
+    assert_eq!(
+        code_g_ok, 0,
+        "-G with both owner and oracle must pass: {err_g_ok}\n{out_g_ok}"
+    );
+
+    // Invalid -r base ref must fail closed with a nonzero exit code instead of silently passing.
+    let (code_bad_ref, out_bad_ref, err_bad_ref) = run_cli(&[
+        "-C",
+        &root_s,
+        "enforce",
+        "-U",
+        "-r",
+        "nonexistent-base-ref-xyz",
+        "-f",
+        "json",
+    ]);
+    assert_ne!(
+        code_bad_ref, 0,
+        "invalid -r base ref must fail closed, got exit 0: {err_bad_ref}\n{out_bad_ref}"
+    );
+}
+
+#[test]
+fn enforce_evaluates_deep_rust_ast_and_concat_laws_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let root_s = root.to_string_lossy().to_string();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&laws_dir).expect("laws dir");
+    fs::create_dir_all(&src_dir).expect("src dir");
+
+    fs::write(src_dir.join("real_mod.rs"), "pub fn ok() {}\n").expect("real_mod.rs");
+    fs::write(
+        src_dir.join("lib.rs"),
+        r#"use std::process::Command;
+
+mod real_mod;
+mod missing_mod;
+
+pub fn canonical_commit() {}
+
+pub fn bad_git() {
+    let _ = Command::new("git")
+        .arg("commit")
+        .arg("--no-verify")
+        .output();
+}
+
+#[cfg(test)]
+mod tests {
+    fn canonical_commit() {}
+}
+"#,
+    )
+    .expect("write lib.rs");
+
+    fs::write(
+        laws_dir.join("rust_deep.dl"),
+        r#"@law test/single-owner
+@severity error
+@message "canonical_commit outside src/submit.rs."
+@lang rust
+
+violation(File, Line, Col, Name) :-
+    rust_def(File, Line, Col, Name, _, _, false),
+    Name == "canonical_commit",
+    !matches(File, "(^|/)src/submit\\.rs$").
+
+@law test/no-git-no-verify
+@severity error
+@message "Command::new chain passes --no-verify."
+@lang rust
+
+violation(File, Line, Col, Chain) :-
+    rust_method_chain(File, Line, Col, Root, "arg", Chain, false),
+    matches(Root, "(^|::)Command::new$"),
+    rust_call_arg(File, Line, Col, "arg", 0, "string", "--no-verify", false).
+
+@law test/mod-exists
+@severity error
+@message "External mod file is missing."
+@lang rust
+
+mod_exists(Name) :-
+    rust_mod(_, _, _, Name, false, false),
+    concat("src/", Name, ".rs", Path),
+    repo_file(Path).
+
+violation(File, Line, Col, Name) :-
+    rust_mod(File, Line, Col, Name, false, false),
+    !mod_exists(Name).
+"#,
+    )
+    .expect("write rust_deep.dl");
+
+    let (code, out, err) = run_cli(&["-C", &root_s, "enforce", "-U", "-f", "json"]);
+    assert_eq!(code, 1, "expected deep Rust AST findings: {err}\n{out}");
+    let j = parse_json(&out);
+    let findings = j["data"]["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 3, "expected 3 findings, got: {findings:?}");
+
+    let by_law: std::collections::BTreeMap<&str, i64> = findings
+        .iter()
+        .map(|f| (f["law_id"].as_str().unwrap(), f["line"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(by_law.get("test/mod-exists"), Some(&4));
+    assert_eq!(by_law.get("test/single-owner"), Some(&6));
+    assert_eq!(by_law.get("test/no-git-no-verify"), Some(&11));
+}

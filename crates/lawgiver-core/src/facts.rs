@@ -33,8 +33,19 @@ pub const REL_MD_FENCE: &str = "md_fence";
 pub const REL_MD_SECTION: &str = "md_section";
 pub const REL_MD_PARAGRAPH: &str = "md_paragraph";
 pub const REL_REPO_FILE: &str = "repo_file";
+pub const REL_DATA_VALUE: &str = "data_value";
+pub const REL_DATA_DOC: &str = "data_doc";
+pub const REL_DATA_FIELD: &str = "data_field";
+pub const REL_DATA_ARRAY_ITEM: &str = "data_array_item";
+pub const REL_DATA_SCALAR: &str = "data_scalar";
+pub const REL_DATA_PARSE_ERROR: &str = "data_parse_error";
 pub const REL_JSON_VALUE: &str = "json_value";
 pub const REL_JSON_PARSE_ERROR: &str = "json_parse_error";
+pub const REL_YAML_VALUE: &str = "yaml_value";
+pub const REL_YAML_PARSE_ERROR: &str = "yaml_parse_error";
+pub const REL_YAML_ANCHOR: &str = "yaml_anchor";
+pub const REL_TOML_VALUE: &str = "toml_value";
+pub const REL_TOML_PARSE_ERROR: &str = "toml_parse_error";
 pub const REL_HOOK_EVENT: &str = "hook_event";
 pub const REL_HOOK_COMMAND: &str = "hook_command";
 pub const REL_HOOK_PATH: &str = "hook_path";
@@ -58,6 +69,10 @@ pub const REL_RUST_UNIT_RETURN: &str = "rust_unit_return";
 pub const REL_RUST_MACRO_CALL: &str = "rust_macro_call";
 pub const REL_RUST_STRUCT_DEF: &str = "rust_struct_def";
 pub const REL_RUST_CONST: &str = "rust_const";
+pub const REL_RUST_DEF: &str = "rust_def";
+pub const REL_RUST_MOD: &str = "rust_mod";
+pub const REL_RUST_CALL_ARG: &str = "rust_call_arg";
+pub const REL_RUST_METHOD_CHAIN: &str = "rust_method_chain";
 pub const REL_TS_JSX_ATTR: &str = "ts_jsx_attr";
 pub const REL_TS_GLOBAL_ACCESS: &str = "ts_global_access";
 
@@ -181,7 +196,7 @@ pub static DOMAIN_CATALOG: &[DomainSpec] = &[
     },
     DomainSpec {
         id: RelationDomain::Data,
-        description: "Structured configuration and manifest data relations (such as JSON)",
+        description: "Structured configuration and manifest data relations (JSON, YAML, TOML)",
     },
     DomainSpec {
         id: RelationDomain::Hook,
@@ -623,7 +638,96 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         ],
         description: "Normalized contiguous prose paragraph with a deterministic content hash",
     },
-    // Data domain relations
+    // Data domain relations (cross-format across JSON, YAML, TOML)
+    RelationSpec {
+        name: REL_DATA_VALUE,
+        domain: RelationDomain::Data,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("KeyPath", ColumnType::Str),
+            col("Value", ColumnType::Str),
+        ],
+        description: "Flattened recursive key path (`a.b`, `items[].field`) and primitive scalar value across JSON, YAML, and TOML",
+    },
+    RelationSpec {
+        name: REL_DATA_DOC,
+        domain: RelationDomain::Data,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("DocIndex", ColumnType::Int),
+            col("RootPath", ColumnType::Str),
+            col("Kind", ColumnType::Str),
+        ],
+        description: "Root document node with 0-based document index (`$` for doc 0, `doc[N]` for multi-doc YAML) and value kind",
+    },
+    RelationSpec {
+        name: REL_DATA_FIELD,
+        domain: RelationDomain::Data,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("ObjPath", ColumnType::Str),
+            col("Key", ColumnType::Str),
+            col("ChildPath", ColumnType::Str),
+            col("Kind", ColumnType::Str),
+        ],
+        description: "Object/mapping/table entry linking parent node path and key to indexed child path, value kind, and source line",
+    },
+    RelationSpec {
+        name: REL_DATA_ARRAY_ITEM,
+        domain: RelationDomain::Data,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("ArrayPath", ColumnType::Str),
+            col("Index", ColumnType::Int),
+            col("ItemPath", ColumnType::Str),
+            col("Kind", ColumnType::Str),
+        ],
+        description: "Array/sequence element linking parent array path and 0-based index to indexed item path, value kind, and source line",
+    },
+    RelationSpec {
+        name: REL_DATA_SCALAR,
+        domain: RelationDomain::Data,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("NodePath", ColumnType::Str),
+            col("Value", ColumnType::Str),
+            col("Type", ColumnType::Str),
+        ],
+        description: "Scalar leaf value at canonical indexed node path with exact source line and scalar type (`string`, `int`, `float`, `bool`, `null`, `datetime`)",
+    },
+    RelationSpec {
+        name: REL_DATA_PARSE_ERROR,
+        domain: RelationDomain::Data,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Error", ColumnType::Str),
+        ],
+        description: "Syntax or parse error reported for any JSON, YAML, or TOML file with 1-based line number",
+    },
+    // Data domain relations (format-specific)
     RelationSpec {
         name: REL_JSON_VALUE,
         domain: RelationDomain::Data,
@@ -645,6 +749,64 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         language: Some("json"),
         columns: &[col("File", ColumnType::Str), col("Error", ColumnType::Str)],
         description: "JSON syntax error reported when a `.json` file fails to parse",
+    },
+    RelationSpec {
+        name: REL_YAML_VALUE,
+        domain: RelationDomain::Data,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("yaml"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("KeyPath", ColumnType::Str),
+            col("Value", ColumnType::Str),
+        ],
+        description: "Flattened recursive key path (`a.b`, `items[].field`) and primitive value from any YAML file",
+    },
+    RelationSpec {
+        name: REL_YAML_PARSE_ERROR,
+        domain: RelationDomain::Data,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("yaml"),
+        columns: &[col("File", ColumnType::Str), col("Error", ColumnType::Str)],
+        description: "YAML syntax error reported when a `.yml` or `.yaml` file fails to parse",
+    },
+    RelationSpec {
+        name: REL_YAML_ANCHOR,
+        domain: RelationDomain::Data,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("yaml"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("NodePath", ColumnType::Str),
+            col("Name", ColumnType::Str),
+        ],
+        description: "YAML anchor definition (`&name`) with source line and canonical node path",
+    },
+    RelationSpec {
+        name: REL_TOML_VALUE,
+        domain: RelationDomain::Data,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("toml"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("KeyPath", ColumnType::Str),
+            col("Value", ColumnType::Str),
+        ],
+        description: "Flattened recursive key path (`a.b`, `items[].field`) and primitive value from any TOML file",
+    },
+    RelationSpec {
+        name: REL_TOML_PARSE_ERROR,
+        domain: RelationDomain::Data,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("toml"),
+        columns: &[col("File", ColumnType::Str), col("Error", ColumnType::Str)],
+        description: "TOML syntax error reported when a `.toml` file fails to parse",
     },
     // Hook domain relations
     RelationSpec {
@@ -873,6 +1035,74 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("InTest", ColumnType::Bool),
         ],
         description: "Rust `const` or `static` declaration with normalized type string",
+    },
+    RelationSpec {
+        name: REL_RUST_DEF,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Name", ColumnType::Str),
+            col("Kind", ColumnType::Str),
+            col("Visibility", ColumnType::Str),
+            col("InTest", ColumnType::Bool),
+        ],
+        description: "Rust item definition (`fn`, `method`, `struct`, `enum`, `trait`, `type`, `const`, `static`) with visibility and test-context flag",
+    },
+    RelationSpec {
+        name: REL_RUST_MOD,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Name", ColumnType::Str),
+            col("IsInline", ColumnType::Bool),
+            col("InTest", ColumnType::Bool),
+        ],
+        description: "Rust `mod` item declaration (`mod foo;` vs inline `mod foo { ... }`) with test-context flag",
+    },
+    RelationSpec {
+        name: REL_RUST_CALL_ARG,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Callee", ColumnType::Str),
+            col("ArgIndex", ColumnType::Int),
+            col("ArgKind", ColumnType::Str),
+            col("ArgText", ColumnType::Str),
+            col("InTest", ColumnType::Bool),
+        ],
+        description: "Function or method call argument with 0-based index, syntactic kind (`string`, `int`, `bool`, `ident`, `path`, `expr`), and normalized text",
+    },
+    RelationSpec {
+        name: REL_RUST_METHOD_CHAIN,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Root", ColumnType::Str),
+            col("Method", ColumnType::Str),
+            col("FullChain", ColumnType::Str),
+            col("InTest", ColumnType::Bool),
+        ],
+        description: "Full Rust method-call receiver chain preserving root expression and intermediate method calls",
     },
     // Language-specific code relations: TypeScript / JSX
     RelationSpec {

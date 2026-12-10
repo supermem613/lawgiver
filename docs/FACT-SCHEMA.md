@@ -13,7 +13,7 @@ Lawgiver organizes extractors and relations across five domains:
 | `workspace` | Repository file inventory and import graph | `engine`, all file extractors |
 | `code` | Source-code AST, call-graph, comment, and normalized test or suppression facts | `rust-syn`, `ts-oxc`, `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` |
 | `text` | Prose and heading lines from Markdown and plain-text documents | `text-markdown` |
-| `data` | Structured configuration and manifest data | `json-manifest` |
+| `data` | Structured JSON, YAML, and TOML configuration and manifest data | `json-manifest`, `yaml-manifest`, `toml-manifest` |
 | `hook` | Runtime agent and CLI hook tool-call payloads | `hook-copilot` |
 
 ## Relation Scopes and Kinds
@@ -22,7 +22,7 @@ Every cataloged relation carries a **scope** and a **kind**:
 
 - `global`: Emitted by the engine (`repo_file`, `import_cycle`, `scc`) or by every file extractor (`file`, `line_count`).
 - `cross_language`: Shared across extractors in the same domain (`def`, `call`, `suppression`, `text_line`, `hook_event`). Any extractor in that domain that omits a `cross_language` relation appears under `missingIn` in `lawgiver schema -r`.
-- `language_specific`: Namespaced to one language or format (`rust_*`, `ts_*`, `json_*`).
+- `language_specific`: Namespaced to one language or format (`rust_*`, `ts_*`, `json_*`, `yaml_*`, `toml_*`).
 - `primitive`: Direct structural or syntax facts with no policy or framework classification.
 - `normalized`: Derived cross-language convenience relations (`test_fn`, `suppression`, `ignored_test`) mapped from language-specific syntax.
 
@@ -46,6 +46,8 @@ Every tuple element has one of three types:
 | `scala-ts` | `code` | `scala` | `.scala`, `.sc` | `await_in_loop` |
 | `text-markdown` | `text` | `text` | `.md`, `.mdx`, `.txt`, `.rst` | None |
 | `json-manifest` | `data` | `json` | `.json` | None |
+| `yaml-manifest` | `data` | `yaml` | `.yml`, `.yaml` | None |
+| `toml-manifest` | `data` | `toml` | `.toml` | None |
 | `hook-copilot` | `hook` | `hook` | stdin / `-i` JSON payload | None |
 
 `cpp-ts` parses `.h` headers with the C++ Tree-sitter grammar and emits both `file(Path, "cpp")` and `file(Path, "c")`. This lets `@lang c` laws and `@lang cpp` laws both inspect `.h` files while parsing each header once.
@@ -61,8 +63,8 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `repo_file(RelPath)` | `str` | `primitive` | `engine` | Normalized `/` relative path for every live non-ignored file in the workspace |
 | `import_cycle(FileA, FileB)` | `str, str` | `primitive` | `engine` | Computed by Tarjan SCC when two files participate in a dependency cycle |
 | `scc(File, ComponentId)` | `str, int` | `primitive` | `engine` | Strongly connected component assignment for `import` edges |
-| `git_changed_file(File, Status)` | `str, str` | `primitive` | `engine` | Working-tree modified or untracked file from `git status --porcelain` (`A`, `M`, `D`, `R`, `?`) |
-| `git_changed_line(File, Line)` | `str, int` | `primitive` | `engine` | 1-based added or modified line number from `git diff -U0 HEAD` |
+| `git_changed_file(File, Status)` | `str, str` | `primitive` | `engine` | Changed or untracked file from `<base>...HEAD` (`-r`), working tree `git status`, or `-G` (`A`, `M`, `D`, `R`, `?`) |
+| `git_changed_line(File, Line)` | `str, int` | `primitive` | `engine` | 1-based added or modified line number from `<base>...HEAD` (`-r`) or `git diff -U0 HEAD` |
 
 ## Cross-Language Code Relations
 
@@ -110,6 +112,19 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `session_edited(SessionId, File)` | `hook` | `str, str` | `primitive` | `hook-copilot` | File path modified during the active agent hook session |
 | `session_test_run(SessionId, Command, Status)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Completed shell command recorded during the active hook session (`ok` or `fail`) |
 
+## Cross-Language Structured Data Relations
+
+All three structured-data extractors (`json-manifest`, `yaml-manifest`, `toml-manifest`) emit a uniform line-accurate indexed tree schema so one law can audit JSON, YAML, and TOML files identically:
+
+| Relation | Domain | Columns | Kind | Supported By | Description |
+|---|---|---|---|---|---|
+| `data_value(File, KeyPath, Value)` | `data` | `str, str, str` | `primitive` | `json-manifest`, `yaml-manifest`, `toml-manifest` | Flattened recursive wildcard key path (`a.b`, `items[].field`) and primitive value across JSON, YAML, and TOML |
+| `data_doc(File, Line, DocIndex, RootPath, Kind)` | `data` | `str, int, int, str, str` | `primitive` | `json-manifest`, `yaml-manifest`, `toml-manifest` | Top-level document root (`$` for doc 0, `doc[N]` for subsequent multi-doc YAML documents) with 1-based line and value kind |
+| `data_field(File, Line, ObjPath, Key, ChildPath, Kind)` | `data` | `str, int, str, str, str, str` | `primitive` | `json-manifest`, `yaml-manifest`, `toml-manifest` | Object or table key-value entry with 1-based key line, indexed parent path, child path, and value kind |
+| `data_array_item(File, Line, ArrayPath, Index, ItemPath, Kind)` | `data` | `str, int, str, int, str, str` | `primitive` | `json-manifest`, `yaml-manifest`, `toml-manifest` | Indexed array or sequence element with 1-based line, 0-based index, `ArrayPath[Index]` item path, and value kind |
+| `data_scalar(File, Line, NodePath, Value, Type)` | `data` | `str, int, str, str, str` | `primitive` | `json-manifest`, `yaml-manifest`, `toml-manifest` | Typed scalar leaf (`string`, `int`, `float`, `bool`, `null`, `datetime`) at an indexed node path with 1-based line |
+| `data_parse_error(File, Line, Error)` | `data` | `str, int, str` | `primitive` | `json-manifest`, `yaml-manifest`, `toml-manifest` | Syntax error with 1-based line reported when a JSON, YAML, or TOML file fails to parse |
+
 ## Language-Specific Relations
 
 Language-specific extractors emit prefixed relations when a law needs syntax or format structure that does not generalize across languages:
@@ -118,11 +133,20 @@ Language-specific extractors emit prefixed relations when a law needs syntax or 
 |---|---|---|---|---|
 | `json_value(File, KeyPath, Value)` | `data` | `json` | `str, str, str` | Flattened recursive key path (`a.b`, `items[].field`) and primitive value from any JSON file |
 | `json_parse_error(File, Error)` | `data` | `json` | `str, str` | JSON syntax error reported when a `.json` file fails to parse |
+| `yaml_value(File, KeyPath, Value)` | `data` | `yaml` | `str, str, str` | Flattened recursive key path (`jobs.ci.steps[].run`, `doc[1].spec.containers[].image`) and primitive value from any YAML file |
+| `yaml_parse_error(File, Error)` | `data` | `yaml` | `str, str` | YAML syntax error reported when a `.yml` or `.yaml` file fails to parse |
+| `yaml_anchor(File, Line, NodePath, Name)` | `data` | `yaml` | `str, int, str, str` | YAML anchor declaration (`&name`) with 1-based line and indexed node path |
+| `toml_value(File, KeyPath, Value)` | `data` | `toml` | `str, str, str` | Flattened recursive key path (`package.edition`, `dependencies.serde.version`) and primitive value from any TOML file |
+| `toml_parse_error(File, Error)` | `data` | `toml` | `str, str` | TOML syntax error reported when a `.toml` file fails to parse |
 | `rust_unsafe(File, Line, Col, Kind)` | `code` | `rust` | `str, int, int, str` | Rust `unsafe` block, function, trait, or impl item |
 | `rust_glob_export(File, Line, Col, Path)` | `code` | `rust` | `str, int, int, str` | Rust `pub use ...::*` glob re-export |
 | `rust_unit_return(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust function with an explicit unit (`-> ()`) return type |
 | `rust_macro_call(File, Line, Col, Macro, InTest)` | `code` | `rust` | `str, int, int, str, bool` | Rust macro invocation (`println!`, `todo!`, etc.) |
 | `rust_struct_def(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust `struct` item definition |
 | `rust_const(File, Line, Col, Name, Type, InTest)` | `code` | `rust` | `str, int, int, str, str, bool` | Rust `const` or `static` declaration with normalized type string |
+| `rust_def(File, Line, Col, Name, Kind, Visibility, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Rust item definition (`fn`, `method`, `struct`, `enum`, `trait`, `type`, `const`, `static`) with visibility and test-context flag |
+| `rust_mod(File, Line, Col, Name, IsInline, InTest)` | `code` | `rust` | `str, int, int, str, bool, bool` | Rust `mod` item declaration (inline or external file) with test-context flag |
+| `rust_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `rust` | `str, int, int, str, int, str, str, bool` | Positional argument to a Rust function or method call with resolved callee, 0-based index, kind, and unquoted literal text |
+| `rust_method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
 | `ts_jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | JSX element attribute name and value |
 | `ts_global_access(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Access to browser or Node global object (`window.*`, `document.*`, `process.env`) |

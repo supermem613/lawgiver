@@ -141,6 +141,8 @@ pub fn run<W: Write>(
         exclude_globs,
         use_cache: !opts.no_cache,
         law_demands: Some(law_demands),
+        git_base_ref: opts.base_ref.clone(),
+        changed_files: opts.changed_files.clone(),
         ..ExtractOptions::default()
     };
 

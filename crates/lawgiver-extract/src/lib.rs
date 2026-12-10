@@ -1,11 +1,14 @@
+pub mod data_common;
 pub mod external;
 pub mod hook;
 pub mod json_facts;
 pub mod rust;
 pub mod shell;
 pub mod text;
+pub mod toml_facts;
 pub mod treesitter;
 pub mod ts;
+pub mod yaml_facts;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -33,8 +36,10 @@ use crate::hook::hook_extractor_info;
 use crate::json_facts::JsonExtractor;
 use crate::rust::RustExtractor;
 use crate::text::TextExtractor;
+use crate::toml_facts::TomlExtractor;
 use crate::treesitter::{CExtractor, CSharpExtractor, CppExtractor, ScalaExtractor};
 use crate::ts::TsExtractor;
+use crate::yaml_facts::YamlExtractor;
 
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -227,6 +232,12 @@ pub struct ExtractOptions {
     /// When `Some`, extract only files whose extractor satisfies at least one active law's
     /// `@lang` and EDB relation requirements. `None` extracts all recognized files.
     pub law_demands: Option<Vec<LawDemand>>,
+    /// Optional git base ref (e.g. `origin/main` or a commit SHA) used to populate
+    /// `git_changed_file` and `git_changed_line` across `<base>...HEAD` (plus working tree).
+    pub git_base_ref: Option<String>,
+    /// Optional explicit changed file paths (or `STATUS:path`) injected into `git_changed_file`
+    /// for deterministic CI or offline drift-lock checks.
+    pub changed_files: Vec<String>,
 }
 
 impl Default for ExtractOptions {
@@ -237,6 +248,8 @@ impl Default for ExtractOptions {
             // 4 MiB cap skips generated bundles and binary-like huge text dumps safely.
             max_file_bytes: 4 * 1024 * 1024,
             law_demands: None,
+            git_base_ref: None,
+            changed_files: Vec::new(),
         }
     }
 }
@@ -298,6 +311,8 @@ impl ExtractorRegistry {
         registry.register_builtin(Arc::new(ScalaExtractor::new()));
         registry.register_builtin(Arc::new(TextExtractor::new()));
         registry.register_builtin(Arc::new(JsonExtractor::new()));
+        registry.register_builtin(Arc::new(YamlExtractor::new()));
+        registry.register_builtin(Arc::new(TomlExtractor::new()));
         registry
     }
 
@@ -470,15 +485,22 @@ impl ExtractorRegistry {
             compute_import_sccs(&mut db);
         }
 
-        let need_git_diff = match &options.law_demands {
-            None => false,
-            Some(demands) => demands.iter().any(|d| {
-                d.relations.contains(REL_GIT_CHANGED_FILE)
-                    || d.relations.contains(REL_GIT_CHANGED_LINE)
-            }),
-        };
+        let need_git_diff = options.git_base_ref.is_some()
+            || !options.changed_files.is_empty()
+            || match &options.law_demands {
+                None => false,
+                Some(demands) => demands.iter().any(|d| {
+                    d.relations.contains(REL_GIT_CHANGED_FILE)
+                        || d.relations.contains(REL_GIT_CHANGED_LINE)
+                }),
+            };
         if need_git_diff {
-            extract_git_diff_facts(repo_root, &mut db);
+            extract_git_diff_facts_with_options(
+                repo_root,
+                options.git_base_ref.as_deref(),
+                &options.changed_files,
+                &mut db,
+            )?;
         }
 
         Ok(ExtractOutput {
@@ -540,89 +562,383 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet, CoreError> {
 /// Extract `git_changed_file(File, Status)` and `git_changed_line(File, Line)` from the local git
 /// working tree. Only invoked when at least one active law demands one of those relations.
 pub fn extract_git_diff_facts(repo_root: &Path, db: &mut FactDatabase) {
-    if let Ok(output) = std::process::Command::new("git")
-        .args(["status", "--porcelain", "-uall"])
-        .current_dir(repo_root)
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let bytes = line.as_bytes();
-                let x = bytes[0] as char;
-                let y = bytes[1] as char;
-                let status = if x == '?' && y == '?' {
-                    "?"
-                } else if x == 'R' || y == 'R' {
-                    "R"
-                } else if x == 'D' || y == 'D' {
-                    "D"
-                } else if x == 'A' || y == 'A' {
-                    "A"
-                } else {
-                    "M"
-                };
-                let raw_path = line[3..].trim();
-                let target_path = if let Some((_, new_part)) = raw_path.split_once(" -> ") {
-                    new_part.trim()
-                } else {
-                    raw_path
-                };
-                let clean = target_path.trim_matches('"').replace('\\', "/");
-                if !clean.is_empty() {
-                    db.insert_raw(&RawFact::new(
-                        REL_GIT_CHANGED_FILE,
-                        vec![RawValue::str(clean), RawValue::str(status)],
-                    ));
-                }
+    let _ = extract_git_diff_facts_with_options(repo_root, None, &[], db);
+}
+
+/// Extract `git_changed_file(File, Status)` and `git_changed_line(File, Line)` from an optional
+/// base git ref (strictly resolved via `git merge-base <base> HEAD` and diffed against the
+/// scanned working tree), local working-tree changes, and any caller-supplied changed file paths
+/// (`path` or `STATUS:path`).
+///
+/// Fails closed with `CoreError::Extract` when an explicit `git_base_ref` is blank, cannot be
+/// resolved, or shares no merge-base with `HEAD`, preventing PR drift-lock laws from passing
+/// silently on shallow checkouts, unrelated histories, or typos.
+pub fn extract_git_diff_facts_with_options(
+    repo_root: &Path,
+    git_base_ref: Option<&str>,
+    extra_changed_files: &[String],
+    db: &mut FactDatabase,
+) -> Result<(), CoreError> {
+    for raw_entry in extra_changed_files {
+        if let Some((status, clean)) = parse_and_normalize_changed_file_entry(raw_entry) {
+            db.insert_raw(&RawFact::new(
+                REL_GIT_CHANGED_FILE,
+                vec![RawValue::str(clean), RawValue::str(status)],
+            ));
+        }
+    }
+
+    if let Some(raw_base) = git_base_ref {
+        let base_ref = raw_base.trim();
+        if base_ref.is_empty() {
+            return Err(CoreError::Extract {
+                path: String::new(),
+                message: "explicit git base ref (`-r`) cannot be blank".into(),
+            });
+        }
+        let merge_base = resolve_git_merge_base(repo_root, base_ref)?;
+
+        // Diff directly from merge-base to the scanned working tree with explicit prefixes and
+        // unquoted paths so committed PR changes and local edits produce exact worktree line numbers.
+        let name_status_bytes = run_git_checked(
+            repo_root,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-status",
+                "-z",
+                &merge_base,
+            ],
+            base_ref,
+        )?;
+        ingest_nul_name_status(&name_status_bytes, db);
+
+        let diff_patch_bytes = run_git_checked(
+            repo_root,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-U0",
+                &merge_base,
+            ],
+            base_ref,
+        )?;
+        let diff_patch = String::from_utf8_lossy(&diff_patch_bytes);
+        ingest_unified_diff_lines(&diff_patch, db);
+
+        // Also capture untracked (`??`) files in the working tree.
+        if let Ok(output) = std::process::Command::new("git")
+            .args(["status", "--porcelain", "-uall", "-z"])
+            .current_dir(repo_root)
+            .output()
+        {
+            if output.status.success() {
+                ingest_nul_porcelain_status(&output.stdout, db, true);
+            }
+        }
+    } else {
+        if let Ok(output) = std::process::Command::new("git")
+            .args(["status", "--porcelain", "-uall", "-z"])
+            .current_dir(repo_root)
+            .output()
+        {
+            if output.status.success() {
+                ingest_nul_porcelain_status(&output.stdout, db, false);
+            }
+        }
+
+        if let Ok(output) = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-U0",
+                "HEAD",
+            ])
+            .current_dir(repo_root)
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                ingest_unified_diff_lines(&stdout, db);
             }
         }
     }
 
-    if let Ok(output) = std::process::Command::new("git")
-        .args(["diff", "-U0", "HEAD"])
+    Ok(())
+}
+
+/// Parses an explicit changed-file entry (`path` or `STATUS:path`) into `(status, normalized_path)`.
+/// Shared between `lawgiver enforce -G` and `lawgiver test` `changed_files` fixtures.
+pub fn parse_and_normalize_changed_file_entry(entry: &str) -> Option<(&str, String)> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (status, raw_path) = parse_changed_file_entry(trimmed);
+    let clean = normalize_repo_rel_path(raw_path);
+    if clean.is_empty() {
+        None
+    } else {
+        Some((status, clean))
+    }
+}
+
+pub fn parse_changed_file_entry(entry: &str) -> (&str, &str) {
+    if let Some((prefix, rest)) = entry.split_once(':') {
+        if matches!(prefix, "A" | "M" | "D" | "R" | "?") && !rest.is_empty() {
+            return (prefix, rest);
+        }
+    }
+    ("M", entry)
+}
+
+fn normalize_repo_rel_path(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_owned()
+}
+
+fn resolve_git_merge_base(repo_root: &Path, base_ref: &str) -> Result<String, CoreError> {
+    let bytes = run_git_checked(repo_root, &["merge-base", base_ref, "HEAD"], base_ref)?;
+    let sha = String::from_utf8_lossy(&bytes).trim().to_owned();
+    if sha.is_empty() {
+        return Err(CoreError::Extract {
+            path: base_ref.to_owned(),
+            message: format!("failed to establish merge-base between `{base_ref}` and HEAD"),
+        });
+    }
+    Ok(sha)
+}
+
+fn run_git_checked(
+    repo_root: &Path,
+    args: &[&str],
+    base_ref: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let output = std::process::Command::new("git")
+        .args(args)
         .current_dir(repo_root)
         .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut current_file: Option<String> = None;
-            for line in stdout.lines() {
-                if let Some(rest) = line.strip_prefix("+++ ") {
-                    let trimmed = rest.trim();
-                    if trimmed == "/dev/null" {
-                        current_file = None;
-                    } else {
-                        let path = trimmed.strip_prefix("b/").unwrap_or(trimmed);
-                        current_file = Some(path.trim_matches('"').replace('\\', "/"));
-                    }
-                    continue;
+        .map_err(|err| CoreError::Extract {
+            path: base_ref.to_owned(),
+            message: format!("failed to invoke git for base ref `{base_ref}`: {err}"),
+        })?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(CoreError::Extract {
+            path: base_ref.to_owned(),
+            message: format!(
+                "failed to resolve git diff against base ref `{base_ref}`: {}",
+                if stderr.is_empty() {
+                    "git exited non-zero"
+                } else {
+                    &stderr
                 }
-                if line.starts_with("@@ ") {
-                    if let Some(file) = current_file.as_deref() {
-                        if let Some((start, count)) = parse_unified_hunk_new_range(line) {
-                            for line_no in start..(start + count) {
-                                db.insert_raw(&RawFact::new(
-                                    REL_GIT_CHANGED_LINE,
-                                    vec![RawValue::str(file), RawValue::Int(line_no)],
-                                ));
-                            }
-                        }
-                    }
-                }
+            ),
+        })
+    }
+}
+
+fn ingest_nul_name_status(bytes: &[u8], db: &mut FactDatabase) {
+    let mut iter = bytes.split(|&b| b == 0).filter(|tok| !tok.is_empty());
+    while let Some(code_bytes) = iter.next() {
+        let code = String::from_utf8_lossy(code_bytes);
+        let status = match code.as_bytes().first().copied() {
+            Some(b'A') => "A",
+            Some(b'D') => "D",
+            Some(b'R') => "R",
+            Some(b'C') => "A",
+            Some(b'M') => "M",
+            _ => "M",
+        };
+        // For renames/copies (`R100\0old\0new\0`), consume old path and record new path.
+        let path_bytes = if code.starts_with('R') || code.starts_with('C') {
+            let _old = iter.next();
+            iter.next()
+        } else {
+            iter.next()
+        };
+        if let Some(pb) = path_bytes {
+            let clean = String::from_utf8_lossy(pb)
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned();
+            if !clean.is_empty() {
+                db.insert_raw(&RawFact::new(
+                    REL_GIT_CHANGED_FILE,
+                    vec![RawValue::str(clean), RawValue::str(status)],
+                ));
             }
         }
     }
 }
 
-fn parse_unified_hunk_new_range(header: &str) -> Option<(i64, i64)> {
+fn ingest_nul_porcelain_status(bytes: &[u8], db: &mut FactDatabase, untracked_only: bool) {
+    let mut iter = bytes.split(|&b| b == 0).filter(|tok| !tok.is_empty());
+    while let Some(record) = iter.next() {
+        if record.len() < 4 {
+            continue;
+        }
+        let x = record[0] as char;
+        let y = record[1] as char;
+        let status = if x == '?' && y == '?' {
+            "?"
+        } else if x == 'R' || y == 'R' {
+            "R"
+        } else if x == 'D' || y == 'D' {
+            "D"
+        } else if x == 'A' || y == 'A' {
+            "A"
+        } else {
+            "M"
+        };
+        // In `git status --porcelain -z`, renames/copies emit `XY new_path\0old_path\0`.
+        if x == 'R' || y == 'R' || x == 'C' || y == 'C' {
+            let _old = iter.next();
+        }
+        if untracked_only && status != "?" {
+            continue;
+        }
+        let clean = String::from_utf8_lossy(&record[3..])
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_owned();
+        if !clean.is_empty() {
+            db.insert_raw(&RawFact::new(
+                REL_GIT_CHANGED_FILE,
+                vec![RawValue::str(clean), RawValue::str(status)],
+            ));
+        }
+    }
+}
+
+/// Decodes a Git C-quoted path (`"..."` with `\\`, `\"`, `\t`, `\n`, `\r`, and `\ooo` octal UTF-8).
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !(trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')) {
+        return trimmed.to_owned();
+    }
+    let inner = &trimmed.as_bytes()[1..trimmed.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            i += 1;
+            match inner[i] {
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'v' => out.push(0x0B),
+                b'0'..=b'3' if i + 2 < inner.len() => {
+                    let d0 = inner[i].wrapping_sub(b'0');
+                    let d1 = inner[i + 1].wrapping_sub(b'0');
+                    let d2 = inner[i + 2].wrapping_sub(b'0');
+                    if d1 < 8 && d2 < 8 {
+                        out.push((d0 << 6) | (d1 << 3) | d2);
+                        i += 2;
+                    } else {
+                        out.push(inner[i]);
+                    }
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(inner[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn ingest_unified_diff_lines(patch: &str, db: &mut FactDatabase) {
+    let mut current_file: Option<String> = None;
+    let mut current_new_line: i64 = 0;
+    let mut remaining_old: i64 = 0;
+    let mut remaining_new: i64 = 0;
+
+    for line in patch.lines() {
+        if remaining_old > 0 || remaining_new > 0 {
+            if line.starts_with('+') {
+                if let Some(file) = current_file.as_deref() {
+                    db.insert_raw(&RawFact::new(
+                        REL_GIT_CHANGED_LINE,
+                        vec![RawValue::str(file), RawValue::Int(current_new_line)],
+                    ));
+                }
+                current_new_line += 1;
+                remaining_new = (remaining_new - 1).max(0);
+                continue;
+            }
+            if line.starts_with('-') {
+                remaining_old = (remaining_old - 1).max(0);
+                continue;
+            }
+            if line.starts_with(' ') || line.is_empty() {
+                current_new_line += 1;
+                remaining_old = (remaining_old - 1).max(0);
+                remaining_new = (remaining_new - 1).max(0);
+                continue;
+            }
+            if line.starts_with("\\ ") {
+                continue;
+            }
+            remaining_old = 0;
+            remaining_new = 0;
+        }
+
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            if trimmed == "/dev/null" {
+                current_file = None;
+            } else {
+                // Unquote C-escaped Git paths BEFORE stripping the `b/` prefix.
+                let unquoted = unquote_git_path(trimmed);
+                let path = unquoted.strip_prefix("b/").unwrap_or(&unquoted);
+                let clean = path.replace('\\', "/").trim_start_matches("./").to_owned();
+                current_file = if clean.is_empty() { None } else { Some(clean) };
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            if let Some((old_count, new_start, new_count)) = parse_unified_hunk_ranges(line) {
+                remaining_old = old_count;
+                remaining_new = new_count;
+                current_new_line = new_start;
+            }
+        }
+    }
+}
+
+fn parse_unified_hunk_ranges(header: &str) -> Option<(i64, i64, i64)> {
     // Format: `@@ -old_start[,old_count] +new_start[,new_count] @@ ...`
-    let plus_idx = header.find(" +")?;
-    let after_plus = &header[plus_idx + 2..];
-    let token = after_plus.split_whitespace().next()?;
+    let after_open = header.strip_prefix("@@ ")?;
+    let mut tokens = after_open.split_whitespace();
+    let old_tok = tokens.next()?.strip_prefix('-')?;
+    let new_tok = tokens.next()?.strip_prefix('+')?;
+    let (_, old_count) = parse_hunk_span(old_tok)?;
+    let (new_start, new_count) = parse_hunk_span(new_tok)?;
+    Some((old_count.max(0), new_start, new_count.max(0)))
+}
+
+fn parse_hunk_span(token: &str) -> Option<(i64, i64)> {
     let (start_str, count_str) = match token.split_once(',') {
         Some((s, c)) => (s, Some(c)),
         None => (token, None),
@@ -632,9 +948,6 @@ fn parse_unified_hunk_new_range(header: &str) -> Option<(i64, i64)> {
         Some(c) => c.parse().ok()?,
         None => 1,
     };
-    if count <= 0 {
-        return None;
-    }
     Some((start, count))
 }
 
@@ -730,9 +1043,13 @@ mod tests {
     use crate::json_facts::JsonExtractor;
     use crate::rust::RustExtractor;
     use crate::text::TextExtractor;
+    use crate::toml_facts::TomlExtractor;
     use crate::treesitter::{CExtractor, CSharpExtractor, CppExtractor, ScalaExtractor};
     use crate::ts::TsExtractor;
-    use crate::{builtin_capability_matrix, ExtractOptions, ExtractorRegistry, LawDemand};
+    use crate::yaml_facts::YamlExtractor;
+    use crate::{
+        builtin_capability_matrix, ExtractOptions, ExtractorRegistry, LawDemand,
+    };
 
     fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&str]) {
         let declared: BTreeSet<&str> = ext.emits().iter().map(String::as_str).collect();
@@ -786,6 +1103,7 @@ mod tests {
 // a normal comment
 pub use crate::inner::*;
 use std::fmt;
+mod child;
 
 #[allow(dead_code)]
 const LIMIT: usize = 10;
@@ -938,7 +1256,25 @@ object Demo {
         assert_extractor_coverage(
             &JsonExtractor::new(),
             "data.json",
-            &[r#"{"name":"lawgiver","ok":true}"#, "{invalid json"],
+            &[r#"{"name":"lawgiver","ok":true,"items":[1,2]}"#, "{invalid json"],
+        );
+
+        assert_extractor_coverage(
+            &YamlExtractor::new(),
+            "workflow.yml",
+            &[
+                "defaults: &base\n  timeout: 10\nitems:\n  - one\n  - two\n",
+                "bad: [unclosed\n",
+            ],
+        );
+
+        assert_extractor_coverage(
+            &TomlExtractor::new(),
+            "Cargo.toml",
+            &[
+                "[package]\nname = \"demo\"\nkeywords = [\"a\", \"b\"]\n",
+                "[broken\nname = \"oops\"\n",
+            ],
         );
 
         let hook_info = hook_extractor_info();
@@ -959,8 +1295,28 @@ object Demo {
     fn capability_matrix_covers_every_catalog_relation_and_surfaces_gaps() {
         let matrix = builtin_capability_matrix();
         assert_eq!(matrix.domains.len(), 5);
-        assert_eq!(matrix.extractors.len(), 9);
+        assert_eq!(matrix.extractors.len(), 11);
         assert_eq!(matrix.relations.len(), RELATION_CATALOG.len());
+
+        for rel_name in [
+            "data_value",
+            "data_doc",
+            "data_field",
+            "data_array_item",
+            "data_scalar",
+            "data_parse_error",
+        ] {
+            let rel = matrix
+                .relations
+                .iter()
+                .find(|r| r.name == rel_name)
+                .unwrap_or_else(|| panic!("missing data relation `{rel_name}`"));
+            assert_eq!(
+                rel.supported_by,
+                vec!["json-manifest", "yaml-manifest", "toml-manifest"]
+            );
+            assert!(rel.missing_in.is_empty());
+        }
 
         for rel in &matrix.relations {
             assert!(

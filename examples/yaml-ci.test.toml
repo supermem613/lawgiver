@@ -1,0 +1,213 @@
+laws = ["yaml-ci.dl"]
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "flags malformed yaml syntax on exact line"
+law = "yaml/no-parse-errors"
+file = "config/broken.yaml"
+code = """
+name: ci
+jobs:
+  build: [unterminated
+"""
+expect_lines = [4]
+
+[[case]]
+name = "passes valid yaml syntax"
+law = "yaml/no-parse-errors"
+file = "config/valid.yaml"
+code = """
+name: ci
+jobs:
+  build:
+    runs-on: ubuntu-latest
+"""
+expect = "pass"
+
+[[case]]
+name = "flags continue-on-error true in github workflow on exact line"
+law = "yaml/no-ci-continue-on-error"
+file = ".github/workflows/ci.yml"
+code = """
+name: CI
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Lint
+        continue-on-error: false
+        run: cargo clippy
+      - name: Test
+        continue-on-error: true
+        run: cargo test
+"""
+expect_lines = [11]
+
+[[case]]
+name = "allows continue-on-error false and ignores non-workflow yaml"
+law = "yaml/no-ci-continue-on-error"
+file = "docs/example.yml"
+code = """
+continue-on-error: true
+"""
+expect = "pass"
+
+[[case]]
+name = "flags error-swallowing run steps on exact lines"
+law = "yaml/no-ci-error-swallowing"
+file = ".github/workflows/ci.yml"
+code = """
+name: CI
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Safe
+        run: cargo test --workspace
+      - name: Swallowed
+        run: cargo clippy || true
+      - name: Disabled errexit
+        run: |
+          set +e
+          cargo test
+"""
+expect_lines = [9, 11]
+
+[[case]]
+name = "allows normal shell pipelines without error swallowing"
+law = "yaml/no-ci-error-swallowing"
+file = ".github/workflows/ci.yml"
+code = """
+name: CI
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Safe
+        run: set -euo pipefail && cargo test --workspace
+"""
+expect = "pass"
+
+[[case]]
+name = "flags unpinned third-party actions and allows sha-pinned and local actions"
+law = "yaml/pin-third-party-actions"
+file = ".github/workflows/release.yaml"
+code = """
+name: Release
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - uses: ./local-action
+      - uses: docker://alpine:3.20
+      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@stable
+"""
+expect_lines = [9, 10]
+
+[[case]]
+name = "flags ci job missing a test step while passing job with test step"
+law = "yaml/ci-required-test-step"
+file = ".github/workflows/ci.yml"
+code = """
+name: CI
+jobs:
+  lint_only:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo clippy
+  full_suite:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test --workspace
+"""
+expect_lines = [3]
+
+[[case]]
+name = "passes ci job whose test step arrives through yaml anchor alias"
+law = "yaml/ci-required-test-step"
+file = ".github/workflows/ci.yml"
+code = """
+x-default-steps: &default_steps
+  - run: cargo fmt --check
+  - run: cargo test --workspace
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps: *default_steps
+"""
+expect = "pass"
+
+[[case]]
+name = "flags privileged containers across multi-doc k8s yaml and merge keys"
+law = "yaml/k8s-no-privileged-container"
+file = "deploy/workloads.yaml"
+code = """
+apiVersion: v1
+kind: Pod
+metadata:
+  name: safe-pod
+spec:
+  containers:
+    - name: app
+      securityContext:
+        privileged: false
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: unsafe-pod
+x-sec: &unsafe_sec
+  privileged: true
+spec:
+  containers:
+    - name: sidecar
+      securityContext:
+        <<: *unsafe_sec
+        readOnlyRootFilesystem: true
+"""
+expect_lines = [21]
+
+[[case]]
+name = "allows non-privileged container overriding merged anchor"
+law = "yaml/k8s-no-privileged-container"
+file = "deploy/safe-override.yaml"
+code = """
+x-sec: &base_sec
+  privileged: true
+spec:
+  containers:
+    - name: app
+      securityContext:
+        <<: *base_sec
+        privileged: false
+"""
+expect = "pass"
+
+[[case]]
+name = "flags latest and untagged container images across multi-doc manifests"
+law = "yaml/k8s-no-latest-image"
+file = "deploy/images.yaml"
+code = """
+apiVersion: v1
+kind: Pod
+spec:
+  containers:
+    - name: pinned
+      image: ghcr.io/org/app:1.4.2
+    - name: digest
+      image: ghcr.io/org/app@sha256:0123456789abcdef
+    - name: latest_bad
+      image: nginx:latest
+---
+apiVersion: v1
+kind: Pod
+spec:
+  containers:
+    - name: untagged_bad
+      image: redis
+"""
+expect_lines = [10, 17]

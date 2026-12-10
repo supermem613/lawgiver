@@ -35,7 +35,10 @@ impl LawProgram {
                             edb.insert(atom.predicate.clone());
                         }
                     }
-                    Literal::Compare { .. } | Literal::StringPred { .. } => {}
+                    Literal::Compare { .. }
+                    | Literal::StringPred { .. }
+                    | Literal::Concat { .. }
+                    | Literal::ResolvePath { .. } => {}
                 }
             }
         }
@@ -99,5 +102,14 @@ pub enum Literal {
         op: StringPredOp,
         left: Term,
         right: Term,
+    },
+    Concat {
+        parts: Vec<Term>,
+        out: Term,
+    },
+    ResolvePath {
+        base: Term,
+        rel: Term,
+        out: Term,
     },
 }

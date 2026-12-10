@@ -1,0 +1,164 @@
+laws = ["toml-manifest.dl"]
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "flags malformed toml on exact line"
+law = "toml/no-parse-errors"
+file = "Cargo.toml"
+code = """
+[package]
+name = "demo"
+version = [unclosed
+"""
+expect_lines = [3]
+
+[[case]]
+name = "passes valid toml"
+law = "toml/no-parse-errors"
+file = "Cargo.toml"
+code = """
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+"""
+expect = "pass"
+
+[[case]]
+name = "flags wildcard dependencies in direct, inline, and workspace tables on exact lines"
+law = "toml/cargo-no-wildcard-dependency"
+file = "Cargo.toml"
+code = """
+[dependencies]
+serde = "1.0"
+bad_shorthand = "*"
+bad_inline = { version = "*", features = ["derive"] }
+
+[workspace.dependencies]
+good_ws = "2.1"
+bad_ws = "*"
+"""
+expect_lines = [3, 4, 8]
+
+[[case]]
+name = "allows explicit semver requirements"
+law = "toml/cargo-no-wildcard-dependency"
+file = "Cargo.toml"
+code = """
+[dependencies]
+serde = { version = "1.0.210", features = ["derive"] }
+anyhow = "1"
+"""
+expect = "pass"
+
+[[case]]
+name = "flags unpinned git dependency while allowing rev-pinned and tag-pinned sibling deps"
+law = "toml/cargo-pin-git-dependency"
+file = "Cargo.toml"
+code = """
+[dependencies]
+pinned_rev = { git = "https://example.com/a.git", rev = "abc1234" }
+pinned_tag = { git = "https://example.com/b.git", tag = "v1.2.0" }
+unpinned_branch = { git = "https://example.com/c.git", branch = "main" }
+"""
+expect_lines = [4]
+
+[[case]]
+name = "flags crate package missing edition or license"
+law = "toml/cargo-require-edition-and-license"
+file = "crates/app/Cargo.toml"
+code = """
+[package]
+name = "app"
+version = "0.1.0"
+"""
+expect_count = 2
+
+[[case]]
+name = "allows virtual workspace Cargo.toml without package table"
+law = "toml/cargo-require-edition-and-license"
+file = "Cargo.toml"
+code = """
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+"""
+expect = "pass"
+
+[[case]]
+name = "allows package with workspace-inherited edition and license"
+law = "toml/cargo-require-edition-and-license"
+file = "crates/app/Cargo.toml"
+code = """
+[package]
+name = "app"
+edition.workspace = true
+license.workspace = true
+"""
+expect = "pass"
+
+[[case]]
+name = "flags missing [[bin]] path and allows existing [[bin]] path"
+law = "toml/cargo-bin-path-must-exist"
+expect_lines = [7]
+[case.files]
+"src/main.rs" = "fn main() {}\n"
+"Cargo.toml" = """
+[[bin]]
+name = "ok"
+path = "src/main.rs"
+
+[[bin]]
+name = "missing"
+path = "src/missing.rs"
+"""
+
+[[case]]
+name = "resolves [[bin]] path relative to nested workspace member Cargo.toml directory"
+law = "toml/cargo-bin-path-must-exist"
+expect_lines = [7]
+[case.files]
+"src/only_at_root.rs" = "fn main() {}\n"
+"crates/app/src/main.rs" = "fn main() {}\n"
+"crates/app/Cargo.toml" = """
+[[bin]]
+name = "member_ok"
+path = "src/main.rs"
+
+[[bin]]
+name = "member_missing"
+path = "src/only_at_root.rs"
+"""
+
+[[case]]
+name = "flags absolute and repo-escaping [[bin]] paths even when an identically named in-repo file exists"
+law = "toml/cargo-bin-path-must-exist"
+expect_lines = [3, 7]
+[case.files]
+"src/main.rs" = "fn main() {}\n"
+"crates/app/Cargo.toml" = """
+[[bin]]
+name = "abs_escape"
+path = "/src/main.rs"
+
+[[bin]]
+name = "parent_escape"
+path = "../../../src/main.rs"
+"""
+
+[[case]]
+name = "flags unpinned pyproject dependencies on exact lines"
+law = "toml/pyproject-no-unpinned-deps"
+file = "pyproject.toml"
+code = """
+[project]
+name = "svc"
+dependencies = [
+  "httpx>=0.27",
+  "pydantic",
+  "uvicorn==0.30.0",
+  "requests",
+]
+"""
+expect_lines = [5, 7]

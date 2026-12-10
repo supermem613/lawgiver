@@ -1,0 +1,91 @@
+@law registry/drift-watch-subset-of-owners
+@severity error
+@message "Golden-path drift_watch_files entry is not declared in that same path's owner_files."
+@fix "Add the watched file to the same golden-path entry's owner_files list."
+@lang any
+
+entry_owner_file(File, EntryPath, Owner) :-
+    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, _, EntryPath, "owner_files", OwnersPath, "array"),
+    data_array_item(File, _, OwnersPath, _, ItemPath, "string"),
+    data_scalar(File, _, ItemPath, Owner, "string").
+
+violation(File, Line, 1, Watched) :-
+    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, _, EntryPath, "drift_watch_files", WatchPath, "array"),
+    data_array_item(File, Line, WatchPath, _, ItemPath, "string"),
+    data_scalar(File, _, ItemPath, Watched, "string"),
+    !entry_owner_file(File, EntryPath, Watched).
+
+@law registry/no-duplicate-command-owners
+@severity error
+@message "CLI command is claimed by more than one golden-path entry."
+@fix "Assign each CLI command to exactly one canonical golden-path entry."
+@lang any
+
+entry_command(File, Id, Cmd, Line) :-
+    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, _, EntryPath, "id", IdPath, "string"),
+    data_scalar(File, _, IdPath, Id, "string"),
+    data_field(File, _, EntryPath, "commands", CmdsPath, "array"),
+    data_array_item(File, Line, CmdsPath, _, CmdPath, "string"),
+    data_scalar(File, _, CmdPath, Cmd, "string").
+
+violation(File, Line, 1, Cmd) :-
+    entry_command(File, IdA, Cmd, Line),
+    entry_command(File, IdB, Cmd, _),
+    IdA != IdB.
+
+@law registry/owner-files-must-exist
+@severity error
+@message "Golden-path owner_files references a file that does not exist in the repository."
+@fix "Update owner_files to match the current file path or restore the missing file."
+@lang any
+
+violation(File, Line, 1, Owner) :-
+    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, _, EntryPath, "owner_files", OwnersPath, "array"),
+    data_array_item(File, Line, OwnersPath, _, ItemPath, "string"),
+    data_scalar(File, _, ItemPath, Owner, "string"),
+    !repo_file(Owner).
+
+@law registry/spec-artifact-must-exist
+@severity error
+@message "Golden-path entry lacks its required specs/<id>.md formal specification document."
+@fix "Create specs/<id>.md for this golden path or update the entry id."
+@lang any
+
+violation(File, Line, 1, SpecPath) :-
+    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, Line, EntryPath, "id", IdPath, "string"),
+    data_scalar(File, _, IdPath, Id, "string"),
+    concat("specs/", Id, ".md", SpecPath),
+    !repo_file(SpecPath).
+
+@law registry/drift-lock-requires-oracle-update
+@severity error
+@message "A drift-watched golden-path owner file changed without updating any oracle file for that path."
+@fix "Update the matching oracle or contract test for this golden path in the same change."
+@lang any
+
+entry_oracle_updated(File, EntryPath) :-
+    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, _, EntryPath, "oracle_files", OraclesPath, "array"),
+    data_array_item(File, _, OraclesPath, _, ItemPath, "string"),
+    data_scalar(File, _, ItemPath, Oracle, "string"),
+    git_changed_file(Oracle, _).
+
+violation(File, Line, 1, Watched) :-
+    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
+    data_array_item(File, _, "paths", _, EntryPath, "object"),
+    data_field(File, _, EntryPath, "drift_watch_files", WatchPath, "array"),
+    data_array_item(File, Line, WatchPath, _, ItemPath, "string"),
+    data_scalar(File, _, ItemPath, Watched, "string"),
+    git_changed_file(Watched, _),
+    !entry_oracle_updated(File, EntryPath).

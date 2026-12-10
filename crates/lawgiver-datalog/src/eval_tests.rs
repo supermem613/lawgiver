@@ -1,0 +1,571 @@
+use super::*;
+use crate::parser::parse_laws;
+use lawgiver_core::facts::{RawFact, RawValue};
+
+#[test]
+fn evaluates_transitive_reachability_and_negation() {
+    let laws = parse_laws(
+        r#"
+@law golden/transitive-bypass
+@severity error
+@message "Transitive bypass of single owner"
+
+reaches(A, B) :- call_edge(A, B).
+reaches(A, C) :- call_edge(A, B), reaches(B, C).
+
+violation(File, Line, Col, Caller) :-
+def(File, Line, Col, Caller),
+reaches(Caller, Target),
+protected(Target, Owner),
+File != Owner.
+"#,
+    )
+    .expect("parse");
+
+    let mut db = FactDatabase::new();
+    db.insert_raw(&RawFact::new(
+        "def",
+        vec![
+            RawValue::str("src/rogue.rs"),
+            RawValue::int(12),
+            RawValue::int(1),
+            RawValue::str("rogue_entry"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "def",
+        vec![
+            RawValue::str("src/owner.rs"),
+            RawValue::int(5),
+            RawValue::int(1),
+            RawValue::str("owner_entry"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "call_edge",
+        vec![RawValue::str("rogue_entry"), RawValue::str("mid_helper")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "call_edge",
+        vec![RawValue::str("mid_helper"), RawValue::str("write_config")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "call_edge",
+        vec![RawValue::str("owner_entry"), RawValue::str("write_config")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "protected",
+        vec![RawValue::str("write_config"), RawValue::str("src/owner.rs")],
+    ));
+
+    let violations = evaluate_law(&laws[0], &db).expect("eval");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].file, "src/rogue.rs");
+    assert_eq!(violations[0].line, 12);
+    assert_eq!(violations[0].symbol, "rogue_entry");
+}
+
+#[test]
+fn evaluates_backward_reachability_on_large_graph() {
+    let laws = parse_laws(
+        r#"
+@law soda/single-owner-pending-write
+@severity error
+@message "Pending state writes must stay inside the canonical pending owner."
+
+reaches_pending(Caller, Target) :-
+call_edge(Caller, Target),
+matches(Target, "(^|::)(write_pending|save_pending)$").
+reaches_pending(Caller, Target) :-
+reaches_pending(Mid, Target),
+call_edge(Caller, Mid).
+
+violation(File, Line, Col, Name) :-
+reaches_pending(Name, _),
+def(File, Line, Col, Name),
+!contains(File, "pending").
+"#,
+    )
+    .expect("parse");
+
+    let mut db = FactDatabase::new();
+    // Build 500 unrelated call edges plus a 10-hop chain into write_pending.
+    for i in 0..500 {
+        let caller = format!("fn_{i}");
+        let callee = format!("fn_{}", (i + 1) % 500);
+        db.insert_raw(&RawFact::new(
+            "call_edge",
+            vec![RawValue::str(&caller), RawValue::str(&callee)],
+        ));
+        db.insert_raw(&RawFact::new(
+            "def",
+            vec![
+                RawValue::str(format!("src/mod_{}.rs", i % 20)),
+                RawValue::int(i + 1),
+                RawValue::int(1),
+                RawValue::str(&caller),
+            ],
+        ));
+    }
+    for i in 0..9 {
+        db.insert_raw(&RawFact::new(
+            "call_edge",
+            vec![
+                RawValue::str(format!("hop_{i}")),
+                RawValue::str(format!("hop_{}", i + 1)),
+            ],
+        ));
+    }
+    db.insert_raw(&RawFact::new(
+        "call_edge",
+        vec![RawValue::str("hop_9"), RawValue::str("write_pending")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "def",
+        vec![
+            RawValue::str("src/rogue.rs"),
+            RawValue::int(42),
+            RawValue::int(1),
+            RawValue::str("hop_0"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "def",
+        vec![
+            RawValue::str("src/pending.rs"),
+            RawValue::int(7),
+            RawValue::int(1),
+            RawValue::str("hop_9"),
+        ],
+    ));
+
+    let violations = evaluate_law(&laws[0], &db).expect("eval");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].file, "src/rogue.rs");
+    assert_eq!(violations[0].symbol, "hop_0");
+}
+
+#[test]
+fn false_ground_filter_returns_empty_without_panicking() {
+    let laws = parse_laws(
+        r#"
+@law core/false-ground
+@severity error
+violation(F, 1, 1, F) :- 1 == 2, file(F, _).
+"#,
+    )
+    .expect("parse");
+    let mut db = FactDatabase::new();
+    db.insert_raw(&RawFact::new(
+        "file",
+        vec![RawValue::str("src/a.rs"), RawValue::str("rust")],
+    ));
+    let violations = evaluate_law(&laws[0], &db).expect("eval");
+    assert!(violations.is_empty());
+}
+
+#[test]
+fn evaluates_concat_binding_equality_and_non_recursive_helpers() {
+    let laws = parse_laws(
+        r#"
+@law data/module-file-check
+@severity error
+@message "Declared module has no matching file"
+
+expected_path(File, Line, Col, Mod, Path) :-
+rust_mod(File, Line, Col, Mod, false, false),
+concat("src/", Mod, ".rs", Path).
+
+violation(File, Line, Col, Path) :-
+expected_path(File, Line, Col, _, Path),
+!repo_file(Path).
+"#,
+    )
+    .expect("parse");
+
+    let mut db = FactDatabase::new();
+    db.insert_raw(&RawFact::new(
+        "rust_mod",
+        vec![
+            RawValue::str("src/lib.rs"),
+            RawValue::int(3),
+            RawValue::int(1),
+            RawValue::str("present"),
+            RawValue::bool(false),
+            RawValue::bool(false),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "rust_mod",
+        vec![
+            RawValue::str("src/lib.rs"),
+            RawValue::int(4),
+            RawValue::int(1),
+            RawValue::str("missing"),
+            RawValue::bool(false),
+            RawValue::bool(false),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "repo_file",
+        vec![RawValue::str("src/present.rs")],
+    ));
+
+    let violations = evaluate_law(&laws[0], &db).expect("eval");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].line, 4);
+    assert_eq!(violations[0].symbol, "src/missing.rs");
+
+    // Also test concat when Out is already bound (equality check).
+    let eq_laws = parse_laws(
+        r#"
+@law data/concat-eq
+@severity error
+violation(F, 1, 1, Out) :-
+file(F, _),
+concat("src/", "a.rs", Out),
+concat("src/", "a.rs", F).
+"#,
+    )
+    .expect("parse eq");
+    let mut db2 = FactDatabase::new();
+    db2.insert_raw(&RawFact::new(
+        "file",
+        vec![RawValue::str("src/a.rs"), RawValue::str("rust")],
+    ));
+    db2.insert_raw(&RawFact::new(
+        "file",
+        vec![RawValue::str("src/b.rs"), RawValue::str("rust")],
+    ));
+    let eq_violations = evaluate_law(&eq_laws[0], &db2).expect("eval eq");
+    assert_eq!(eq_violations.len(), 1);
+    assert_eq!(eq_violations[0].file, "src/a.rs");
+}
+
+#[test]
+fn rejects_concat_inside_recursive_rule_for_termination() {
+    let laws = parse_laws(
+        r#"
+@law core/recursive-concat
+@severity error
+grow(S) :- file(S, _).
+grow(Next) :- grow(S), concat(S, "x", Next).
+violation(S, 1, 1, S) :- grow(S).
+"#,
+    )
+    .expect("parse");
+
+    let db = FactDatabase::new();
+    let err = evaluate_law(&laws[0], &db).expect_err("must reject recursive concat");
+    assert!(matches!(err, DatalogError::Unstratifiable { .. }));
+}
+
+#[test]
+fn evaluates_resolve_path_and_rejects_recursive_resolve_path() {
+    let laws = parse_laws(
+        r#"
+@law test/resolve-path
+@severity error
+violation(File, 1, 1, Out) :-
+    data_scalar(File, _, "path", Rel, "string"),
+    resolve_path(File, Rel, Out),
+    !repo_file(Out).
+"#,
+    )
+    .expect("parse resolve_path");
+
+    let mut db = FactDatabase::new();
+    db.insert_raw(&RawFact::new(
+        "data_scalar",
+        vec![
+            RawValue::str("crates/app/Cargo.toml"),
+            RawValue::int(1),
+            RawValue::str("path"),
+            RawValue::str("src/main.rs"),
+            RawValue::str("string"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "data_scalar",
+        vec![
+            RawValue::str("crates/app/Cargo.toml"),
+            RawValue::int(2),
+            RawValue::str("path"),
+            RawValue::str("../shared/lib.rs"),
+            RawValue::str("string"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "data_scalar",
+        vec![
+            RawValue::str("Cargo.toml"),
+            RawValue::int(3),
+            RawValue::str("path"),
+            RawValue::str("./src/missing.rs"),
+            RawValue::str("string"),
+        ],
+    ));
+    // Outside-root and absolute paths must NOT alias an existing in-repo `src/main.rs`.
+    db.insert_raw(&RawFact::new(
+        "data_scalar",
+        vec![
+            RawValue::str("crates/app/Cargo.toml"),
+            RawValue::int(4),
+            RawValue::str("path"),
+            RawValue::str("../../../src/main.rs"),
+            RawValue::str("string"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "data_scalar",
+        vec![
+            RawValue::str("crates/app/Cargo.toml"),
+            RawValue::int(5),
+            RawValue::str("path"),
+            RawValue::str("/src/main.rs"),
+            RawValue::str("string"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "repo_file",
+        vec![RawValue::str("crates/app/src/main.rs")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "repo_file",
+        vec![RawValue::str("src/main.rs")],
+    ));
+
+    let violations = evaluate_law(&laws[0], &db).expect("eval resolve_path");
+    let mut details: Vec<&str> = violations.iter().map(|v| v.symbol.as_str()).collect();
+    details.sort();
+    assert_eq!(
+        details,
+        vec![
+            "../src/main.rs",
+            "/src/main.rs",
+            "crates/shared/lib.rs",
+            "src/missing.rs",
+        ]
+    );
+
+    let recursive = parse_laws(
+        r#"
+@law bad/recursive-resolve
+@severity error
+p(X) :- file(X, _).
+p(Next) :- p(X), resolve_path(X, "a", Next).
+violation(X, 1, 1, X) :- p(X).
+"#,
+    )
+    .expect("parse recursive resolve_path");
+    let err = evaluate_law(&recursive[0], &FactDatabase::new())
+        .expect_err("must reject recursive resolve_path");
+    assert!(matches!(err, DatalogError::Unstratifiable { .. }));
+}
+
+#[test]
+fn enforces_lang_directive_against_file_relation() {
+    let laws = parse_laws(
+        r#"
+@law c/no-gets
+@severity error
+@lang c
+violation(F, L, C, Callee) :- call(F, L, C, Callee, false), Callee == "gets".
+"#,
+    )
+    .expect("parse");
+
+    let mut db = FactDatabase::new();
+    db.insert_raw(&RawFact::new(
+        "file",
+        vec![RawValue::str("src/a.c"), RawValue::str("c")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "file",
+        vec![RawValue::str("include/shared.h"), RawValue::str("cpp")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "file",
+        vec![RawValue::str("include/shared.h"), RawValue::str("c")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "file",
+        vec![RawValue::str("src/b.cpp"), RawValue::str("cpp")],
+    ));
+    for f in ["src/a.c", "include/shared.h", "src/b.cpp"] {
+        db.insert_raw(&RawFact::new(
+            "call",
+            vec![
+                RawValue::str(f),
+                RawValue::int(1),
+                RawValue::int(1),
+                RawValue::str("gets"),
+                RawValue::bool(false),
+            ],
+        ));
+    }
+
+    let violations = evaluate_law(&laws[0], &db).expect("eval");
+    let mut files: Vec<&str> = violations.iter().map(|v| v.file.as_str()).collect();
+    files.sort();
+    assert_eq!(files, vec!["include/shared.h", "src/a.c"]);
+}
+
+#[test]
+fn rejects_unstratifiable_negative_cycle() {
+    let laws = parse_laws(
+        r#"
+@law bad/cycle
+a(X) :- file(X, _), !b(X).
+b(X) :- file(X, _), !a(X).
+violation(X, 1, 1, X) :- a(X).
+"#,
+    )
+    .expect("parse");
+    let db = FactDatabase::new();
+    let err = evaluate_law(&laws[0], &db).expect_err("must fail stratification");
+    assert!(matches!(err, DatalogError::Unstratifiable { .. }));
+}
+
+#[test]
+fn evaluates_ancestor_has_negation_caching_and_unsafe_markers() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "lawgiver-ancestor-test-{}-{}",
+        std::process::id(),
+        stamp
+    ));
+    let managed_sub = root.join("managed").join("crates").join("app");
+    let plain_sub = root.join("plain").join("src");
+    let marker_dir = root.join("managed").join(".lawgiver-test-marker");
+    let marker_file = marker_dir.join("meta.json");
+    std::fs::create_dir_all(&managed_sub).expect("mkdir managed");
+    std::fs::create_dir_all(&plain_sub).expect("mkdir plain");
+    std::fs::create_dir_all(&marker_dir).expect("mkdir marker");
+    std::fs::write(&marker_file, "{}").expect("write marker");
+
+    let pos_law = parse_laws(
+        r#"
+@law hooks/managed-only
+@severity error
+@message "Managed repo hit."
+violation("<hook>", 1, 1, Dir) :-
+hook_target_dir(_, Dir),
+ancestor_has(Dir, ".lawgiver-test-marker/meta.json").
+"#,
+    )
+    .expect("parse pos");
+
+    let neg_law = parse_laws(
+        r#"
+@law hooks/plain-only
+@severity error
+@message "Plain repo hit."
+violation("<hook>", 1, 1, Dir) :-
+hook_target_dir(_, Dir),
+!ancestor_has(Dir, ".lawgiver-test-marker/meta.json").
+"#,
+    )
+    .expect("parse neg");
+
+    let unsafe_law = parse_laws(
+        r#"
+@law hooks/unsafe-marker
+@severity error
+@message "Unsafe marker must never match."
+violation("<hook>", 1, 1, Dir) :-
+hook_target_dir(_, Dir),
+ancestor_has(Dir, "../.lawgiver-test-marker/meta.json").
+"#,
+    )
+    .expect("parse unsafe");
+
+    let managed_s = managed_sub.to_string_lossy().replace('\\', "/");
+    let plain_s = plain_sub.to_string_lossy().replace('\\', "/");
+
+    let mut db = FactDatabase::new();
+    db.insert_raw(&RawFact::new(
+        "hook_target_dir",
+        vec![RawValue::str("powershell"), RawValue::str(&managed_s)],
+    ));
+    db.insert_raw(&RawFact::new(
+        "hook_target_dir",
+        vec![RawValue::str("powershell"), RawValue::str(&plain_s)],
+    ));
+
+    let mut cache = EvalCache::new();
+    let pos_hits = evaluate_law_with_cache(&pos_law[0], &db, &mut cache).expect("eval pos");
+    assert_eq!(pos_hits.len(), 1);
+    assert_eq!(pos_hits[0].symbol, managed_s);
+
+    let neg_hits = evaluate_law_with_cache(&neg_law[0], &db, &mut cache).expect("eval neg");
+    assert_eq!(neg_hits.len(), 1);
+    assert_eq!(neg_hits[0].symbol, plain_s);
+
+    let unsafe_hits =
+        evaluate_law_with_cache(&unsafe_law[0], &db, &mut cache).expect("eval unsafe");
+    assert!(unsafe_hits.is_empty());
+
+    // Removing the marker on disk proves EvalCache serves the cached result without re-stating.
+    std::fs::remove_file(&marker_file).expect("remove marker");
+    let cached_hits =
+        evaluate_law_with_cache(&pos_law[0], &db, &mut cache).expect("eval cached");
+    assert_eq!(cached_hits.len(), 1);
+
+    // Fresh uncached evaluation sees the removal.
+    let fresh_hits = evaluate_law(&pos_law[0], &db).expect("eval fresh");
+    assert!(fresh_hits.is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn evaluates_glob_match_with_wildcards_braces_and_negation() {
+    assert!(glob_matches("src/a/b/foo.tsx", "**/*.{ts,tsx}"));
+    assert!(glob_matches("foo.ts", "**/*.{ts,tsx}"));
+    assert!(!glob_matches("src/foo.rs", "**/*.{ts,tsx}"));
+    assert!(glob_matches("src/v2/api.rs", "src/v[0-9]/*.rs"));
+    assert!(!glob_matches("src/v2/sub/api.rs", "src/v[0-9]/*.rs"));
+    assert!(glob_matches("docs\\guide.md", "docs/*.md"));
+
+    let law = parse_laws(
+        r#"
+@law test/dead-glob
+@severity warning
+has_match(Pat) :- md_frontmatter(_, _, "globs", Pat), repo_file(F), glob_match(F, Pat).
+violation(File, Line, 1, Pat) :-
+md_frontmatter(File, Line, "globs", Pat),
+!has_match(Pat).
+"#,
+    )
+    .expect("parse");
+
+    let mut db = FactDatabase::new();
+    db.insert_raw(&RawFact::new("repo_file", vec![RawValue::str("src/app.ts")]));
+    db.insert_raw(&RawFact::new(
+        "md_frontmatter",
+        vec![
+            RawValue::str("AGENTS.md"),
+            RawValue::int(2),
+            RawValue::str("globs"),
+            RawValue::str("**/*.{ts,tsx}"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "md_frontmatter",
+        vec![
+            RawValue::str("AGENTS.md"),
+            RawValue::int(3),
+            RawValue::str("globs"),
+            RawValue::str("legacy/**/*.py"),
+        ],
+    ));
+
+    let hits = evaluate_law(&law[0], &db).expect("eval");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].line, 3);
+    assert_eq!(hits[0].symbol, "legacy/**/*.py");
+}

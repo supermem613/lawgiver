@@ -5,13 +5,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use lawgiver_core::facts::{FactDatabase, RelationDomain};
+use lawgiver_core::facts::{
+    FactDatabase, RawFact, RawValue, RelationDomain, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE,
+};
 use lawgiver_core::finding::Severity;
 use lawgiver_datalog::ast::LawProgram;
 use lawgiver_datalog::eval::{evaluate_law, RawViolation};
 use lawgiver_datalog::parser::parse_laws;
 use lawgiver_extract::hook::extract_hook_payload_with_base;
-use lawgiver_extract::ExtractorRegistry;
+use lawgiver_extract::{parse_and_normalize_changed_file_entry, ExtractorRegistry};
 use lawgiver_laws::loader::{load_workspace_laws, LoadOptions};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +67,10 @@ struct TestCaseSpec {
     hook: Option<String>,
     #[serde(default)]
     markers: Vec<String>,
+    #[serde(default)]
+    changed_files: Vec<String>,
+    #[serde(default)]
+    changed_lines: BTreeMap<String, Vec<i64>>,
     expect: Option<String>,
     expect_lines: Option<Vec<usize>>,
     expect_count: Option<usize>,
@@ -850,9 +856,33 @@ fn build_case_db(
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect();
-    let db = registry
+    let mut db = registry
         .extract_memory_files(&pairs)
         .map_err(|e| format!("extraction error: {e}"))?;
+    for entry in &case.changed_files {
+        if let Some((status, clean)) = parse_and_normalize_changed_file_entry(entry) {
+            db.insert_raw(&RawFact::new(
+                REL_GIT_CHANGED_FILE,
+                vec![RawValue::str(clean), RawValue::str(status)],
+            ));
+        }
+    }
+    for (file, lines) in &case.changed_lines {
+        let clean = file
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_owned();
+        if clean.is_empty() {
+            continue;
+        }
+        for &line in lines {
+            db.insert_raw(&RawFact::new(
+                REL_GIT_CHANGED_LINE,
+                vec![RawValue::str(&clean), RawValue::int(line)],
+            ));
+        }
+    }
     Ok(CaseContext {
         db,
         _temp_dir: None,
@@ -1300,6 +1330,8 @@ violation(F, L, C, N) :- call(F, L, C, N), N = "bad".
             fixtures: BTreeMap::new(),
             hook: None,
             markers: Vec::new(),
+            changed_files: Vec::new(),
+            changed_lines: BTreeMap::new(),
             expect: None,
             expect_lines: Some(vec![2, 5, 9]),
             expect_count: None,

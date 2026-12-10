@@ -99,6 +99,18 @@ static ENFORCE_FLAGS: &[FlagSchema] = &[
         description: "Suppress findings covered by a baseline snapshot JSON file",
     },
     FlagSchema {
+        flag: "-r",
+        value: Some("<git-ref>"),
+        repeatable: false,
+        description: "Include committed git diff facts from <git-ref>...HEAD in git_changed_file/git_changed_line",
+    },
+    FlagSchema {
+        flag: "-G",
+        value: Some("<csv>"),
+        repeatable: true,
+        description: "Inject explicit changed file path(s) (path or STATUS:path) into git_changed_file",
+    },
+    FlagSchema {
         flag: "-N",
         value: None,
         repeatable: false,
@@ -431,7 +443,7 @@ pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "enforce",
         summary: "Extract facts and evaluate active Datalog laws across repository files",
-        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-b <file>] [-N] [-U] [-X] [-e <glob>] [-f json|sarif|github] [-q] [-z|-Z] [paths...]",
+        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-b <file>] [-r <git-ref>] [-G <csv>] [-N] [-U] [-X] [-e <glob>] [-f json|sarif|github] [-q] [-z|-Z] [paths...]",
         exit_codes: &[
             "0: clean (zero error-severity findings)",
             "1: one or more error-severity findings",

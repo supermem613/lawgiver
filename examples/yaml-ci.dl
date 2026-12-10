@@ -1,0 +1,87 @@
+@law yaml/no-parse-errors
+@severity error
+@message "YAML document failed to parse and cannot be verified."
+@fix "Fix the YAML syntax error so policy checks can inspect the file."
+@lang yaml
+
+violation(File, Line, 1, Error) :-
+    data_parse_error(File, Line, Error).
+
+@law yaml/no-ci-continue-on-error
+@severity error
+@message "GitHub Actions workflow step or job enables continue-on-error: true."
+@fix "Remove continue-on-error: true so CI fails loudly on broken checks."
+@lang yaml
+
+violation(File, Line, 1, ChildPath) :-
+    matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
+    data_field(File, Line, _, "continue-on-error", ChildPath, "bool"),
+    data_scalar(File, _, ChildPath, "true", "bool").
+
+@law yaml/no-ci-error-swallowing
+@severity error
+@message "GitHub Actions run step swallows command failures (|| true, ; true, or set +e)."
+@fix "Remove the error-swallowing construct so CI surfaces non-zero exit codes."
+@lang yaml
+
+violation(File, Line, 1, ChildPath) :-
+    matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
+    data_field(File, Line, _, "run", ChildPath, "string"),
+    data_scalar(File, _, ChildPath, Cmd, "string"),
+    matches(Cmd, "(\\|\\|\\s*true|;\\s*true|set\\s+\\+e)").
+
+@law yaml/pin-third-party-actions
+@severity error
+@message "Third-party GitHub Action is not pinned to a full 40-character commit SHA."
+@fix "Pin the action reference to a 40-hex commit SHA (for example actions/checkout@<40-hex-sha>)."
+@lang yaml
+
+violation(File, Line, 1, Uses) :-
+    matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
+    data_field(File, Line, _, "uses", ChildPath, "string"),
+    data_scalar(File, _, ChildPath, Uses, "string"),
+    !starts_with(Uses, "./"),
+    !starts_with(Uses, "docker://"),
+    !matches(Uses, "@[0-9a-fA-F]{40}$").
+
+@law yaml/ci-required-test-step
+@severity error
+@message "GitHub Actions job does not include a test execution step."
+@fix "Add a step running the test suite (cargo test, npm test, pytest, or go test) to this job."
+@lang yaml
+
+job_runs_tests(File, JobPath) :-
+    data_field(File, _, JobPath, "steps", StepsPath, "array"),
+    data_array_item(File, _, StepsPath, _, StepPath, "object"),
+    data_field(File, _, StepPath, "run", RunPath, "string"),
+    data_scalar(File, _, RunPath, Cmd, "string"),
+    matches(Cmd, "(^|[\\s;&|])(cargo\\s+test|npm\\s+test|pytest|go\\s+test)($|[\\s;&|])").
+
+violation(File, Line, 1, JobName) :-
+    matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
+    data_field(File, Line, "jobs", JobName, JobPath, "object"),
+    data_field(File, _, JobPath, "steps", _, "array"),
+    !job_runs_tests(File, JobPath).
+
+@law yaml/k8s-no-privileged-container
+@severity error
+@message "Kubernetes container enables securityContext.privileged: true."
+@fix "Set securityContext.privileged to false and grant only minimal capabilities."
+@lang yaml
+
+violation(File, Line, 1, PrivPath) :-
+    data_field(File, _, _, "securityContext", SecPath, "object"),
+    data_field(File, Line, SecPath, "privileged", PrivPath, "bool"),
+    data_scalar(File, _, PrivPath, "true", "bool").
+
+@law yaml/k8s-no-latest-image
+@severity warning
+@message "Container image uses mutable :latest tag or omits an explicit version tag."
+@fix "Pin the container image to an immutable tag or digest."
+@lang yaml
+
+violation(File, Line, 1, Image) :-
+    data_field(File, Line, _, "image", ImgPath, "string"),
+    data_scalar(File, _, ImgPath, Image, "string"),
+    !contains(Image, "@sha256:"),
+    matches(Image, "(:latest$|^[^:]+$)").

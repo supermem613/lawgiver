@@ -419,9 +419,47 @@ fn eval_clause(
 
     // Apply any remaining filters (for example negated atoms).
     let mut surviving = Vec::new();
-    'env_loop: for env in envs {
+    'env_loop: for mut env in envs {
         for (idx, lit) in filters.iter().enumerate() {
             if filter_applied[idx] {
+                continue;
+            }
+            if let Literal::Concat { parts, out } = lit {
+                if !parts.iter().all(|p| term_vars_bound(p, &env)) {
+                    let var = parts
+                        .iter()
+                        .find_map(|p| match p {
+                            Term::Var(v) if !env.contains_key(v) => Some(v.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "<concat>".into());
+                    return Err(DatalogError::UnsafeVariable {
+                        law_id: law_id.to_owned(),
+                        var,
+                    });
+                }
+                if !eval_concat(parts, out, &mut env, interner) {
+                    continue 'env_loop;
+                }
+                continue;
+            }
+            if let Literal::ResolvePath { base, rel, out } = lit {
+                if !term_vars_bound(base, &env) || !term_vars_bound(rel, &env) {
+                    let var = [base, rel]
+                        .into_iter()
+                        .find_map(|p| match p {
+                            Term::Var(v) if !env.contains_key(v) => Some(v.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "<resolve_path>".into());
+                    return Err(DatalogError::UnsafeVariable {
+                        law_id: law_id.to_owned(),
+                        var,
+                    });
+                }
+                if !eval_resolve_path(base, rel, out, &mut env, interner) {
+                    continue 'env_loop;
+                }
                 continue;
             }
             if !eval_filter(lit, &env, base_db, derived, cache, interner)? {
@@ -466,7 +504,108 @@ fn filter_is_ready(lit: &Literal, env: &HashMap<String, FactValue>) -> bool {
             term_vars_bound(left, env) && term_vars_bound(right, env)
         }
         Literal::Neg(atom) => atom.terms.iter().all(|t| term_vars_bound(t, env)),
+        Literal::Concat { parts, .. } => parts.iter().all(|p| term_vars_bound(p, env)),
+        Literal::ResolvePath { base, rel, .. } => {
+            term_vars_bound(base, env) && term_vars_bound(rel, env)
+        }
         Literal::Pos(_) => false,
+    }
+}
+
+fn eval_concat(
+    parts: &[Term],
+    out: &Term,
+    env: &mut HashMap<String, FactValue>,
+    interner: &mut LocalInterner<'_>,
+) -> bool {
+    let mut joined = String::new();
+    for part in parts {
+        let Some(val) = resolve_term(part, env, interner) else {
+            return false;
+        };
+        joined.push_str(&interner.display(val));
+    }
+    bind_or_match_string_out(&joined, out, env, interner)
+}
+
+fn bind_or_match_string_out(
+    value: &str,
+    out: &Term,
+    env: &mut HashMap<String, FactValue>,
+    interner: &mut LocalInterner<'_>,
+) -> bool {
+    let sym = FactValue::Sym(interner.intern(value));
+    match out {
+        Term::Wildcard => true,
+        Term::Var(name) => {
+            if let Some(&existing) = env.get(name) {
+                existing == sym
+            } else {
+                env.insert(name.clone(), sym);
+                true
+            }
+        }
+        other => ground_term_to_val(other, interner) == Some(sym),
+    }
+}
+
+fn eval_resolve_path(
+    base: &Term,
+    rel: &Term,
+    out: &Term,
+    env: &mut HashMap<String, FactValue>,
+    interner: &mut LocalInterner<'_>,
+) -> bool {
+    let (Some(FactValue::Sym(base_id)), Some(FactValue::Sym(rel_id))) = (
+        resolve_term(base, env, interner),
+        resolve_term(rel, env, interner),
+    ) else {
+        return false;
+    };
+    let resolved = resolve_relative_repo_path(interner.resolve(base_id), interner.resolve(rel_id));
+    bind_or_match_string_out(&resolved, out, env, interner)
+}
+
+fn resolve_relative_repo_path(base_file: &str, rel_path: &str) -> String {
+    let norm_base = base_file.replace('\\', "/");
+    let norm_rel = rel_path.replace('\\', "/");
+
+    // Preserve absolute paths (POSIX `/...` or Windows `C:...`) so they never alias an in-repo file.
+    if norm_rel.starts_with('/') || is_windows_drive_path(&norm_rel) {
+        return norm_rel;
+    }
+
+    let mut parts: Vec<&str> = Vec::new();
+    let mut escaped_up: usize = 0;
+    if let Some((dir, _)) = norm_base.rsplit_once('/') {
+        for seg in dir.split('/') {
+            apply_rel_segment(&mut parts, &mut escaped_up, seg);
+        }
+    }
+    for seg in norm_rel.split('/') {
+        apply_rel_segment(&mut parts, &mut escaped_up, seg);
+    }
+
+    let mut out: Vec<&str> = Vec::with_capacity(escaped_up + parts.len());
+    out.extend(std::iter::repeat_n("..", escaped_up));
+    out.extend(parts);
+    out.join("/")
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn apply_rel_segment<'a>(parts: &mut Vec<&'a str>, escaped_up: &mut usize, seg: &'a str) {
+    match seg {
+        "" | "." => {}
+        ".." => {
+            if parts.pop().is_none() {
+                *escaped_up += 1;
+            }
+        }
+        other => parts.push(other),
     }
 }
 
@@ -479,36 +618,57 @@ fn apply_ready_filters(
     cache: &mut EvalCache,
     interner: &mut LocalInterner<'_>,
 ) -> Result<(), DatalogError> {
-    let Some(sample) = envs.first() else {
-        return Ok(());
-    };
-    let ready_indices: Vec<usize> = filters
-        .iter()
-        .enumerate()
-        .filter(|(idx, lit)| !applied[*idx] && filter_is_ready(lit, sample))
-        .map(|(idx, _)| idx)
-        .collect();
-    if ready_indices.is_empty() {
-        return Ok(());
-    }
-    for &idx in &ready_indices {
-        applied[idx] = true;
-    }
-
-    let prev = std::mem::take(envs);
-    for env in prev {
-        let mut keep = true;
+    loop {
+        let Some(sample) = envs.first() else {
+            return Ok(());
+        };
+        let ready_indices: Vec<usize> = filters
+            .iter()
+            .enumerate()
+            .filter(|(idx, lit)| !applied[*idx] && filter_is_ready(lit, sample))
+            .map(|(idx, _)| idx)
+            .collect();
+        if ready_indices.is_empty() {
+            return Ok(());
+        }
+        let mut bound_any_output = false;
         for &idx in &ready_indices {
-            if !eval_filter(filters[idx], &env, base_db, derived, cache, interner)? {
-                keep = false;
-                break;
+            applied[idx] = true;
+            if matches!(
+                filters[idx],
+                Literal::Concat { .. } | Literal::ResolvePath { .. }
+            ) {
+                bound_any_output = true;
             }
         }
-        if keep {
-            envs.push(env);
+
+        let prev = std::mem::take(envs);
+        for mut env in prev {
+            let mut keep = true;
+            for &idx in &ready_indices {
+                if let Literal::Concat { parts, out } = filters[idx] {
+                    if !eval_concat(parts, out, &mut env, interner) {
+                        keep = false;
+                        break;
+                    }
+                } else if let Literal::ResolvePath { base, rel, out } = filters[idx] {
+                    if !eval_resolve_path(base, rel, out, &mut env, interner) {
+                        keep = false;
+                        break;
+                    }
+                } else if !eval_filter(filters[idx], &env, base_db, derived, cache, interner)? {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                envs.push(env);
+            }
+        }
+        if !bound_any_output {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 fn unify_atom(
@@ -562,7 +722,7 @@ fn eval_filter(
     interner: &mut LocalInterner<'_>,
 ) -> Result<bool, DatalogError> {
     match lit {
-        Literal::Pos(_) => Ok(true),
+        Literal::Pos(_) | Literal::Concat { .. } | Literal::ResolvePath { .. } => Ok(true),
         Literal::Neg(atom) => {
             let mut sets = Vec::new();
             if let Some(base_rows) = base_db.relation(&atom.predicate) {
@@ -909,384 +1069,72 @@ fn stratify(clauses: &[Clause]) -> Result<Vec<HashSet<String>>, DatalogError> {
     }
 
     let mut grouped: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
-    for (pred, level) in strata {
-        grouped.entry(level).or_default().insert(pred);
+    for (pred, level) in &strata {
+        grouped.entry(*level).or_default().insert(pred.clone());
     }
+
+    // Disallow value-creating `concat` inside truly recursive clauses so fixpoint evaluation
+    // is guaranteed to terminate on every input. Non-recursive helpers sharing a stratum are fine.
+    let mut pos_edges: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for clause in clauses {
+        let head = clause.head.predicate.as_str();
+        for lit in &clause.body {
+            if let Literal::Pos(atom) = lit {
+                if derived_preds.contains(&atom.predicate) {
+                    pos_edges
+                        .entry(head)
+                        .or_default()
+                        .insert(atom.predicate.as_str());
+                }
+            }
+        }
+    }
+    for clause in clauses {
+        let has_value_generating = clause.body.iter().any(|lit| {
+            matches!(
+                lit,
+                Literal::Concat { .. } | Literal::ResolvePath { .. }
+            )
+        });
+        if !has_value_generating {
+            continue;
+        }
+        let head = clause.head.predicate.as_str();
+        let is_recursive = clause.body.iter().any(|lit| match lit {
+            Literal::Pos(atom) => {
+                atom.predicate == head || pred_reaches(atom.predicate.as_str(), head, &pos_edges)
+            }
+            _ => false,
+        });
+        if is_recursive {
+            return Err(DatalogError::Unstratifiable {
+                predicate: clause.head.predicate.clone(),
+            });
+        }
+    }
+
     Ok(grouped.into_values().collect())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::parser::parse_laws;
-    use lawgiver_core::facts::{RawFact, RawValue};
-
-    #[test]
-    fn evaluates_transitive_reachability_and_negation() {
-        let laws = parse_laws(
-            r#"
-@law golden/transitive-bypass
-@severity error
-@message "Transitive bypass of single owner"
-
-reaches(A, B) :- call_edge(A, B).
-reaches(A, C) :- call_edge(A, B), reaches(B, C).
-
-violation(File, Line, Col, Caller) :-
-    def(File, Line, Col, Caller),
-    reaches(Caller, Target),
-    protected(Target, Owner),
-    File != Owner.
-"#,
-        )
-        .expect("parse");
-
-        let mut db = FactDatabase::new();
-        db.insert_raw(&RawFact::new(
-            "def",
-            vec![
-                RawValue::str("src/rogue.rs"),
-                RawValue::int(12),
-                RawValue::int(1),
-                RawValue::str("rogue_entry"),
-            ],
-        ));
-        db.insert_raw(&RawFact::new(
-            "def",
-            vec![
-                RawValue::str("src/owner.rs"),
-                RawValue::int(5),
-                RawValue::int(1),
-                RawValue::str("owner_entry"),
-            ],
-        ));
-        db.insert_raw(&RawFact::new(
-            "call_edge",
-            vec![RawValue::str("rogue_entry"), RawValue::str("mid_helper")],
-        ));
-        db.insert_raw(&RawFact::new(
-            "call_edge",
-            vec![RawValue::str("mid_helper"), RawValue::str("write_config")],
-        ));
-        db.insert_raw(&RawFact::new(
-            "call_edge",
-            vec![RawValue::str("owner_entry"), RawValue::str("write_config")],
-        ));
-        db.insert_raw(&RawFact::new(
-            "protected",
-            vec![RawValue::str("write_config"), RawValue::str("src/owner.rs")],
-        ));
-
-        let violations = evaluate_law(&laws[0], &db).expect("eval");
-        assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].file, "src/rogue.rs");
-        assert_eq!(violations[0].line, 12);
-        assert_eq!(violations[0].symbol, "rogue_entry");
-    }
-
-    #[test]
-    fn evaluates_backward_reachability_on_large_graph() {
-        let laws = parse_laws(
-            r#"
-@law soda/single-owner-pending-write
-@severity error
-@message "Pending state writes must stay inside the canonical pending owner."
-
-reaches_pending(Caller, Target) :-
-    call_edge(Caller, Target),
-    matches(Target, "(^|::)(write_pending|save_pending)$").
-reaches_pending(Caller, Target) :-
-    reaches_pending(Mid, Target),
-    call_edge(Caller, Mid).
-
-violation(File, Line, Col, Name) :-
-    reaches_pending(Name, _),
-    def(File, Line, Col, Name),
-    !contains(File, "pending").
-"#,
-        )
-        .expect("parse");
-
-        let mut db = FactDatabase::new();
-        // Build 500 unrelated call edges plus a 10-hop chain into write_pending.
-        for i in 0..500 {
-            let caller = format!("fn_{i}");
-            let callee = format!("fn_{}", (i + 1) % 500);
-            db.insert_raw(&RawFact::new(
-                "call_edge",
-                vec![RawValue::str(&caller), RawValue::str(&callee)],
-            ));
-            db.insert_raw(&RawFact::new(
-                "def",
-                vec![
-                    RawValue::str(format!("src/mod_{}.rs", i % 20)),
-                    RawValue::int(i + 1),
-                    RawValue::int(1),
-                    RawValue::str(&caller),
-                ],
-            ));
+fn pred_reaches(start: &str, target: &str, edges: &HashMap<&str, HashSet<&str>>) -> bool {
+    let mut stack = vec![start];
+    let mut visited = HashSet::new();
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node) {
+            continue;
         }
-        for i in 0..9 {
-            db.insert_raw(&RawFact::new(
-                "call_edge",
-                vec![
-                    RawValue::str(format!("hop_{i}")),
-                    RawValue::str(format!("hop_{}", i + 1)),
-                ],
-            ));
+        if let Some(nexts) = edges.get(node) {
+            for &next in nexts {
+                if next == target {
+                    return true;
+                }
+                stack.push(next);
+            }
         }
-        db.insert_raw(&RawFact::new(
-            "call_edge",
-            vec![RawValue::str("hop_9"), RawValue::str("write_pending")],
-        ));
-        db.insert_raw(&RawFact::new(
-            "def",
-            vec![
-                RawValue::str("src/rogue.rs"),
-                RawValue::int(42),
-                RawValue::int(1),
-                RawValue::str("hop_0"),
-            ],
-        ));
-        db.insert_raw(&RawFact::new(
-            "def",
-            vec![
-                RawValue::str("src/pending.rs"),
-                RawValue::int(7),
-                RawValue::int(1),
-                RawValue::str("hop_9"),
-            ],
-        ));
-
-        let violations = evaluate_law(&laws[0], &db).expect("eval");
-        assert_eq!(violations.len(), 1);
-        assert_eq!(violations[0].file, "src/rogue.rs");
-        assert_eq!(violations[0].symbol, "hop_0");
     }
-
-    #[test]
-    fn false_ground_filter_returns_empty_without_panicking() {
-        let laws = parse_laws(
-            r#"
-@law core/false-ground
-@severity error
-violation(F, 1, 1, F) :- 1 == 2, file(F, _).
-"#,
-        )
-        .expect("parse");
-        let mut db = FactDatabase::new();
-        db.insert_raw(&RawFact::new(
-            "file",
-            vec![RawValue::str("src/a.rs"), RawValue::str("rust")],
-        ));
-        let violations = evaluate_law(&laws[0], &db).expect("eval");
-        assert!(violations.is_empty());
-    }
-
-    #[test]
-    fn enforces_lang_directive_against_file_relation() {
-        let laws = parse_laws(
-            r#"
-@law c/no-gets
-@severity error
-@lang c
-violation(F, L, C, Callee) :- call(F, L, C, Callee, false), Callee == "gets".
-"#,
-        )
-        .expect("parse");
-
-        let mut db = FactDatabase::new();
-        db.insert_raw(&RawFact::new(
-            "file",
-            vec![RawValue::str("src/a.c"), RawValue::str("c")],
-        ));
-        db.insert_raw(&RawFact::new(
-            "file",
-            vec![RawValue::str("include/shared.h"), RawValue::str("cpp")],
-        ));
-        db.insert_raw(&RawFact::new(
-            "file",
-            vec![RawValue::str("include/shared.h"), RawValue::str("c")],
-        ));
-        db.insert_raw(&RawFact::new(
-            "file",
-            vec![RawValue::str("src/b.cpp"), RawValue::str("cpp")],
-        ));
-        for f in ["src/a.c", "include/shared.h", "src/b.cpp"] {
-            db.insert_raw(&RawFact::new(
-                "call",
-                vec![
-                    RawValue::str(f),
-                    RawValue::int(1),
-                    RawValue::int(1),
-                    RawValue::str("gets"),
-                    RawValue::bool(false),
-                ],
-            ));
-        }
-
-        let violations = evaluate_law(&laws[0], &db).expect("eval");
-        let mut files: Vec<&str> = violations.iter().map(|v| v.file.as_str()).collect();
-        files.sort();
-        assert_eq!(files, vec!["include/shared.h", "src/a.c"]);
-    }
-
-    #[test]
-    fn rejects_unstratifiable_negative_cycle() {
-        let laws = parse_laws(
-            r#"
-@law bad/cycle
-a(X) :- file(X, _), !b(X).
-b(X) :- file(X, _), !a(X).
-violation(X, 1, 1, X) :- a(X).
-"#,
-        )
-        .expect("parse");
-        let db = FactDatabase::new();
-        let err = evaluate_law(&laws[0], &db).expect_err("must fail stratification");
-        assert!(matches!(err, DatalogError::Unstratifiable { .. }));
-    }
-
-    #[test]
-    fn evaluates_ancestor_has_negation_caching_and_unsafe_markers() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "lawgiver-ancestor-test-{}-{}",
-            std::process::id(),
-            stamp
-        ));
-        let managed_sub = root.join("managed").join("crates").join("app");
-        let plain_sub = root.join("plain").join("src");
-        let marker_dir = root.join("managed").join(".lawgiver-test-marker");
-        let marker_file = marker_dir.join("meta.json");
-        std::fs::create_dir_all(&managed_sub).expect("mkdir managed");
-        std::fs::create_dir_all(&plain_sub).expect("mkdir plain");
-        std::fs::create_dir_all(&marker_dir).expect("mkdir marker");
-        std::fs::write(&marker_file, "{}").expect("write marker");
-
-        let pos_law = parse_laws(
-            r#"
-@law hooks/managed-only
-@severity error
-@message "Managed repo hit."
-violation("<hook>", 1, 1, Dir) :-
-    hook_target_dir(_, Dir),
-    ancestor_has(Dir, ".lawgiver-test-marker/meta.json").
-"#,
-        )
-        .expect("parse pos");
-
-        let neg_law = parse_laws(
-            r#"
-@law hooks/plain-only
-@severity error
-@message "Plain repo hit."
-violation("<hook>", 1, 1, Dir) :-
-    hook_target_dir(_, Dir),
-    !ancestor_has(Dir, ".lawgiver-test-marker/meta.json").
-"#,
-        )
-        .expect("parse neg");
-
-        let unsafe_law = parse_laws(
-            r#"
-@law hooks/unsafe-marker
-@severity error
-@message "Unsafe marker must never match."
-violation("<hook>", 1, 1, Dir) :-
-    hook_target_dir(_, Dir),
-    ancestor_has(Dir, "../.lawgiver-test-marker/meta.json").
-"#,
-        )
-        .expect("parse unsafe");
-
-        let managed_s = managed_sub.to_string_lossy().replace('\\', "/");
-        let plain_s = plain_sub.to_string_lossy().replace('\\', "/");
-
-        let mut db = FactDatabase::new();
-        db.insert_raw(&RawFact::new(
-            "hook_target_dir",
-            vec![RawValue::str("powershell"), RawValue::str(&managed_s)],
-        ));
-        db.insert_raw(&RawFact::new(
-            "hook_target_dir",
-            vec![RawValue::str("powershell"), RawValue::str(&plain_s)],
-        ));
-
-        let mut cache = EvalCache::new();
-        let pos_hits = evaluate_law_with_cache(&pos_law[0], &db, &mut cache).expect("eval pos");
-        assert_eq!(pos_hits.len(), 1);
-        assert_eq!(pos_hits[0].symbol, managed_s);
-
-        let neg_hits = evaluate_law_with_cache(&neg_law[0], &db, &mut cache).expect("eval neg");
-        assert_eq!(neg_hits.len(), 1);
-        assert_eq!(neg_hits[0].symbol, plain_s);
-
-        let unsafe_hits =
-            evaluate_law_with_cache(&unsafe_law[0], &db, &mut cache).expect("eval unsafe");
-        assert!(unsafe_hits.is_empty());
-
-        // Removing the marker on disk proves EvalCache serves the cached result without re-stating.
-        std::fs::remove_file(&marker_file).expect("remove marker");
-        let cached_hits =
-            evaluate_law_with_cache(&pos_law[0], &db, &mut cache).expect("eval cached");
-        assert_eq!(cached_hits.len(), 1);
-
-        // Fresh uncached evaluation sees the removal.
-        let fresh_hits = evaluate_law(&pos_law[0], &db).expect("eval fresh");
-        assert!(fresh_hits.is_empty());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn evaluates_glob_match_with_wildcards_braces_and_negation() {
-        assert!(glob_matches("src/a/b/foo.tsx", "**/*.{ts,tsx}"));
-        assert!(glob_matches("foo.ts", "**/*.{ts,tsx}"));
-        assert!(!glob_matches("src/foo.rs", "**/*.{ts,tsx}"));
-        assert!(glob_matches("src/v2/api.rs", "src/v[0-9]/*.rs"));
-        assert!(!glob_matches("src/v2/sub/api.rs", "src/v[0-9]/*.rs"));
-        assert!(glob_matches("docs\\guide.md", "docs/*.md"));
-
-        let law = parse_laws(
-            r#"
-@law test/dead-glob
-@severity warning
-has_match(Pat) :- md_frontmatter(_, _, "globs", Pat), repo_file(F), glob_match(F, Pat).
-violation(File, Line, 1, Pat) :-
-    md_frontmatter(File, Line, "globs", Pat),
-    !has_match(Pat).
-"#,
-        )
-        .expect("parse");
-
-        let mut db = FactDatabase::new();
-        db.insert_raw(&RawFact::new("repo_file", vec![RawValue::str("src/app.ts")]));
-        db.insert_raw(&RawFact::new(
-            "md_frontmatter",
-            vec![
-                RawValue::str("AGENTS.md"),
-                RawValue::int(2),
-                RawValue::str("globs"),
-                RawValue::str("**/*.{ts,tsx}"),
-            ],
-        ));
-        db.insert_raw(&RawFact::new(
-            "md_frontmatter",
-            vec![
-                RawValue::str("AGENTS.md"),
-                RawValue::int(3),
-                RawValue::str("globs"),
-                RawValue::str("legacy/**/*.py"),
-            ],
-        ));
-
-        let hits = evaluate_law(&law[0], &db).expect("eval");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].line, 3);
-        assert_eq!(hits[0].symbol, "legacy/**/*.py");
-    }
+    false
 }
+
+#[cfg(test)]
+#[path = "eval_tests.rs"]
+mod tests;

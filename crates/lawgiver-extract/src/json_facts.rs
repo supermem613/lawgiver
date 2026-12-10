@@ -1,10 +1,14 @@
 use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{
-    RawFact, RawValue, RelationDomain, REL_FILE, REL_JSON_PARSE_ERROR, REL_JSON_VALUE,
-    REL_LINE_COUNT,
+    RawFact, RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
+    REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_JSON_PARSE_ERROR,
+    REL_JSON_VALUE, REL_LINE_COUNT,
 };
 use lawgiver_core::CoreError;
-use serde_json::Value;
+
+use crate::data_common::{
+    emit_data_documents, emit_data_parse_error, DataKind, LineIndex, SpannedNode,
+};
 
 pub struct JsonExtractor {
     extensions: Vec<String>,
@@ -18,6 +22,12 @@ impl JsonExtractor {
             emits: vec![
                 REL_FILE.into(),
                 REL_LINE_COUNT.into(),
+                REL_DATA_VALUE.into(),
+                REL_DATA_DOC.into(),
+                REL_DATA_FIELD.into(),
+                REL_DATA_ARRAY_ITEM.into(),
+                REL_DATA_SCALAR.into(),
+                REL_DATA_PARSE_ERROR.into(),
                 REL_JSON_VALUE.into(),
                 REL_JSON_PARSE_ERROR.into(),
             ],
@@ -37,7 +47,7 @@ impl Extractor for JsonExtractor {
     }
 
     fn version(&self) -> &str {
-        "2"
+        "4"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -68,44 +78,62 @@ impl Extractor for JsonExtractor {
             vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
         ));
 
-        let parsed = match serde_json::from_str::<Value>(input.source) {
-            Ok(v) => v,
+        // Validate strictly with serde_json first for full RFC 8259 fidelity and legacy `json_value` projection.
+        let validated = match serde_json::from_str::<serde_json::Value>(input.source) {
+            Ok(val) => val,
             Err(err) => {
-                facts.push(RawFact::new(
+                emit_data_parse_error(
+                    input.rel_path,
                     REL_JSON_PARSE_ERROR,
-                    vec![
-                        RawValue::str(input.rel_path),
-                        RawValue::str(err.to_string()),
-                    ],
-                ));
+                    (err.line() as i64).max(1),
+                    &err.to_string(),
+                    &mut facts,
+                );
                 return Ok(facts);
             }
         };
 
-        walk_json(input.rel_path, "", &parsed, &mut facts);
+        let lines = LineIndex::new(input.source);
+        let mut parser = SpannedJsonParser::new(input.source, &lines);
+        match parser.parse_value() {
+            Ok(root) => {
+                emit_data_documents(input.rel_path, None, &[root], &mut facts);
+                // Emit legacy `json_value` directly from serde_json::Value to preserve exact
+                // `serde_json::Number::to_string()` formatting and last-key-wins semantics.
+                flatten_legacy_json_value(input.rel_path, "", &validated, &mut facts);
+            }
+            Err((line, msg)) => {
+                emit_data_parse_error(input.rel_path, REL_JSON_PARSE_ERROR, line, &msg, &mut facts);
+            }
+        }
         Ok(facts)
     }
 }
 
-fn walk_json(rel_path: &str, prefix: &str, value: &Value, facts: &mut Vec<RawFact>) {
-    match value {
-        Value::Object(map) => {
-            for (key, child) in map {
-                let path = if prefix.is_empty() {
-                    key.clone()
+fn flatten_legacy_json_value(
+    rel_path: &str,
+    prefix: &str,
+    val: &serde_json::Value,
+    facts: &mut Vec<RawFact>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let next = if prefix.is_empty() {
+                    k.clone()
                 } else {
-                    format!("{prefix}.{key}")
+                    format!("{prefix}.{k}")
                 };
-                walk_json(rel_path, &path, child, facts);
+                flatten_legacy_json_value(rel_path, &next, v, facts);
             }
         }
-        Value::Array(items) => {
-            let path = format!("{prefix}[]");
+        serde_json::Value::Array(items) => {
+            let next = format!("{prefix}[]");
             for item in items {
-                walk_json(rel_path, &path, item, facts);
+                flatten_legacy_json_value(rel_path, &next, item, facts);
             }
         }
-        Value::String(s) => {
+        serde_json::Value::String(s) => {
             facts.push(RawFact::new(
                 REL_JSON_VALUE,
                 vec![
@@ -115,7 +143,7 @@ fn walk_json(rel_path: &str, prefix: &str, value: &Value, facts: &mut Vec<RawFac
                 ],
             ));
         }
-        Value::Number(n) => {
+        serde_json::Value::Number(n) => {
             facts.push(RawFact::new(
                 REL_JSON_VALUE,
                 vec![
@@ -125,17 +153,189 @@ fn walk_json(rel_path: &str, prefix: &str, value: &Value, facts: &mut Vec<RawFac
                 ],
             ));
         }
-        Value::Bool(b) => {
+        serde_json::Value::Bool(b) => {
             facts.push(RawFact::new(
                 REL_JSON_VALUE,
                 vec![
                     RawValue::str(rel_path),
                     RawValue::str(prefix),
-                    RawValue::str(b.to_string()),
+                    RawValue::str(if *b { "true" } else { "false" }),
                 ],
             ));
         }
-        Value::Null => {}
+        serde_json::Value::Null => {}
+    }
+}
+
+struct SpannedJsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    lines: &'a LineIndex,
+}
+
+impl<'a> SpannedJsonParser<'a> {
+    fn new(src: &'a str, lines: &'a LineIndex) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            lines,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        // Skip optional UTF-8 BOM at offset 0.
+        if self.pos == 0 && self.bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            self.pos = 3;
+        }
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<SpannedNode, (i64, String)> {
+        self.skip_ws();
+        let start = self.pos;
+        let line = self.lines.line_of(start);
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err((line, "unexpected end of JSON input".into()));
+        };
+        let kind = match b {
+            b'{' => self.parse_object()?,
+            b'[' => self.parse_array()?,
+            b'"' => DataKind::Str(self.parse_string()?),
+            b't' => {
+                self.pos += 4;
+                DataKind::Bool(true)
+            }
+            b'f' => {
+                self.pos += 5;
+                DataKind::Bool(false)
+            }
+            b'n' => {
+                self.pos += 4;
+                DataKind::Null
+            }
+            b'-' | b'0'..=b'9' => self.parse_number()?,
+            other => {
+                return Err((line, format!("unexpected byte 0x{other:02x} in JSON")));
+            }
+        };
+        Ok(SpannedNode {
+            line,
+            anchor: None,
+            kind,
+        })
+    }
+
+    fn parse_object(&mut self) -> Result<DataKind, (i64, String)> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(DataKind::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key_line = self.lines.line_of(self.pos);
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b':') {
+                self.pos += 1;
+            }
+            let val = self.parse_value()?;
+            entries.push((key, key_line, val));
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err((
+                        self.lines.line_of(self.pos),
+                        "expected `,` or `}` in JSON object".into(),
+                    ));
+                }
+            }
+        }
+        Ok(DataKind::Object(entries))
+    }
+
+    fn parse_array(&mut self) -> Result<DataKind, (i64, String)> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(DataKind::Array(items));
+        }
+        loop {
+            let item = self.parse_value()?;
+            items.push(item);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err((
+                        self.lines.line_of(self.pos),
+                        "expected `,` or `]` in JSON array".into(),
+                    ));
+                }
+            }
+        }
+        Ok(DataKind::Array(items))
+    }
+
+    fn parse_string(&mut self) -> Result<String, (i64, String)> {
+        let start = self.pos;
+        let line = self.lines.line_of(start);
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err((line, "expected JSON string".into()));
+        }
+        self.pos += 1;
+        let mut escaped = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let raw = &self.src[start..self.pos];
+                return serde_json::from_str::<String>(raw)
+                    .map_err(|e| (line, e.to_string()));
+            }
+        }
+        Err((line, "unterminated JSON string".into()))
+    }
+
+    fn parse_number(&mut self) -> Result<DataKind, (i64, String)> {
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+            )
+        {
+            self.pos += 1;
+        }
+        let raw = &self.src[start..self.pos];
+        if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+            Ok(DataKind::Float(raw.to_owned()))
+        } else {
+            Ok(DataKind::Int(raw.to_owned()))
+        }
     }
 }
 
@@ -145,9 +345,9 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn extracts_recursive_json_values_and_parse_errors() {
+    fn extracts_recursive_json_values_indexed_nodes_and_parse_errors() {
         let ext = JsonExtractor::new();
-        let src = r#"{"name":"demo","items":["a","b"],"nested":[{"id":"p1","refs":["x.rs"]}]}"#;
+        let src = "{\n  \"name\": \"demo\",\n  \"items\": [\"a\", \"b\"],\n  \"nested\": [\n    {\"id\": \"p1\", \"refs\": [\"x.rs\"]}\n  ]\n}\n";
         let facts = ext
             .extract(&ExtractInput {
                 rel_path: "manifest.json",
@@ -170,6 +370,29 @@ mod tests {
         assert!(pairs.contains(&("nested[].id", "p1")));
         assert!(pairs.contains(&("nested[].refs[]", "x.rs")));
 
+        // Verify exact line numbers and indexed array element paths via data_* relations.
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_DATA_SCALAR
+                && f.args == vec![
+                    RawValue::str("manifest.json"),
+                    RawValue::int(5),
+                    RawValue::str("nested[0].id"),
+                    RawValue::str("p1"),
+                    RawValue::str("string"),
+                ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_DATA_ARRAY_ITEM
+                && f.args == vec![
+                    RawValue::str("manifest.json"),
+                    RawValue::int(5),
+                    RawValue::str("nested"),
+                    RawValue::int(0),
+                    RawValue::str("nested[0]"),
+                    RawValue::str("object"),
+                ]
+        }));
+
         let bad = ext
             .extract(&ExtractInput {
                 rel_path: "broken.json",
@@ -179,5 +402,46 @@ mod tests {
             })
             .expect("extract invalid json");
         assert!(bad.iter().any(|f| f.relation == REL_JSON_PARSE_ERROR));
+        assert!(bad.iter().any(|f| f.relation == REL_DATA_PARSE_ERROR));
+    }
+
+    #[test]
+    fn disambiguates_dotted_keys_and_preserves_legacy_json_value_semantics() {
+        let ext = JsonExtractor::new();
+        let src = "{\n  \"a.b\": 1,\n  \"a\": { \"b\": 2 },\n  \"n1\": 1.00,\n  \"n2\": 1e2,\n  \"dup\": \"first\",\n  \"dup\": \"second\"\n}\n";
+        let facts = ext
+            .extract(&ExtractInput {
+                rel_path: "edge.json",
+                abs_path: Path::new("edge.json"),
+                source: src,
+                content_hash: "h3",
+            })
+            .expect("extract edge json");
+
+        // Key `"a.b"` uses quoted bracket notation so it never collides with nested `a.b`.
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_DATA_SCALAR
+                && f.args.get(2) == Some(&RawValue::str("[\"a.b\"]"))
+                && f.args.get(3) == Some(&RawValue::str("1"))
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_DATA_SCALAR
+                && f.args.get(2) == Some(&RawValue::str("a.b"))
+                && f.args.get(3) == Some(&RawValue::str("2"))
+        }));
+
+        // Legacy `json_value` preserves `serde_json::Number::to_string()` and last-key-wins duplicates.
+        let legacy: Vec<(&str, &str)> = facts
+            .iter()
+            .filter(|f| f.relation == REL_JSON_VALUE)
+            .filter_map(|f| match (f.args.get(1), f.args.get(2)) {
+                (Some(RawValue::Str(k)), Some(RawValue::Str(v))) => Some((k.as_str(), v.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert!(legacy.contains(&("n1", "1.0")));
+        assert!(legacy.contains(&("n2", "100.0")));
+        assert!(legacy.contains(&("dup", "second")));
+        assert!(!legacy.contains(&("dup", "first")));
     }
 }

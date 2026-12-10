@@ -1,0 +1,103 @@
+@law toml/no-parse-errors
+@severity error
+@message "TOML file failed to parse and cannot be verified."
+@fix "Fix the TOML syntax error so policy checks can inspect the file."
+@lang toml
+
+violation(File, Line, 1, Error) :-
+    data_parse_error(File, Line, Error).
+
+@law toml/cargo-no-wildcard-dependency
+@severity error
+@message "Cargo.toml specifies an unpinned wildcard (*) dependency version."
+@fix "Replace '*' with an explicit semver version requirement."
+@lang toml
+
+cargo_dep_table(File, TablePath) :-
+    matches(File, "(^|/)Cargo\\.toml$"),
+    data_field(File, _, "$", Key, TablePath, "object"),
+    matches(Key, "^(dependencies|dev-dependencies|build-dependencies)$").
+
+cargo_dep_table(File, TablePath) :-
+    matches(File, "(^|/)Cargo\\.toml$"),
+    data_field(File, _, "workspace", "dependencies", TablePath, "object").
+
+violation(File, Line, 1, DepName) :-
+    cargo_dep_table(File, TablePath),
+    data_field(File, Line, TablePath, DepName, DepPath, "string"),
+    data_scalar(File, _, DepPath, "*", "string").
+
+violation(File, Line, 1, DepName) :-
+    cargo_dep_table(File, TablePath),
+    data_field(File, _, TablePath, DepName, DepPath, "object"),
+    data_field(File, Line, DepPath, "version", VerPath, "string"),
+    data_scalar(File, _, VerPath, "*", "string").
+
+@law toml/cargo-pin-git-dependency
+@severity error
+@message "Cargo.toml git dependency is not pinned to a rev or tag."
+@fix "Add an explicit rev = \"<sha>\" or tag = \"<tag>\" to the git dependency."
+@lang toml
+
+has_git_pin(File, DepPath) :-
+    data_field(File, _, DepPath, "rev", _, "string").
+
+has_git_pin(File, DepPath) :-
+    data_field(File, _, DepPath, "tag", _, "string").
+
+violation(File, Line, 1, DepPath) :-
+    matches(File, "(^|/)Cargo\\.toml$"),
+    data_field(File, Line, DepPath, "git", _, "string"),
+    !has_git_pin(File, DepPath).
+
+@law toml/cargo-require-edition-and-license
+@severity warning
+@message "Cargo.toml [package] table must declare both edition and license."
+@fix "Set package.edition and package.license (or license-file) in Cargo.toml."
+@lang toml
+
+has_edition(File) :-
+    data_field(File, _, "package", "edition", _, _).
+
+has_license(File) :-
+    data_field(File, _, "package", "license", _, _).
+
+has_license(File) :-
+    data_field(File, _, "package", "license-file", _, _).
+
+violation(File, Line, 1, "missing package.edition") :-
+    matches(File, "(^|/)Cargo\\.toml$"),
+    data_field(File, Line, "$", "package", "package", "object"),
+    !has_edition(File).
+
+violation(File, Line, 1, "missing package.license") :-
+    matches(File, "(^|/)Cargo\\.toml$"),
+    data_field(File, Line, "$", "package", "package", "object"),
+    !has_license(File).
+
+@law toml/cargo-bin-path-must-exist
+@severity error
+@message "Cargo.toml [[bin]] entry references a source path that does not exist relative to the manifest directory."
+@fix "Fix the [[bin]] path or restore the missing entry-point file."
+@lang toml
+
+violation(File, Line, 1, Resolved) :-
+    matches(File, "(^|/)Cargo\\.toml$"),
+    data_array_item(File, _, "bin", _, EntryPath, "object"),
+    data_field(File, Line, EntryPath, "path", PathNode, "string"),
+    data_scalar(File, _, PathNode, BinPath, "string"),
+    resolve_path(File, BinPath, Resolved),
+    !repo_file(Resolved).
+
+@law toml/pyproject-no-unpinned-deps
+@severity warning
+@message "pyproject.toml dependency omits a version specifier."
+@fix "Add an explicit version bound (such as >=, ~=, or ==) to the dependency."
+@lang toml
+
+violation(File, Line, 1, Spec) :-
+    matches(File, "(^|/)pyproject\\.toml$"),
+    data_field(File, _, "project", "dependencies", DepsPath, "array"),
+    data_array_item(File, Line, DepsPath, _, ItemPath, "string"),
+    data_scalar(File, _, ItemPath, Spec, "string"),
+    !matches(Spec, "(==|>=|<=|~=|!=|>|<|@)").

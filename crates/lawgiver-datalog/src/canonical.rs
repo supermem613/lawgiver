@@ -97,6 +97,22 @@ fn canonicalize_literal<'a>(
                 canonicalize_term(right, var_map, next_id)
             )
         }
+        Literal::Concat { parts, out } => {
+            let mut args: Vec<String> = parts
+                .iter()
+                .map(|p| canonicalize_term(p, var_map, next_id))
+                .collect();
+            args.push(canonicalize_term(out, var_map, next_id));
+            format!("concat({})", args.join(", "))
+        }
+        Literal::ResolvePath { base, rel, out } => {
+            format!(
+                "resolve_path({}, {}, {})",
+                canonicalize_term(base, var_map, next_id),
+                canonicalize_term(rel, var_map, next_id),
+                canonicalize_term(out, var_map, next_id)
+            )
+        }
     }
 }
 

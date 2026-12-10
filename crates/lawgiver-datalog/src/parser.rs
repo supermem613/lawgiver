@@ -645,6 +645,52 @@ impl<'a> ClauseParser<'a> {
         }
 
         let atom = self.parse_atom()?;
+        if atom.predicate == "concat" {
+            if negated {
+                return Err(DatalogError::Parse {
+                    line: 1,
+                    column: 1,
+                    message: "built-in predicate `concat` cannot be negated".into(),
+                });
+            }
+            if atom.terms.len() < 3 {
+                return Err(DatalogError::Parse {
+                    line: 1,
+                    column: 1,
+                    message: format!(
+                        "built-in predicate `concat` expects at least 3 arguments (parts..., out), found {}",
+                        atom.terms.len()
+                    ),
+                });
+            }
+            let mut terms = atom.terms;
+            let out = terms.pop().expect("concat out");
+            return Ok(Literal::Concat { parts: terms, out });
+        }
+        if atom.predicate == "resolve_path" {
+            if negated {
+                return Err(DatalogError::Parse {
+                    line: 1,
+                    column: 1,
+                    message: "built-in predicate `resolve_path` cannot be negated".into(),
+                });
+            }
+            if atom.terms.len() != 3 {
+                return Err(DatalogError::Parse {
+                    line: 1,
+                    column: 1,
+                    message: format!(
+                        "built-in predicate `resolve_path` expects 3 arguments (base_file, rel_path, out), found {}",
+                        atom.terms.len()
+                    ),
+                });
+            }
+            let mut iter = atom.terms.into_iter();
+            let base = iter.next().expect("resolve_path base");
+            let rel = iter.next().expect("resolve_path rel");
+            let out = iter.next().expect("resolve_path out");
+            return Ok(Literal::ResolvePath { base, rel, out });
+        }
         if let Some(op) = builtin_string_op(&atom.predicate) {
             if atom.terms.len() != 2 {
                 return Err(DatalogError::Parse {
