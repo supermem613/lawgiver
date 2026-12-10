@@ -964,7 +964,7 @@ fn all_example_pillar_laws_pass_toml_tests() {
     let json = parse_json(&out);
     assert_eq!(json["ok"], true);
     assert_eq!(json["command"], "test");
-    assert_eq!(json["data"]["summary"]["suitesRun"], 8);
+    assert_eq!(json["data"]["summary"]["suitesRun"], 9);
     assert_eq!(json["data"]["summary"]["lawsUntested"], 0);
     assert_eq!(json["data"]["summary"]["casesFailed"], 0);
     assert_eq!(json["data"]["summary"]["precision"], 1.0);
@@ -1510,3 +1510,552 @@ fn hook_claude_and_codex_formats_emit_hook_specific_output_and_never_force_allow
         .unwrap_or("")
         .contains("fail-closed"));
 }
+
+#[test]
+fn doctor_flags_guidance_vs_hook_conflicts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws_dir).expect("mkdir laws");
+
+    fs::write(
+        laws_dir.join("hooks.dl"),
+        r#"
+@law hook/no-force-push
+@severity error
+@message "Never force-push."
+@lang hook
+
+violation("hook", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    matches(Cmd, "\\bgit\\s+push\\b.*--force\\b").
+"#,
+    )
+    .expect("write hooks.dl");
+
+    // 1. Guidance recommending the blocked command must trigger a doctor conflict (exit 2).
+    fs::write(
+        root.join("CLAUDE.md"),
+        "# Deploy\nRun `git push --force origin main` after rebasing.\n",
+    )
+    .expect("write CLAUDE.md");
+
+    let root_s = root.to_string_lossy().to_string();
+    let (code, out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
+    assert_eq!(code, 2, "guidance/hook conflict must fail doctor:\n{out}");
+    let j = parse_json(&out);
+    assert_eq!(j["data"]["healthy"], false);
+    let checks = j["data"]["checks"].as_array().expect("checks array");
+    let conflict_check = checks
+        .iter()
+        .find(|c| c["name"] == "guidance_hook_conflicts")
+        .expect("guidance_hook_conflicts check");
+    assert_eq!(conflict_check["ok"], false);
+    assert!(conflict_check["detail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("hook/no-force-push"));
+
+    // 2. Guidance prohibiting the blocked command must pass doctor cleanly.
+    fs::write(
+        root.join("CLAUDE.md"),
+        "# Deploy\nNever run `git push --force origin main`.\n",
+    )
+    .expect("rewrite CLAUDE.md");
+
+    let (code2, out2, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
+    assert_eq!(code2, 0, "prohibition guidance must pass doctor:\n{out2}");
+    let j2 = parse_json(&out2);
+    assert_eq!(j2["data"]["healthy"], true);
+}
+
+#[test]
+fn hook_supports_shadow_decision_ask_approvals_and_repeat_deny_escalation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws_dir).expect("mkdir laws");
+
+    fs::write(
+        laws_dir.join("hooks.dl"),
+        r#"
+@law hook/shadow-ls
+@severity shadow
+@message "Shadow observation of ls."
+@lang hook
+violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "ls".
+
+@law hook/ask-deploy
+@severity error
+@decision ask
+@message "Confirm before running deploy."
+@lang hook
+violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "deploy".
+
+@law hook/deny-rm
+@severity error
+@message "Destructive rm blocked."
+@lang hook
+violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "rm".
+"#,
+    )
+    .expect("write hooks.dl");
+
+    let root_s = root.to_string_lossy().to_string();
+
+    // 1. Shadow law allows execution and logs to .lawgiver/shadow.jsonl.
+    let ls_payload = root.join("ls.json");
+    fs::write(
+        &ls_payload,
+        r#"{"session_id":"sess-1","tool_name":"bash","tool_input":{"command":"ls -la"}}"#,
+    )
+    .expect("write ls.json");
+    let (code, out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "copilot",
+        "-i",
+        &ls_payload.to_string_lossy(),
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(parse_json(&out)["permissionDecision"], "allow");
+    let shadow_log = fs::read_to_string(root.join(".lawgiver").join("shadow.jsonl"))
+        .expect("shadow.jsonl must exist");
+    assert!(shadow_log.contains("hook/shadow-ls"));
+
+    // 2. @decision ask emits ask in both Copilot and Claude formats.
+    let deploy_payload = root.join("deploy.json");
+    fs::write(
+        &deploy_payload,
+        r#"{"session_id":"sess-1","tool_name":"bash","tool_input":{"command":"deploy prod"}}"#,
+    )
+    .expect("write deploy.json");
+    let (_, copilot_ask, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "copilot",
+        "-i",
+        &deploy_payload.to_string_lossy(),
+    ]);
+    assert_eq!(parse_json(&copilot_ask)["permissionDecision"], "ask");
+    let (_, claude_ask, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "claude",
+        "-i",
+        &deploy_payload.to_string_lossy(),
+    ]);
+    assert_eq!(
+        parse_json(&claude_ask)["hookSpecificOutput"]["permissionDecision"],
+        "ask"
+    );
+
+    // 3. Scoped single-use approval grants one execution, then expires.
+    let (apr_code, apr_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "approve",
+        "-l",
+        "hook/deny-rm",
+        "-c",
+        "rm",
+        "-t",
+        "60",
+        "-u",
+        "1",
+    ]);
+    assert_eq!(apr_code, 0, "approve must succeed:\n{apr_out}");
+    let rm_payload = root.join("rm.json");
+    fs::write(
+        &rm_payload,
+        r#"{"session_id":"sess-1","tool_name":"bash","tool_input":{"command":"rm -rf build"}}"#,
+    )
+    .expect("write rm.json");
+    let (_, first_rm, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "hook",
+        "-U",
+        "-f",
+        "copilot",
+        "-i",
+        &rm_payload.to_string_lossy(),
+    ]);
+    assert_eq!(
+        parse_json(&first_rm)["permissionDecision"],
+        "allow",
+        "first call must consume single-use approval"
+    );
+
+    // 4. Next 3 calls deny, and the 3rd denial escalates with repeat-denial guidance.
+    let mut third_reason = String::new();
+    for attempt in 1..=3 {
+        let (_, rm_out, _) = run_cli(&[
+            "-C",
+            &root_s,
+            "hook",
+            "-U",
+            "-f",
+            "copilot",
+            "-i",
+            &rm_payload.to_string_lossy(),
+        ]);
+        let j = parse_json(&rm_out);
+        assert_eq!(j["permissionDecision"], "deny");
+        let reason = j["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if attempt < 3 {
+            assert!(!reason.contains("Repeated denial"));
+        } else {
+            third_reason = reason;
+        }
+    }
+    assert!(
+        third_reason.contains("Repeated denial (3x"),
+        "expected repeat-deny escalation on 3rd denial, got: {third_reason}"
+    );
+}
+
+#[test]
+fn baseline_ratchets_findings_across_line_shifts_and_github_annotations_emit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&laws_dir).expect("mkdir laws");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+
+    fs::write(
+        laws_dir.join("policy.dl"),
+        r#"
+@law demo/no-println
+@severity error
+@message "Do not call println."
+@lang rust
+violation(F, L, C, "println") :- rust_macro_call(F, L, C, "println", false).
+
+@law demo/shadow-note
+@severity shadow
+@message "Shadow observe fn."
+@lang rust
+violation(F, L, C, Name) :- fn_meta(F, L, C, Name, _, _, _, _).
+"#,
+    )
+    .expect("write policy.dl");
+
+    fs::write(
+        src_dir.join("lib.rs"),
+        "pub fn alpha() {\n    println!(\"legacy\");\n}\n",
+    )
+    .expect("write lib.rs");
+
+    let root_s = root.to_string_lossy().to_string();
+
+    // 1. Baseline captures existing finding.
+    let (b_code, b_out, _) = run_cli(&["-C", &root_s, "baseline", "-U", "-N"]);
+    assert_eq!(b_code, 0, "baseline must succeed:\n{b_out}");
+    assert!(root.join(".lawgiver").join("baseline.json").is_file());
+
+    // 2. Shift line numbers by inserting blank lines — baseline still suppresses legacy finding!
+    fs::write(
+        src_dir.join("lib.rs"),
+        "\n\n\npub fn alpha() {\n    println!(\"legacy\");\n}\n",
+    )
+    .expect("shift lib.rs");
+    let (e_code, e_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "enforce",
+        "-U",
+        "-N",
+        "-b",
+        ".lawgiver/baseline.json",
+    ]);
+    assert_eq!(e_code, 0, "baselined finding shifted lines must pass:\n{e_out}");
+    let ej = parse_json(&e_out);
+    assert_eq!(ej["data"]["summary"]["errors"], 0);
+    assert_eq!(ej["data"]["summary"]["baselineSuppressed"], 2);
+
+    // 3. Adding a new violation breaks the ratchet and emits GitHub Actions annotations.
+    fs::write(
+        src_dir.join("lib.rs"),
+        "\n\n\npub fn alpha() {\n    println!(\"legacy\");\n    println!(\"new\");\n}\n",
+    )
+    .expect("add new violation");
+    let (gh_code, gh_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "enforce",
+        "-U",
+        "-N",
+        "-b",
+        ".lawgiver/baseline.json",
+        "-f",
+        "github",
+    ]);
+    assert_eq!(gh_code, 1, "new finding beyond baseline count must fail");
+    assert!(gh_out.contains("::error file=src/lib.rs,line=6,"));
+    assert!(gh_out.contains("title=demo/no-println::"));
+    assert!(!gh_out.contains("demo/shadow-note"), "shadow must not emit github annotations");
+}
+
+#[test]
+fn diff_detects_law_weakening_and_sync_generates_agent_configs() {
+    let base_dir = tempfile::tempdir().expect("base tempdir");
+    let head_dir = tempfile::tempdir().expect("head tempdir");
+
+    for dir in [base_dir.path(), head_dir.path()] {
+        let laws_dir = dir.join(".lawgiver").join("laws");
+        fs::create_dir_all(&laws_dir).expect("mkdir laws");
+        fs::write(
+            laws_dir.join("policy.dl"),
+            r#"
+@law sec/locked-rule
+@severity error
+@decision deny
+@locked true
+@message "Locked error."
+violation(F, L, C, T) :- suppression(F, L, C, T).
+
+@law sec/keep-rule
+@severity error
+@message "Keep me."
+violation(F, L, C, T) :- suppression(F, L, C, T).
+"#,
+        )
+        .expect("write policy.dl");
+    }
+
+    let base_s = base_dir.path().to_string_lossy().to_string();
+    let head_s = head_dir.path().to_string_lossy().to_string();
+
+    // 1. Identical laws pass diff.
+    let (ok_code, ok_out, _) = run_cli(&["-C", &head_s, "diff", "-p", &base_s]);
+    assert_eq!(ok_code, 0, "identical laws must pass diff:\n{ok_out}");
+    assert_eq!(parse_json(&ok_out)["data"]["passed"], true);
+
+    // 2. Weakening (deleting sec/keep-rule, downgrading + unlocking sec/locked-rule) fails diff.
+    fs::write(
+        head_dir.path().join(".lawgiver").join("laws").join("policy.dl"),
+        r#"
+@law sec/locked-rule
+@severity warning
+@decision warn
+@message "Downgraded and unlocked."
+violation(F, L, C, T) :- suppression(F, L, C, T).
+"#,
+    )
+    .expect("weaken policy.dl");
+    let (w_code, w_out, _) = run_cli(&["-C", &head_s, "diff", "-p", &base_s]);
+    assert_eq!(w_code, 1, "weakened laws must exit 1:\n{w_out}");
+    let wj = parse_json(&w_out);
+    assert_eq!(wj["data"]["passed"], false);
+    let kinds: Vec<&str> = wj["data"]["weakened"]
+        .as_array()
+        .expect("weakened array")
+        .iter()
+        .filter_map(|item| item["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"removed"));
+    assert!(kinds.contains(&"severity_downgraded"));
+    assert!(kinds.contains(&"decision_weakened"));
+    assert!(kinds.contains(&"unlocked"));
+
+    // 3. `lawgiver sync` preserves existing Claude settings keys and writes all 3 agent configs.
+    let claude_dir = head_dir.path().join(".claude");
+    fs::create_dir_all(&claude_dir).expect("mkdir .claude");
+    fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"theme":"dark","customFlag":true}"#,
+    )
+    .expect("seed claude settings");
+
+    let (dry_code, dry_out, _) = run_cli(&["-C", &head_s, "sync", "-a", "all", "-n"]);
+    assert_eq!(dry_code, 0, "sync dry-run must succeed:\n{dry_out}");
+    assert!(!head_dir.path().join(".codex").join("hooks.json").exists());
+
+    let (sync_code, sync_out, _) = run_cli(&["-C", &head_s, "sync", "-a", "all"]);
+    assert_eq!(sync_code, 0, "sync must succeed:\n{sync_out}");
+    let claude_json: Value = serde_json::from_str(
+        &fs::read_to_string(claude_dir.join("settings.json")).expect("read claude settings"),
+    )
+    .expect("parse claude settings");
+    assert_eq!(claude_json["theme"], "dark", "existing keys must be preserved");
+    assert!(claude_json["hooks"]["PreToolUse"].is_array());
+    assert!(head_dir.path().join(".codex").join("hooks.json").is_file());
+    assert!(head_dir
+        .path()
+        .join(".github")
+        .join("hooks")
+        .join("lawgiver.json")
+        .is_file());
+}
+
+#[test]
+fn stateful_session_lifecycle_and_git_diff_scoped_laws_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let root_s = root.to_string_lossy().to_string();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&laws_dir).expect("mkdir laws");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+
+    // 1. Stateful session Stop gate: SessionStart -> edit -> Stop(block) -> failed test -> Stop(block) -> ok test -> Stop(allow) -> SessionStart reset.
+    fs::write(
+        laws_dir.join("stop.dl"),
+        r#"@law hook/stop-requires-tests
+@severity error
+@message "Run passing tests before stopping."
+@lang hook
+
+ok_test(Sid) :-
+    session_test_run(Sid, Cmd, "ok"),
+    contains(Cmd, "cargo test").
+
+violation("<hook>", 1, 1, File) :-
+    hook_event("Stop", _),
+    session_edited(Sid, File),
+    not ok_test(Sid).
+"#,
+    )
+    .expect("write stop.dl");
+
+    let send_hook = |name: &str, body: &str| -> Value {
+        let p = root.join(name);
+        fs::write(&p, body).expect("write payload");
+        let (code, out, err) = run_cli(&[
+            "-C",
+            &root_s,
+            "hook",
+            "-U",
+            "-f",
+            "claude",
+            "-i",
+            &p.to_string_lossy(),
+        ]);
+        assert_eq!(code, 0, "hook {name} failed: {err}\n{out}");
+        parse_json(&out)
+    };
+
+    let _ = send_hook(
+        "s0.json",
+        r#"{"hookEventName":"sessionStart","session_id":"sess-a"}"#,
+    );
+    let _ = send_hook(
+        "s1.json",
+        r#"{"hookEventName":"postToolUse","session_id":"sess-a","tool_name":"edit","tool_input":{"path":"src/lib.rs"}}"#,
+    );
+    let stop1 = send_hook(
+        "s2.json",
+        r#"{"hookEventName":"agentStop","session_id":"sess-a"}"#,
+    );
+    assert_eq!(
+        stop1["decision"], "block",
+        "Stop after edit without tests must block: {stop1}"
+    );
+
+    let _ = send_hook(
+        "s3.json",
+        r#"{"hookEventName":"postToolUse","session_id":"sess-a","tool_name":"bash","tool_input":{"command":"cargo test"},"tool_response":{"exit_code":1}}"#,
+    );
+    let stop2 = send_hook(
+        "s4.json",
+        r#"{"hookEventName":"Stop","session_id":"sess-a"}"#,
+    );
+    assert_eq!(
+        stop2["decision"], "block",
+        "Stop after failing test must still block: {stop2}"
+    );
+
+    let _ = send_hook(
+        "s5.json",
+        r#"{"hookEventName":"PostToolUse","session_id":"sess-a","tool_name":"bash","tool_input":{"command":"cargo test --workspace"},"tool_response":{"exit_code":0}}"#,
+    );
+    let stop3 = send_hook(
+        "s6.json",
+        r#"{"hookEventName":"Stop","session_id":"sess-a"}"#,
+    );
+    assert!(
+        stop3.get("decision").is_none(),
+        "Stop after passing test must allow ({{}}): {stop3}"
+    );
+
+    // 2. Diff-scoped code enforcement using `git_changed_file` and `git_changed_line`.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    fs::write(
+        src_dir.join("old.rs"),
+        "pub fn legacy() {\n    let _ = Some(1).unwrap();\n}\n",
+    )
+    .expect("write old.rs");
+    fs::write(
+        src_dir.join("active.rs"),
+        "pub fn existing() {\n    let _ = Some(1).unwrap();\n}\n",
+    )
+    .expect("write active.rs");
+    run_git(&["add", "src/old.rs", "src/active.rs"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // Modify active.rs on line 5 with a new unwrap; old.rs and active.rs line 2 remain untouched.
+    fs::write(
+        src_dir.join("active.rs"),
+        "pub fn existing() {\n    let _ = Some(1).unwrap();\n}\npub fn added() {\n    let _ = Some(2).unwrap();\n}\n",
+    )
+    .expect("modify active.rs");
+
+    fs::write(
+        laws_dir.join("diff_only.dl"),
+        r#"@law rust/no-new-unwrap
+@severity error
+@message "Avoid adding `.unwrap()` on changed lines."
+@lang rust
+
+violation(File, Line, Col, "unwrap") :-
+    git_changed_file(File, _),
+    git_changed_line(File, Line),
+    method_call(File, Line, Col, "unwrap", _, _).
+"#,
+    )
+    .expect("write diff_only.dl");
+
+    let (code, out, err) = run_cli(&["-C", &root_s, "enforce", "-U", "-f", "json", "src"]);
+    assert_eq!(code, 1, "diff-scoped law must catch new unwrap: {err}\n{out}");
+    let j = parse_json(&out);
+    let findings = j["data"]["findings"].as_array().expect("findings array");
+    assert_eq!(
+        findings.len(),
+        1,
+        "only the newly added unwrap on active.rs line 5 should fire, got: {findings:?}"
+    );
+    assert_eq!(findings[0]["file"], "src/active.rs");
+    assert_eq!(findings[0]["line"], 5);
+}
+
+

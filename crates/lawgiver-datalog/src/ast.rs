@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
 
-use lawgiver_core::finding::Severity;
+use lawgiver_core::finding::{HookDecision, Severity};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LawProgram {
     pub id: String,
     pub severity: Severity,
+    #[serde(default)]
+    pub decision: Option<HookDecision>,
     pub message: String,
     pub fix: Option<String>,
     #[serde(default)]
@@ -79,6 +81,7 @@ pub enum StringPredOp {
     StartsWith,
     EndsWith,
     Matches,
+    GlobMatch,
     AncestorHas,
 }
 

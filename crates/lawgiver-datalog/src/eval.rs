@@ -657,6 +657,7 @@ fn eval_filter(
                     }
                     cache.regex_cache[needle].is_match(haystack)
                 }
+                StringPredOp::GlobMatch => glob_matches(haystack, needle),
                 StringPredOp::AncestorHas => {
                     check_ancestor_has(haystack, needle, &mut cache.ancestor_cache)
                 }
@@ -664,6 +665,148 @@ fn eval_filter(
             Ok(if *negated { !matched } else { matched })
         }
     }
+}
+
+/// Pure path glob matcher supporting `*`, `**`, `?`, `[a-z]`/`[!a-z]`, and `{a,b}`
+/// brace alternations, with Windows backslashes normalized to `/`.
+pub fn glob_matches(path: &str, pattern: &str) -> bool {
+    let norm_path = path.replace('\\', "/");
+    let norm_pat = pattern.replace('\\', "/");
+    let norm_path = norm_path.strip_prefix("./").unwrap_or(&norm_path);
+    let norm_pat = norm_pat.strip_prefix("./").unwrap_or(&norm_pat);
+
+    for expanded in expand_braces(norm_pat) {
+        let p_chars: Vec<char> = expanded.chars().collect();
+        let s_chars: Vec<char> = norm_path.chars().collect();
+        if glob_match_chars(&s_chars, &p_chars) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let bytes = pattern.as_bytes();
+    let Some(open) = bytes.iter().position(|&b| b == b'{') else {
+        return vec![pattern.to_owned()];
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    let mut splits = vec![open];
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b',' if depth == 1 => splits.push(i),
+            _ => {}
+        }
+    }
+    let Some(close_idx) = close else {
+        return vec![pattern.to_owned()];
+    };
+    splits.push(close_idx);
+    let prefix = &pattern[..open];
+    let suffix = &pattern[close_idx + 1..];
+    let mut out = Vec::new();
+    for pair in splits.windows(2) {
+        let item = &pattern[pair[0] + 1..pair[1]];
+        let candidate = format!("{prefix}{item}{suffix}");
+        // Cap expansion to prevent combinatorial blowup on adversarial nested braces.
+        if out.len() >= 64 {
+            break;
+        }
+        for sub in expand_braces(&candidate) {
+            out.push(sub);
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn glob_match_chars(s: &[char], p: &[char]) -> bool {
+    let mut memo = vec![vec![0u8; p.len() + 1]; s.len() + 1];
+    glob_match_dp(s, p, 0, 0, &mut memo)
+}
+
+fn glob_match_dp(s: &[char], p: &[char], si: usize, pi: usize, memo: &mut [Vec<u8>]) -> bool {
+    if memo[si][pi] != 0 {
+        return memo[si][pi] == 2;
+    }
+    let matched = if pi == p.len() {
+        si == s.len()
+    } else if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+        // Collapse consecutive `*` and allow `**/` to match zero or more directories.
+        let mut next_pi = pi + 2;
+        while next_pi < p.len() && p[next_pi] == '*' {
+            next_pi += 1;
+        }
+        let skip_slash = next_pi < p.len() && p[next_pi] == '/';
+        (skip_slash && glob_match_dp(s, p, si, next_pi + 1, memo))
+            || glob_match_dp(s, p, si, next_pi, memo)
+            || (si < s.len() && glob_match_dp(s, p, si + 1, pi, memo))
+    } else if p[pi] == '*' {
+        if glob_match_dp(s, p, si, pi + 1, memo) {
+            true
+        } else if si < s.len() && s[si] != '/' {
+            glob_match_dp(s, p, si + 1, pi, memo)
+        } else {
+            false
+        }
+    } else if p[pi] == '?' {
+        si < s.len() && s[si] != '/' && glob_match_dp(s, p, si + 1, pi + 1, memo)
+    } else if p[pi] == '[' {
+        if let Some((class_ok, next_pi)) = match_char_class(s.get(si).copied(), p, pi) {
+            class_ok && glob_match_dp(s, p, si + 1, next_pi, memo)
+        } else {
+            si < s.len() && s[si] == '[' && glob_match_dp(s, p, si + 1, pi + 1, memo)
+        }
+    } else {
+        si < s.len() && s[si] == p[pi] && glob_match_dp(s, p, si + 1, pi + 1, memo)
+    };
+    memo[si][pi] = if matched { 2 } else { 1 };
+    matched
+}
+
+fn match_char_class(ch: Option<char>, p: &[char], start: usize) -> Option<(bool, usize)> {
+    let c = ch?;
+    if c == '/' {
+        return None;
+    }
+    let mut i = start + 1;
+    let negated = if i < p.len() && (p[i] == '!' || p[i] == '^') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut found = false;
+    let mut has_any = false;
+    while i < p.len() {
+        if p[i] == ']' && has_any {
+            return Some((if negated { !found } else { found }, i + 1));
+        }
+        has_any = true;
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            if c >= p[i] && c <= p[i + 2] {
+                found = true;
+            }
+            i += 3;
+        } else {
+            if c == p[i] {
+                found = true;
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 /// Checks whether `start_path` or any ancestor directory contains `rel_marker`,
@@ -1097,5 +1240,53 @@ violation("<hook>", 1, 1, Dir) :-
         assert!(fresh_hits.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evaluates_glob_match_with_wildcards_braces_and_negation() {
+        assert!(glob_matches("src/a/b/foo.tsx", "**/*.{ts,tsx}"));
+        assert!(glob_matches("foo.ts", "**/*.{ts,tsx}"));
+        assert!(!glob_matches("src/foo.rs", "**/*.{ts,tsx}"));
+        assert!(glob_matches("src/v2/api.rs", "src/v[0-9]/*.rs"));
+        assert!(!glob_matches("src/v2/sub/api.rs", "src/v[0-9]/*.rs"));
+        assert!(glob_matches("docs\\guide.md", "docs/*.md"));
+
+        let law = parse_laws(
+            r#"
+@law test/dead-glob
+@severity warning
+has_match(Pat) :- md_frontmatter(_, _, "globs", Pat), repo_file(F), glob_match(F, Pat).
+violation(File, Line, 1, Pat) :-
+    md_frontmatter(File, Line, "globs", Pat),
+    !has_match(Pat).
+"#,
+        )
+        .expect("parse");
+
+        let mut db = FactDatabase::new();
+        db.insert_raw(&RawFact::new("repo_file", vec![RawValue::str("src/app.ts")]));
+        db.insert_raw(&RawFact::new(
+            "md_frontmatter",
+            vec![
+                RawValue::str("AGENTS.md"),
+                RawValue::int(2),
+                RawValue::str("globs"),
+                RawValue::str("**/*.{ts,tsx}"),
+            ],
+        ));
+        db.insert_raw(&RawFact::new(
+            "md_frontmatter",
+            vec![
+                RawValue::str("AGENTS.md"),
+                RawValue::int(3),
+                RawValue::str("globs"),
+                RawValue::str("legacy/**/*.py"),
+            ],
+        ));
+
+        let hits = evaluate_law(&law[0], &db).expect("eval");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 3);
+        assert_eq!(hits[0].symbol, "legacy/**/*.py");
     }
 }

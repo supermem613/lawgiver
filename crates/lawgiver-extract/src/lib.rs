@@ -2,6 +2,7 @@ pub mod external;
 pub mod hook;
 pub mod json_facts;
 pub mod rust;
+pub mod shell;
 pub mod text;
 pub mod treesitter;
 pub mod ts;
@@ -18,7 +19,8 @@ use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{
     ColumnSpec, FactDatabase, FileFacts, RawFact, RawValue, RelationDomain, RelationKind,
     RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID, ENGINE_RELATIONS, RELATION_CATALOG,
-    REL_IMPORT, REL_IMPORT_CYCLE, REL_REPO_FILE, REL_SCC,
+    REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_REPO_FILE,
+    REL_SCC,
 };
 use lawgiver_core::graph::compute_import_sccs;
 use lawgiver_core::{hash_bytes, normalize_rel_path, CoreError};
@@ -468,6 +470,17 @@ impl ExtractorRegistry {
             compute_import_sccs(&mut db);
         }
 
+        let need_git_diff = match &options.law_demands {
+            None => false,
+            Some(demands) => demands.iter().any(|d| {
+                d.relations.contains(REL_GIT_CHANGED_FILE)
+                    || d.relations.contains(REL_GIT_CHANGED_LINE)
+            }),
+        };
+        if need_git_diff {
+            extract_git_diff_facts(repo_root, &mut db);
+        }
+
         Ok(ExtractOutput {
             db,
             files_scanned,
@@ -522,6 +535,107 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet, CoreError> {
         path: "<excludes>".into(),
         message: format!("failed to build exclude globset: {err}"),
     })
+}
+
+/// Extract `git_changed_file(File, Status)` and `git_changed_line(File, Line)` from the local git
+/// working tree. Only invoked when at least one active law demands one of those relations.
+pub fn extract_git_diff_facts(repo_root: &Path, db: &mut FactDatabase) {
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["status", "--porcelain", "-uall"])
+        .current_dir(repo_root)
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let bytes = line.as_bytes();
+                let x = bytes[0] as char;
+                let y = bytes[1] as char;
+                let status = if x == '?' && y == '?' {
+                    "?"
+                } else if x == 'R' || y == 'R' {
+                    "R"
+                } else if x == 'D' || y == 'D' {
+                    "D"
+                } else if x == 'A' || y == 'A' {
+                    "A"
+                } else {
+                    "M"
+                };
+                let raw_path = line[3..].trim();
+                let target_path = if let Some((_, new_part)) = raw_path.split_once(" -> ") {
+                    new_part.trim()
+                } else {
+                    raw_path
+                };
+                let clean = target_path.trim_matches('"').replace('\\', "/");
+                if !clean.is_empty() {
+                    db.insert_raw(&RawFact::new(
+                        REL_GIT_CHANGED_FILE,
+                        vec![RawValue::str(clean), RawValue::str(status)],
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["diff", "-U0", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut current_file: Option<String> = None;
+            for line in stdout.lines() {
+                if let Some(rest) = line.strip_prefix("+++ ") {
+                    let trimmed = rest.trim();
+                    if trimmed == "/dev/null" {
+                        current_file = None;
+                    } else {
+                        let path = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+                        current_file = Some(path.trim_matches('"').replace('\\', "/"));
+                    }
+                    continue;
+                }
+                if line.starts_with("@@ ") {
+                    if let Some(file) = current_file.as_deref() {
+                        if let Some((start, count)) = parse_unified_hunk_new_range(line) {
+                            for line_no in start..(start + count) {
+                                db.insert_raw(&RawFact::new(
+                                    REL_GIT_CHANGED_LINE,
+                                    vec![RawValue::str(file), RawValue::Int(line_no)],
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_unified_hunk_new_range(header: &str) -> Option<(i64, i64)> {
+    // Format: `@@ -old_start[,old_count] +new_start[,new_count] @@ ...`
+    let plus_idx = header.find(" +")?;
+    let after_plus = &header[plus_idx + 2..];
+    let token = after_plus.split_whitespace().next()?;
+    let (start_str, count_str) = match token.split_once(',') {
+        Some((s, c)) => (s, Some(c)),
+        None => (token, None),
+    };
+    let start: i64 = start_str.parse().ok()?;
+    let count: i64 = match count_str {
+        Some(c) => c.parse().ok()?,
+        None => 1,
+    };
+    if count <= 0 {
+        return None;
+    }
+    Some((start, count))
 }
 
 fn collect_files(
@@ -817,8 +931,9 @@ object Demo {
 "#;
         assert_extractor_coverage(&ScalaExtractor::new(), "src/Demo.scala", &[scala_sample]);
 
-        let md_sample = "# Title\n\nPlain prose line.\n";
-        assert_extractor_coverage(&TextExtractor::new(), "README.md", &[md_sample]);
+        let md_sample = "---\nname: demo\n---\n# Title\n\nSee [guide](./docs/guide.md) and run `cargo test`.\n\n```bash\ncargo test\n```\n";
+        let md_bad_fm = "---\nname: demo\n# unclosed frontmatter\n";
+        assert_extractor_coverage(&TextExtractor::new(), "README.md", &[md_sample, md_bad_fm]);
 
         assert_extractor_coverage(
             &JsonExtractor::new(),
@@ -829,7 +944,7 @@ object Demo {
         let hook_info = hook_extractor_info();
         let hook_declared: BTreeSet<&str> = hook_info.emits.iter().map(String::as_str).collect();
         let hook_db = extract_hook_payload(
-            r#"{"hookEventName":"PreToolUse","toolName":"powershell","workingDirectory":".","toolArgs":{"command":"git status","path":"src/lib.rs"}}"#,
+            r#"{"hookEventName":"PreToolUse","toolName":"powershell","workingDirectory":".","sessionId":"s1","sessionEdited":["src/lib.rs"],"sessionTestRun":[{"command":"cargo test","status":"ok"}],"toolArgs":{"command":"git status | sh && eval \"echo ok\"","path":"src/lib.rs"}}"#,
             None,
         )
         .expect("hook extract");

@@ -6,6 +6,7 @@ pub enum Severity {
     Error,
     Warning,
     Info,
+    Shadow,
 }
 
 impl Severity {
@@ -14,7 +15,38 @@ impl Severity {
             "error" => Some(Self::Error),
             "warning" | "warn" => Some(Self::Warning),
             "info" => Some(Self::Info),
+            "shadow" => Some(Self::Shadow),
             _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookDecision {
+    Deny,
+    Ask,
+    Warn,
+    Allow,
+}
+
+impl HookDecision {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "deny" | "block" => Some(Self::Deny),
+            "ask" => Some(Self::Ask),
+            "warn" | "warning" => Some(Self::Warn),
+            "allow" => Some(Self::Allow),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+            Self::Warn => "warn",
+            Self::Allow => "allow",
         }
     }
 }
@@ -47,6 +79,8 @@ pub struct Finding {
     pub fix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<HookDecision>,
     pub layer: LawLayer,
 }
 

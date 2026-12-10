@@ -110,9 +110,17 @@ lawgiver -C C:\repos\my-app enforce
 # Run one law against one directory
 lawgiver enforce -l correctness/no-lint-suppression crates/lawgiver-core
 
-# CI mode: skip personal laws (-U), hide info findings (-q), or emit SARIF
+# CI mode: skip personal laws (-U), hide info findings (-q), ratchet baseline (-b), or emit SARIF/GitHub annotations
 lawgiver enforce -U -q
+lawgiver enforce -U -b .lawgiver/baseline.json
 lawgiver enforce -U -f sarif > results.sarif
+lawgiver enforce -U -f github
+
+# Safe rollout, scoped approvals, anti-weakening CI diff, and agent config sync
+lawgiver baseline -o .lawgiver/baseline.json
+lawgiver approve -l hooks/no-destructive-rm -c rm -t 900 -u 1
+lawgiver diff -r origin/main
+lawgiver sync -a all
 
 # Run optional *.test.toml unit tests and precision/recall suites
 lawgiver test examples
@@ -160,18 +168,22 @@ Every public switch uses one hyphen and one letter (long flags like `--law` fail
 ```powershell
 lawgiver laws           # List active personal and repo laws, lock status, AST hashes, and dedup events
 lawgiver test           # Run optional *.test.toml unit tests and precision/recall suites
+lawgiver approve -L     # List, grant (-l/-c/-p/-t/-u), or revoke (-x) time-boxed hook approvals
+lawgiver baseline -o f  # Snapshot current findings into a line-independent baseline file
+lawgiver diff -r ref    # Fail CI (exit 1) if laws were removed, unlocked, or weakened vs a git ref
+lawgiver sync -a all    # Generate or merge Copilot, Claude Code, and Codex CLI hook configs
 lawgiver schema -s      # List every command in JSON
-lawgiver schema -r      # List all 38 relations and the extractor capability matrix in JSON
+lawgiver schema -r      # List all 53 relations and the extractor capability matrix in JSON
 lawgiver schema enforce # List every switch for enforce in JSON
 lawgiver cache          # Show cached repo buckets and backlink status under ~/.lawgiver/cache
 lawgiver clean -n       # Dry-run prune of deleted repos and cache entries older than 30 days
 lawgiver clean -a 14    # Prune deleted repos and cache entries older than 14 days
-lawgiver doctor         # Verify extractors, workspace laws, config files, and cache writability
+lawgiver doctor         # Verify extractors, workspace laws, guidance/hook conflicts, config, and cache
 ```
 
 ## Example Law Files (`examples/`)
 
-Every starter law in `examples/` ships as pure `.dl` policy paired with a sibling `*.test.toml` unit test suite (56 starter laws and 127 unit and false-positive cases verified by `lawgiver test examples`). See [docs/LAW-AUTHORING.md](docs/LAW-AUTHORING.md) for minimal unit tests and optional precision/recall suites:
+Every starter law in `examples/` ships as pure `.dl` policy paired with a sibling `*.test.toml` unit test suite (70 starter laws and 159 unit and false-positive cases across 9 suites verified by `lawgiver test examples`). See [docs/LAW-AUTHORING.md](docs/LAW-AUTHORING.md) for minimal unit tests and optional precision/recall suites:
 
 | File | Pillar | Examples |
 |---|---|---|
@@ -181,7 +193,8 @@ Every starter law in `examples/` ships as pure `.dl` policy paired with a siblin
 | `examples/performance.dl` | Hot paths and async latency | Sequential `await` in loops, regex compilation in loops, blocking I/O in loops and async functions, deep loop nesting, namespace star imports |
 | `examples/security.dl` | Trust boundaries and secrets | `unsafe` boundaries, dynamic `eval`, process spawning, raw network egress, env reads, hardcoded secrets, JSX inner-HTML sinks |
 | `examples/testing.dl` | Test and oracle discipline | Ignored and focused tests, test sleeps, `networkidle` waits, oracle model independence, `golden_paths.json` registry integrity |
-| `examples/hooks.dl` | Agent and CLI runtime guardrails | Force push, destructive `rm`, `--no-verify`, `Co-authored-by` trailers, protected guard edits, secret exfiltration, marker-gated wrapper VCS checks |
+| `examples/hooks.dl` | Agent and CLI runtime guardrails | Bypass-resistant shell lexer (`shell_cmd`/`shell_arg`/`shell_io`/`shell_opaque`), force push, destructive `rm`, pipe-to-shell, opaque `eval`, Stop test-freshness (`session_edited`/`session_test_run`), protected guard edits, secret exfiltration, marker-gated wrapper VCS checks |
+| `examples/skills.dl` | Agent skills and guidance docs | `SKILL.md` frontmatter, name/description budgets, broken relative links, absolute paths, unfilled templates, unsafe skill shell commands, `CLAUDE.md`/`AGENTS.md` size limits |
 | `examples/docs.dl` | Prose and documentation quality | Emojis, marketing cliches, em-dashes, semicolons, `TODO` and `TBD` placeholders |
 
 ## Language Guides
@@ -194,15 +207,15 @@ Every starter law in `examples/` ships as pure `.dl` policy paired with a siblin
 | C++ | [docs/languages/cpp.md](docs/languages/cpp.md) | `cpp-ts` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` | Full 18/18 code relations, C++20 `co_await` in loops, shared `.h` dual-tagging, GoogleTest/Catch2 tests |
 | C# | [docs/languages/csharp.md](docs/languages/csharp.md) | `csharp-ts` | `.cs` | Full 18/18 code relations, `async`/`await` in loops, xUnit/NUnit/MSTest skips, `#pragma` and `[SuppressMessage]` |
 | Scala | [docs/languages/scala.md](docs/languages/scala.md) | `scala-ts` | `.scala`, `.sc` | 17/18 code relations, ScalaTest/MUnit `test`/`ignore`, `@nowarn` suppressions, wildcard import checks |
-| Markdown, Text & JSON | [docs/languages/text-and-json.md](docs/languages/text-and-json.md) | `text-markdown`, `json-manifest` | `.md`, `.mdx`, `.txt`, `.rst`, `.json` | Code-fence-aware `text_line` prose checks, recursive `json_value`, `json_parse_error`, `repo_file` drift locks |
+| Markdown, Skills, Text & JSON | [docs/languages/text-and-json.md](docs/languages/text-and-json.md) | `text-markdown`, `json-manifest` | `.md`, `.mdx`, `.txt`, `.rst`, `.json` | Structural `md_*` relations (frontmatter, links, fences, sections, paragraphs), `glob_match`, `text_line`, `json_value`, `repo_file` drift locks |
 
 ## Agent CLI Guides
 
 | Agent CLI | Guide | Integration | Supported Events & Features |
 |---|---|---|---|
-| GitHub Copilot CLI | [docs/agents/copilot-cli.md](docs/agents/copilot-cli.md) | `lawgiver hook` or [`integrations/copilot-extension/`](integrations/copilot-extension/) (`lawgiver hook -S`) | `PreToolUse`, `PermissionRequest`, `additionalContext`, `hook_target_dir`, `ancestor_has`, 0.21 ms warm stream latency |
-| Claude Code | [docs/agents/claude-code.md](docs/agents/claude-code.md) | `lawgiver hook -f claude` in `settings.json` | `PreToolUse`, `PermissionRequest`, `hookSpecificOutput`, non-bypassing `{}` allow, `@locked true` personal guardrails |
-| OpenAI Codex CLI | [docs/agents/codex-cli.md](docs/agents/codex-cli.md) | `lawgiver hook -f codex` in `hooks.json` or `config.toml` | `PreToolUse`, `PermissionRequest`, `hookSpecificOutput`, `command_windows`, shared `~/.lawgiver/laws/` policies |
+| GitHub Copilot CLI | [docs/agents/copilot-cli.md](docs/agents/copilot-cli.md) | `lawgiver hook`, `lawgiver sync -a copilot`, or [`integrations/copilot-extension/`](integrations/copilot-extension/) (`lawgiver hook -S`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `@decision ask/warn/deny`, `@severity shadow`, `shell_*`, `approve`, 0.21 ms warm latency |
+| Claude Code | [docs/agents/claude-code.md](docs/agents/claude-code.md) | `lawgiver hook -f claude` (`lawgiver sync -a claude`) | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, non-bypassing `{}` allow, `@decision`, `@severity shadow` |
+| OpenAI Codex CLI | [docs/agents/codex-cli.md](docs/agents/codex-cli.md) | `lawgiver hook -f codex` (`lawgiver sync -a codex`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, `command_windows`, `@decision`, `@severity shadow`, shared `~/.lawgiver/laws/` |
 
 ## Documentation
 

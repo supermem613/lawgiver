@@ -13,7 +13,7 @@ Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawg
    New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
    Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
    ```
-3. Configure hooks in either `hooks.json` or `config.toml`.
+3. Run `lawgiver sync -a codex` to generate `.codex/hooks.json` automatically (wiring `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, and `Stop`), or configure hooks manually in `hooks.json` or `config.toml`.
 
 ### Option A: `~/.codex/hooks.json` or `<repo>/.codex/hooks.json`
 
@@ -101,13 +101,16 @@ timeout = 10
     }
   }
   ```
+- **`Stop` allow / block**: `{}` on allow, or `{"decision":"block","reason":"..."}` on block (driven by `session_edited` and `session_test_run` tracked across `SessionStart` and `PostToolUse`).
+- **`@decision ask|warn`, `@severity shadow`, and `lawgiver approve`**: Laws can prompt instead of blocking, log silently to `.lawgiver/shadow.jsonl`, or honor time-boxed approvals granted with `lawgiver approve`.
 - **Fail-closed safety**: Syntax errors or unreadable `.dl` files produce a `deny` `hookSpecificOutput` response with exit `0` rather than allowing execution.
 
 ## Writing Portable Laws Across Codex, Claude, and Copilot
 
-Write hook laws against the neutral hook relations so one `~/.lawgiver/laws/*.dl` set guards every agent CLI you use:
+Write hook laws against the neutral hook, shell lexer, and session relations so one `~/.lawgiver/laws/*.dl` set guards every agent CLI you use:
 
-- `hook_command(ToolName, Command)`: Shell command text (works for Codex `Bash`, Claude `Bash`, and Copilot `powershell` or `bash`).
+- `shell_cmd`, `shell_arg`, `shell_io`, `shell_opaque`: Bypass-resistant shell command analysis that defeats quote/backslash evasion, wrappers (`sudo`, `env`), nested `bash -c`/`pwsh -c`, pipe-to-shell, and opaque `eval`.
+- `hook_command(ToolName, Command)`: Raw shell command text (works for Codex `Bash`, Claude `Bash`, and Copilot `powershell` or `bash`).
 - `hook_path(ToolName, Path)`: Target file paths normalized with `/`.
 - `hook_arg(ToolName, Key, Value)`: Flattened tool arguments for MCP tools and custom wrappers.
 - `hook_target_dir(ToolName, Dir)` + `ancestor_has(Dir, RelMarker)`: Workspace-aware rules that follow `cwd`, `cd`, and `-C <dir>` without hardcoded repo paths.
@@ -140,5 +143,5 @@ Test Codex CLI payloads directly from your terminal:
 lawgiver test examples/hooks.test.toml
 ```
 
-- **Examples**: See [`examples/hooks.dl`](../../examples/hooks.dl) and [`examples/hooks.test.toml`](../../examples/hooks.test.toml) for 7 starter laws and 23 unit and false-positive test cases.
+- **Examples**: See [`examples/hooks.dl`](../../examples/hooks.dl) and [`examples/hooks.test.toml`](../../examples/hooks.test.toml) for 10 starter laws and 31 unit, adversarial shell bypass, and Stop lifecycle test cases.
 - **Full hook contract**: See [Agent Contract](../AGENT-CONTRACT.md) and [Fact Schema](../FACT-SCHEMA.md).

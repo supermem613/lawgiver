@@ -87,6 +87,7 @@ fn canonicalize_literal<'a>(
                 StringPredOp::StartsWith => "starts_with",
                 StringPredOp::EndsWith => "ends_with",
                 StringPredOp::Matches => "matches",
+                StringPredOp::GlobMatch => "glob_match",
                 StringPredOp::AncestorHas => "ancestor_has",
             };
             let prefix = if *negated { "!" } else { "" };

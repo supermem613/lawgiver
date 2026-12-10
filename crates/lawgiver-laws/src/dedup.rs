@@ -150,6 +150,7 @@ fn severity_rank(s: Severity) -> u8 {
         Severity::Error => 3,
         Severity::Warning => 2,
         Severity::Info => 1,
+        Severity::Shadow => 0,
     }
 }
 

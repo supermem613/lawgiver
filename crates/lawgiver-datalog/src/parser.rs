@@ -1,4 +1,4 @@
-use lawgiver_core::finding::Severity;
+use lawgiver_core::finding::{HookDecision, Severity};
 
 use crate::ast::{
     Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term,
@@ -49,8 +49,20 @@ pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
                     builder.severity = Severity::parse(value).ok_or_else(|| DatalogError::Parse {
                         line: line_no,
                         column: 1,
-                        message: format!("invalid @severity `{value}`; expected error, warning, or info"),
+                        message: format!(
+                            "invalid @severity `{value}`; expected error, warning, info, or shadow"
+                        ),
                     })?;
+                }
+                "decision" => {
+                    builder.decision =
+                        Some(HookDecision::parse(value).ok_or_else(|| DatalogError::Parse {
+                            line: line_no,
+                            column: 1,
+                            message: format!(
+                                "invalid @decision `{value}`; expected deny, ask, warn, or allow"
+                            ),
+                        })?);
                 }
                 "message" => {
                     builder.message = unquote_or_trim(value, line_no)?;
@@ -113,6 +125,7 @@ pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
 struct LawBuilder {
     id: String,
     severity: Severity,
+    decision: Option<HookDecision>,
     message: String,
     fix: Option<String>,
     context: Option<String>,
@@ -125,6 +138,7 @@ impl LawBuilder {
         Self {
             id,
             severity: Severity::Error,
+            decision: None,
             message: String::new(),
             fix: None,
             context: None,
@@ -157,6 +171,7 @@ impl LawBuilder {
         Ok(LawProgram {
             id: self.id,
             severity: self.severity,
+            decision: self.decision,
             message,
             fix: self.fix,
             context: self.context,
@@ -784,6 +799,7 @@ fn builtin_string_op(predicate: &str) -> Option<StringPredOp> {
         "starts_with" => Some(StringPredOp::StartsWith),
         "ends_with" => Some(StringPredOp::EndsWith),
         "matches" => Some(StringPredOp::Matches),
+        "glob_match" => Some(StringPredOp::GlobMatch),
         "ancestor_has" => Some(StringPredOp::AncestorHas),
         _ => None,
     }

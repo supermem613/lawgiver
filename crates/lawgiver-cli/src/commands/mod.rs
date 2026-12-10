@@ -1,10 +1,14 @@
+pub mod approve;
+pub mod baseline;
 pub mod cache;
 pub mod clean;
+pub mod diff;
 pub mod doctor;
 pub mod enforce;
 pub mod hook;
 pub mod laws;
 pub mod schema;
+pub mod sync;
 pub mod test;
 
 use std::io::Write;
@@ -34,6 +38,10 @@ pub fn dispatch<W1: Write, W2: Write>(
         CommandSpec::Hook(opts) => hook::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Laws(opts) => laws::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Test(opts) => test::run(opts, &inv.global, cwd, started, stdout),
+        CommandSpec::Approve(opts) => approve::run(opts, &inv.global, cwd, started, stdout),
+        CommandSpec::Baseline(opts) => baseline::run(opts, &inv.global, cwd, started, stdout),
+        CommandSpec::Diff(opts) => diff::run(opts, &inv.global, cwd, started, stdout),
+        CommandSpec::Sync(opts) => sync::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Cache(opts) => cache::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Clean(opts) => clean::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Doctor(opts) => doctor::run(opts, &inv.global, cwd, started, stdout),
@@ -108,6 +116,7 @@ pub fn raw_to_finding(loaded: &LoadedLaw, raw: RawViolation) -> Finding {
             .unwrap_or_else(|| loaded.program.message.clone()),
         fix: loaded.program.fix.clone(),
         context: loaded.program.context.clone(),
+        decision: loaded.program.decision,
         layer: loaded.layer,
     }
 }

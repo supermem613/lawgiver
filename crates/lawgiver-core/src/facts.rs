@@ -25,6 +25,13 @@ pub const REL_TEST_FN: &str = "test_fn";
 pub const REL_SUPPRESSION: &str = "suppression";
 pub const REL_IGNORED_TEST: &str = "ignored_test";
 pub const REL_TEXT_LINE: &str = "text_line";
+pub const REL_MD_FRONTMATTER: &str = "md_frontmatter";
+pub const REL_MD_FRONTMATTER_ERROR: &str = "md_frontmatter_error";
+pub const REL_MD_LINK: &str = "md_link";
+pub const REL_MD_CODE_SPAN: &str = "md_code_span";
+pub const REL_MD_FENCE: &str = "md_fence";
+pub const REL_MD_SECTION: &str = "md_section";
+pub const REL_MD_PARAGRAPH: &str = "md_paragraph";
 pub const REL_REPO_FILE: &str = "repo_file";
 pub const REL_JSON_VALUE: &str = "json_value";
 pub const REL_JSON_PARSE_ERROR: &str = "json_parse_error";
@@ -33,6 +40,14 @@ pub const REL_HOOK_COMMAND: &str = "hook_command";
 pub const REL_HOOK_PATH: &str = "hook_path";
 pub const REL_HOOK_ARG: &str = "hook_arg";
 pub const REL_HOOK_TARGET_DIR: &str = "hook_target_dir";
+pub const REL_SHELL_CMD: &str = "shell_cmd";
+pub const REL_SHELL_ARG: &str = "shell_arg";
+pub const REL_SHELL_IO: &str = "shell_io";
+pub const REL_SHELL_OPAQUE: &str = "shell_opaque";
+pub const REL_SESSION_EDITED: &str = "session_edited";
+pub const REL_SESSION_TEST_RUN: &str = "session_test_run";
+pub const REL_GIT_CHANGED_FILE: &str = "git_changed_file";
+pub const REL_GIT_CHANGED_LINE: &str = "git_changed_line";
 pub const REL_IMPORT_CYCLE: &str = "import_cycle";
 pub const REL_SCC: &str = "scc";
 
@@ -48,7 +63,13 @@ pub const REL_TS_GLOBAL_ACCESS: &str = "ts_global_access";
 
 /// Relations emitted directly by the workspace/graph engine rather than a per-file extractor.
 pub const ENGINE_PRODUCER_ID: &str = "engine";
-pub const ENGINE_RELATIONS: &[&str] = &[REL_REPO_FILE, REL_IMPORT_CYCLE, REL_SCC];
+pub const ENGINE_RELATIONS: &[&str] = &[
+    REL_REPO_FILE,
+    REL_IMPORT_CYCLE,
+    REL_SCC,
+    REL_GIT_CHANGED_FILE,
+    REL_GIT_CHANGED_LINE,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -221,6 +242,30 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("ComponentId", ColumnType::Int),
         ],
         description: "Strongly connected component assignment for `import` edges",
+    },
+    RelationSpec {
+        name: REL_GIT_CHANGED_FILE,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Status", ColumnType::Str),
+        ],
+        description: "Working-tree modified or untracked file from `git status --porcelain` (`A`, `M`, `D`, `R`, `?`)",
+    },
+    RelationSpec {
+        name: REL_GIT_CHANGED_LINE,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+        ],
+        description: "1-based added or modified line number from `git diff -U0 HEAD`",
     },
     // Cross-language code relations (primitives)
     RelationSpec {
@@ -481,6 +526,103 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         ],
         description: "Neutral `heading` or `prose` line outside code fences with inline code stripped",
     },
+    RelationSpec {
+        name: REL_MD_FRONTMATTER,
+        domain: RelationDomain::Text,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Key", ColumnType::Str),
+            col("Value", ColumnType::Str),
+        ],
+        description: "Parsed YAML frontmatter key/value pair from a Markdown document (one row per list item)",
+    },
+    RelationSpec {
+        name: REL_MD_FRONTMATTER_ERROR,
+        domain: RelationDomain::Text,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Error", ColumnType::Str),
+        ],
+        description: "YAML frontmatter syntax error or unclosed delimiter in a Markdown document",
+    },
+    RelationSpec {
+        name: REL_MD_LINK,
+        domain: RelationDomain::Text,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Label", ColumnType::Str),
+            col("Target", ColumnType::Str),
+            col("ResolvedPath", ColumnType::Str),
+        ],
+        description: "Local Markdown link or `@path` include with normalized repo-relative target path",
+    },
+    RelationSpec {
+        name: REL_MD_CODE_SPAN,
+        domain: RelationDomain::Text,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Text", ColumnType::Str),
+        ],
+        description: "Inline backtick code span extracted from Markdown prose",
+    },
+    RelationSpec {
+        name: REL_MD_FENCE,
+        domain: RelationDomain::Text,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Indent", ColumnType::Int),
+            col("Lang", ColumnType::Str),
+            col("Content", ColumnType::Str),
+        ],
+        description: "Fenced code block with leading space count, info language tag, and raw content",
+    },
+    RelationSpec {
+        name: REL_MD_SECTION,
+        domain: RelationDomain::Text,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Heading", ColumnType::Str),
+        ],
+        description: "Active ATX heading context for a non-empty Markdown body line",
+    },
+    RelationSpec {
+        name: REL_MD_PARAGRAPH,
+        domain: RelationDomain::Text,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Hash", ColumnType::Str),
+            col("Text", ColumnType::Str),
+        ],
+        description: "Normalized contiguous prose paragraph with a deterministic content hash",
+    },
     // Data domain relations
     RelationSpec {
         name: REL_JSON_VALUE,
@@ -562,6 +704,87 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Dir", ColumnType::Str),
         ],
         description: "Resolved target directory where a hook tool invocation or command operates",
+    },
+    RelationSpec {
+        name: REL_SHELL_CMD,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("ToolName", ColumnType::Str),
+            col("SegmentIdx", ColumnType::Int),
+            col("Binary", ColumnType::Str),
+            col("Subcommand", ColumnType::Str),
+            col("Depth", ColumnType::Int),
+        ],
+        description: "Parsed shell command segment with normalized binary basename, first subcommand, and nesting depth",
+    },
+    RelationSpec {
+        name: REL_SHELL_ARG,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("ToolName", ColumnType::Str),
+            col("SegmentIdx", ColumnType::Int),
+            col("Index", ColumnType::Int),
+            col("Value", ColumnType::Str),
+        ],
+        description: "Unquoted argument or normalized short flag belonging to a parsed shell command segment",
+    },
+    RelationSpec {
+        name: REL_SHELL_IO,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("ToolName", ColumnType::Str),
+            col("SegmentIdx", ColumnType::Int),
+            col("Kind", ColumnType::Str),
+            col("Target", ColumnType::Str),
+        ],
+        description: "Shell pipeline sink or file redirection (`pipe`, `write`, `append`, `read`, `heredoc`) for a command segment",
+    },
+    RelationSpec {
+        name: REL_SHELL_OPAQUE,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("ToolName", ColumnType::Str),
+            col("Reason", ColumnType::Str),
+            col("Snippet", ColumnType::Str),
+        ],
+        description: "Unresolvable or dynamic shell construct (`dynamic_binary`, `eval`, `encoded_shell_pipe`, `unclosed_quote`, `depth_limit`)",
+    },
+    RelationSpec {
+        name: REL_SESSION_EDITED,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("SessionId", ColumnType::Str),
+            col("File", ColumnType::Str),
+        ],
+        description: "File path modified during the active agent hook session",
+    },
+    RelationSpec {
+        name: REL_SESSION_TEST_RUN,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("SessionId", ColumnType::Str),
+            col("Command", ColumnType::Str),
+            col("Status", ColumnType::Str),
+        ],
+        description: "Completed shell command recorded during the active hook session (`ok` or `fail`)",
     },
     // Language-specific code relations: Rust
     RelationSpec {

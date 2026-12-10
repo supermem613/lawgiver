@@ -22,10 +22,11 @@ violation(File, Line, Col, Callee) :-
 Supported directives:
 
 - `@law <id>`: Required unique identifier (convention: `<namespace>/<kebab-name>`).
-- `@severity error|warning|info`: Default is `error`. Only `error` findings cause non-zero exit codes.
+- `@severity error|warning|info|shadow`: Default is `error`. Only `error` findings cause non-zero exit codes in `enforce`. `shadow` runs in observe-only mode: `enforce` reports counts without failing, and `hook` logs matches to `.lawgiver/shadow.jsonl` while allowing the call.
+- `@decision deny|ask|warn|allow`: Optional hook decision override (default inferred from `@severity`: `error` -> `deny`, `warning` -> `warn`, `info`/`shadow` -> `allow`). Use `@decision ask` to route a risky action to an operator confirmation prompt instead of a hard block.
 - `@message "<text>"`: Default diagnostic message when the `violation` head has four arguments.
 - `@fix "<text>"`: Fix guidance attached to each finding.
-- `@context "<text>"`: Optional extra guidance emitted as `additionalContext` when a Copilot CLI `PreToolUse` hook denies a call. When omitted, `additionalContext` falls back to `@fix`. Does not affect the law's semantic AST hash.
+- `@context "<text>"`: Optional extra guidance emitted as `additionalContext` when a `PreToolUse` hook denies or warns on a call. When omitted, `additionalContext` falls back to `@fix`. Does not affect the law's semantic AST hash.
 - `@lang <tag>`: Active language filter tag (`rust`, `ts`, `c`, `cpp`, `csharp`, `scala`, `text`, `json`, `hook`). Lawgiver skips extractors that no active law needs, and filters evaluation results to files tagged with `<tag>`. Shared `.h` headers match both `c` and `cpp`.
 - `@locked true|false`: Prevents repository laws or `lawgiver.toml` overrides from disabling, weakening, or replacing a personal-layer law.
 
@@ -106,7 +107,7 @@ lawgiver test examples
 lawgiver test -l perf/no-await-in-loop examples/performance.test.toml
 ```
 
-See the eight pure `.dl` pillar files and sibling `*.test.toml` suites in `examples/` (`architecture`, `correctness`, `dead-code`, `performance`, `security`, `testing`, `hooks`, and `docs`) for both minimal unit tests and false-positive boundary suites.
+See the nine pure `.dl` pillar files and sibling `*.test.toml` suites in `examples/` (`architecture`, `correctness`, `dead-code`, `performance`, `security`, `testing`, `hooks`, `skills`, and `docs`) for both minimal unit tests and false-positive boundary suites.
 
 ## Violation Head Shapes
 
@@ -117,10 +118,11 @@ The engine collects findings from the `violation` predicate:
 
 ## Supported Datalog Features
 
-- **Stratified negation**: `!predicate(...)` and negated string predicates (`!contains(...)`, `!matches(...)`). Negative recursion cycles fail during stratification before evaluation.
+- **Stratified negation**: `!predicate(...)` (or `not predicate(...)`) and negated string predicates (`!contains(...)`, `!matches(...)`, `!glob_match(...)`). Negative recursion cycles fail during stratification before evaluation.
 - **Recursive clauses**: Transitive reachability over `call_edge` or `import` converges via semi-naive delta tracking.
-- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` on integers, strings, and booleans.
-- **Built-in predicates**: `contains(S, Sub)`, `contains_ci(S, Sub)`, `starts_with(S, Prefix)`, `ends_with(S, Suffix)`, `matches(S, Regex)`, and `ancestor_has(Dir, RelMarker)` (walks `Dir` and its parent directories to test whether `RelMarker` exists, rejecting empty, absolute, or `..` markers and caching lookups across evaluations in stream mode).
+- **Comparisons**: `=`, `==`, `!=`, `<`, `<=`, `>`, `>=` on integers, strings, and booleans.
+- **Built-in predicates**: `contains(S, Sub)`, `contains_ci(S, Sub)`, `starts_with(S, Prefix)`, `ends_with(S, Suffix)`, `matches(S, Regex)`, `glob_match(Path, Pattern)` (supports `*`, `**`, `?`, `{a,b}`, and leading `!` negation on `/`-normalized paths), and `ancestor_has(Dir, RelMarker)` (walks `Dir` and its parent directories to test whether `RelMarker` exists, rejecting empty, absolute, or `..` markers and caching lookups across evaluations in stream mode).
+- **Diff-scoped and stateful hook relations**: Laws can join `git_changed_file(File, Status)` and `git_changed_line(File, Line)` (computed only when demanded by an active law) to restrict checks to modified lines, or join `session_edited(SessionId, File)` and `session_test_run(SessionId, Command, Status)` on `Stop` events to enforce test freshness before an agent finishes.
 
 ## Layering, Locks, and Deduplication
 

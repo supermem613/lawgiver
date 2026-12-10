@@ -30,9 +30,11 @@ Run `lawgiver enforce` to scan files against laws in `~/.lawgiver/laws/` and `<r
 ```powershell
 lawgiver enforce
 lawgiver -C C:\repos\my-app enforce -l security/no-unsafe-code
-lawgiver enforce -U -q              # CI: skip ~/.lawgiver/laws, omit info findings
-lawgiver enforce -U -f sarif        # CI: emit OASIS SARIF 2.1.0 instead of Lawgiver JSON
-lawgiver enforce -X                 # Opt into repository-defined external extractors
+lawgiver enforce -U -q                         # CI: skip ~/.lawgiver/laws, omit info findings
+lawgiver enforce -U -b .lawgiver/baseline.json # CI: suppress pre-existing findings by (law, file, symbol, count)
+lawgiver enforce -U -f sarif                   # CI: emit OASIS SARIF 2.1.0
+lawgiver enforce -U -f github                  # CI: emit GitHub Actions ::error/::warning annotations
+lawgiver enforce -X                            # Opt into repository-defined external extractors
 ```
 
 Every standard JSON response uses the same top-level fields (`ok`, `command`, `data`, `timingMs`):
@@ -65,19 +67,36 @@ Place hook `.dl` laws (such as `examples/hooks.dl`) in `~/.lawgiver/laws/` or `<
 
 In default `-f copilot` host mode, `lawgiver hook` exits `0` and writes the exact decision JSON Copilot CLI expects:
 
-- Single `PreToolUse` denial: `{"permissionDecision":"deny","permissionDecisionReason":"...","additionalContext":"..."}` (`additionalContext` carries `@context` or falls back to `@fix`).
-- Single `PreToolUse` allow: `{"permissionDecision":"allow"}`.
+- Single `PreToolUse` allow: `{"permissionDecision":"allow"}` (or with `additionalContext` for `@decision warn`).
+- Single `PreToolUse` ask: `{"permissionDecision":"ask","permissionDecisionReason":"...","additionalContext":"..."}` when a law sets `@decision ask`.
+- Single `PreToolUse` deny: `{"permissionDecision":"deny","permissionDecisionReason":"...","additionalContext":"..."}` (`additionalContext` carries `@context` or falls back to `@fix`). Repeating the same denied `(session_id, law_id)` three or more times appends repeat-denial guidance instructing the agent to stop retrying and consult the operator.
 - Batched `toolCalls`: a JSON map of denied call IDs to reason strings (`{}` when every call passes).
 - `PermissionRequest`: `{"kind":"no-result"}` on allow, or `{"kind":"reject","feedback":"..."}` on block.
+- `Stop` (or `agentStop`): `{}` on allow, or `{"decision":"block","reason":"..."}` on block (same contract across Copilot, Claude Code, and Codex CLI).
+- Lifecycle tracking: `SessionStart` resets session entries in `.lawgiver/session-state.json`, `PostToolUse` records edited file paths (`session_edited`) and shell command outcomes (`session_test_run`), and `PostToolUseFailure` records failed runs. `@severity shadow` laws log matches to `.lawgiver/shadow.jsonl` and never block.
 
 ```powershell
 '{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook
 # {"permissionDecision":"deny","permissionDecisionReason":"[hooks/no-force-push] Force push commands are blocked by hook policy. Fix: Push without --force or -f, or confirm with the operator first.","additionalContext":"Push without --force or -f, or confirm with the operator first."}
 ```
 
-Pass `-f json` in tests or wrapper scripts to receive `ok`, `data.decision` (`allow` or `block`), and `data.findings` with exit code `2` on block. Laws marked `@locked true` in `~/.lawgiver/laws/` cannot be weakened or disabled by a repository. See the dedicated host guides in [docs/agents/copilot-cli.md](agents/copilot-cli.md), [docs/agents/claude-code.md](agents/claude-code.md), and [docs/agents/codex-cli.md](agents/codex-cli.md).
+Pass `-f json` in tests or wrapper scripts to receive `ok`, `data.decision` (`allow`, `ask`, `warn`, or `block`), and `data.findings` with exit code `2` on block. Laws marked `@locked true` in `~/.lawgiver/laws/` cannot be weakened or disabled by a repository. See the dedicated host guides in [docs/agents/copilot-cli.md](agents/copilot-cli.md), [docs/agents/claude-code.md](agents/claude-code.md), and [docs/agents/codex-cli.md](agents/codex-cli.md).
 
-## Scenario 4: Profile a slow run
+## Scenario 4: Roll out safely, approve exceptions, and guard CI
+
+Use the rollout and CI commands to adopt laws incrementally without weakening protection:
+
+```powershell
+lawgiver baseline -o .lawgiver/baseline.json                # Capture line-independent finding counts
+lawgiver approve -l hooks/no-destructive-rm -c rm -t 900 -u 1 # Grant one scoped 900-second approval
+lawgiver approve -L                                         # List active approvals
+lawgiver approve -x <id>                                    # Revoke an approval early
+lawgiver diff -r origin/main                                # Fail (exit 1) if laws were weakened vs ref
+lawgiver sync -a all                                        # Generate or merge Copilot, Claude, and Codex hook configs
+lawgiver sync -a claude -n                                  # Dry-run sync preview
+```
+
+## Scenario 5: Profile a slow run
 
 Default output omits timing breakdowns to keep `stdout` small. Add `-z` to see per-phase durations, cache hit/miss counts, fact counts, and `perf.slowestLaws`, or `-Z` to add `perf.allLaws`:
 
@@ -86,7 +105,7 @@ lawgiver enforce -z
 lawgiver enforce -Z -N    # Force full re-extraction without cache
 ```
 
-## Scenario 5: Unit test and benchmark laws with `test`
+## Scenario 6: Unit test and benchmark laws with `test`
 
 Run optional `*.test.toml` suites under `.lawgiver/tests/` (or pass explicit files and directories) to verify exact lines, violation counts, hook decisions, and corpus precision/recall:
 
@@ -98,11 +117,11 @@ lawgiver test -l perf/no-await-in-loop examples/performance.test.toml
 
 Exit codes for `test`: `0` when all suites pass (including when no `*.test.toml` suites exist), `1` when any assertion or precision/recall threshold fails, `2` on invalid flags, bad syntax, or I/O error.
 
-## Scenario 6: Inspect active laws and clean the cache
+## Scenario 7: Inspect active laws, conflicts, and cache
 
 ```powershell
 lawgiver laws           # Active personal and repo laws, lock status, AST hashes, and dedup events
-lawgiver doctor -X      # Verify extractors (including repo extractors), workspace laws, config, and cache access
+lawgiver doctor -X      # Verify extractors, guidance-vs-hook conflicts (W110), laws, config, and cache
 lawgiver cache          # Inspect repo cache buckets and backlink status under ~/.lawgiver/cache
 lawgiver clean -n       # Preview deleted-repo buckets and entries older than 30 days
 lawgiver clean -a 14    # Delete orphaned buckets and entries older than 14 days

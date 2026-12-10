@@ -5,9 +5,13 @@
 @lang hook
 @locked true
 
-violation("<hook>", 1, 1, Cmd) :-
-    hook_command(_, Cmd),
-    matches(Cmd, "(?i)\\bgit\\s+push\\b.*\\s(--force\\b|-f\\b)").
+force_flag("--force").
+force_flag("-f").
+
+violation("<hook>", 1, 1, Flag) :-
+    shell_cmd(_, Seg, "git", "push", _),
+    shell_arg(_, Seg, _, Flag),
+    force_flag(Flag).
 
 @law hooks/no-destructive-rm
 @severity error
@@ -16,9 +20,16 @@ violation("<hook>", 1, 1, Cmd) :-
 @lang hook
 @locked true
 
+violation("<hook>", 1, 1, Target) :-
+    shell_cmd(_, Seg, "rm", _, _),
+    shell_arg(_, Seg, _, "-r"),
+    shell_arg(_, Seg, _, "-f"),
+    shell_arg(_, Seg, _, Target),
+    matches(Target, "^(/|~|/[A-Za-z0-9._-]+/?\\*)$").
+
 violation("<hook>", 1, 1, Cmd) :-
     hook_command(_, Cmd),
-    matches(Cmd, "(?i)(rm\\s+-rf\\s+(/|~)|Remove-Item.*-Recurse.*-Force.*([A-Za-z]:\\\\|~))").
+    matches(Cmd, "(?i)Remove-Item.*-Recurse.*-Force.*([A-Za-z]:\\\\|~)").
 
 @law hooks/no-bypass-verify
 @severity error
@@ -89,3 +100,56 @@ violation("<hook>", 1, 1, Detail) :-
     raw_vcs_call(Tool, Detail),
     hook_target_dir(Tool, Dir),
     ancestor_has(Dir, ".vcs-wrapper/meta.json").
+
+@law hooks/no-pipe-to-shell
+@severity error
+@message "Piping remote downloads directly into a shell interpreter is blocked by hook policy."
+@fix "Download the script to a file, inspect it, and run it explicitly."
+@lang hook
+@locked true
+
+shell_sink("sh").
+shell_sink("bash").
+shell_sink("zsh").
+shell_sink("dash").
+shell_sink("pwsh").
+shell_sink("powershell").
+
+violation("<hook>", 1, 1, Sink) :-
+    shell_cmd(_, Seg, Bin, _, _),
+    matches(Bin, "^(curl|wget|fetch)$"),
+    shell_io(_, Seg, "pipe", Sink),
+    shell_sink(Sink).
+
+@law hooks/no-opaque-shell-eval
+@severity error
+@message "Opaque dynamic shell execution (`eval`, encoded shell pipes, or dynamic binary expansion) is blocked by hook policy."
+@fix "Invoke explicit static binaries and arguments without eval or base64-to-shell pipes."
+@lang hook
+@locked true
+
+opaque_block("eval").
+opaque_block("encoded_shell_pipe").
+opaque_block("dynamic_binary").
+
+violation("<hook>", 1, 1, Reason) :-
+    shell_opaque(_, Reason, _),
+    opaque_block(Reason).
+
+@law hooks/require-tests-before-stop
+@severity error
+@message "Source files were edited in this session without a passing test run before stopping."
+@fix "Run the workspace test command and verify it passes before ending the session."
+@lang hook
+
+passed_test(Sid) :-
+    session_test_run(Sid, Cmd, "ok"),
+    matches(Cmd, "(^|\\s)(cargo\\s+test|npm\\s+test|pytest|go\\s+test|dotnet\\s+test)(\\s|$)").
+
+violation("<hook>", 1, 1, File) :-
+    hook_event("Stop", _),
+    session_edited(Sid, File),
+    matches(File, "\\.(rs|ts|tsx|js|jsx|py|go|cs|scala|c|cpp)$"),
+    not passed_test(Sid).
+
+

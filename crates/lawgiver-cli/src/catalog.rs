@@ -93,6 +93,12 @@ static ENFORCE_FLAGS: &[FlagSchema] = &[
         description: "Override flat BLAKE3 cache directory (default ~/.lawgiver/cache)",
     },
     FlagSchema {
+        flag: "-b",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Suppress findings covered by a baseline snapshot JSON file",
+    },
+    FlagSchema {
         flag: "-N",
         value: None,
         repeatable: false,
@@ -120,7 +126,7 @@ static ENFORCE_FLAGS: &[FlagSchema] = &[
         flag: "-f",
         value: Some("<fmt>"),
         repeatable: false,
-        description: "Output format: json (default) or sarif",
+        description: "Output format: json (default), sarif, or github",
     },
     FlagSchema {
         flag: "-q",
@@ -295,11 +301,137 @@ static SCHEMA_FLAGS: &[FlagSchema] = &[
     },
 ];
 
+static APPROVE_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-l",
+        value: Some("<law>"),
+        repeatable: false,
+        description: "Law ID or glob pattern to approve",
+    },
+    FlagSchema {
+        flag: "-c",
+        value: Some("<pattern>"),
+        repeatable: false,
+        description: "Command substring or glob pattern to approve",
+    },
+    FlagSchema {
+        flag: "-p",
+        value: Some("<pattern>"),
+        repeatable: false,
+        description: "Path substring or glob pattern to approve",
+    },
+    FlagSchema {
+        flag: "-t",
+        value: Some("<secs>"),
+        repeatable: false,
+        description: "Time-to-live in seconds (default 300, max 86400)",
+    },
+    FlagSchema {
+        flag: "-u",
+        value: Some("<count>"),
+        repeatable: false,
+        description: "Maximum hook uses before expiry (default 1; 0 = unlimited until TTL)",
+    },
+    FlagSchema {
+        flag: "-L",
+        value: None,
+        repeatable: false,
+        description: "List active non-expired approvals",
+    },
+    FlagSchema {
+        flag: "-x",
+        value: Some("<id|all>"),
+        repeatable: false,
+        description: "Revoke one approval by ID or `all`",
+    },
+];
+
+static BASELINE_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-o",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Output baseline JSON file (default .lawgiver/baseline.json)",
+    },
+    FlagSchema {
+        flag: "-l",
+        value: Some("<law>"),
+        repeatable: true,
+        description: "Record only the specified law ID(s)",
+    },
+    FlagSchema {
+        flag: "-c",
+        value: Some("<file>"),
+        repeatable: false,
+        description: "Explicit lawgiver.toml config path",
+    },
+    FlagSchema {
+        flag: "-d",
+        value: Some("<dir>"),
+        repeatable: false,
+        description: "Override flat BLAKE3 cache directory",
+    },
+    FlagSchema {
+        flag: "-N",
+        value: None,
+        repeatable: false,
+        description: "Bypass cache reads and writes",
+    },
+    FlagSchema {
+        flag: "-U",
+        value: None,
+        repeatable: false,
+        description: "Disable per-user laws (~/.lawgiver/laws)",
+    },
+    FlagSchema {
+        flag: "-X",
+        value: None,
+        repeatable: false,
+        description: "Trust repository-defined external extractors",
+    },
+    FlagSchema {
+        flag: "-e",
+        value: Some("<glob>"),
+        repeatable: true,
+        description: "Additional path exclude substring or suffix",
+    },
+];
+
+static DIFF_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-r",
+        value: Some("<git-ref>"),
+        repeatable: false,
+        description: "Compare working tree laws against <git-ref> (default HEAD)",
+    },
+    FlagSchema {
+        flag: "-p",
+        value: Some("<dir>"),
+        repeatable: false,
+        description: "Compare working tree laws against baseline repository directory <dir>",
+    },
+];
+
+static SYNC_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-a",
+        value: Some("<agent>"),
+        repeatable: false,
+        description: "Target agent config: copilot, claude, codex, or all (default)",
+    },
+    FlagSchema {
+        flag: "-n",
+        value: None,
+        repeatable: false,
+        description: "Dry run: report target files without writing",
+    },
+];
+
 pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "enforce",
         summary: "Extract facts and evaluate active Datalog laws across repository files",
-        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-N] [-U] [-X] [-e <glob>] [-f json|sarif] [-q] [-z|-Z] [paths...]",
+        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-b <file>] [-N] [-U] [-X] [-e <glob>] [-f json|sarif|github] [-q] [-z|-Z] [paths...]",
         exit_codes: &[
             "0: clean (zero error-severity findings)",
             "1: one or more error-severity findings",
@@ -334,6 +466,38 @@ pub static COMMANDS: &[CommandSchema] = &[
             "2: invalid arguments, parse error, unknown law, or runtime error",
         ],
         flags: TEST_FLAGS,
+    },
+    CommandSchema {
+        name: "approve",
+        summary: "Grant, list, or revoke scoped time-boxed hook approvals (.lawgiver/approvals.json)",
+        usage: "lawgiver approve [-l <law>] [-c <pattern>] [-p <pattern>] [-t <secs>] [-u <count>] | -L | -x <id|all>",
+        exit_codes: &["0: success", "2: invalid arguments or I/O error"],
+        flags: APPROVE_FLAGS,
+    },
+    CommandSchema {
+        name: "baseline",
+        summary: "Snapshot existing findings into a line-independent baseline file for incremental ratcheting",
+        usage: "lawgiver baseline [-o <file>] [-l <law>] [-c <file>] [-d <dir>] [-N] [-U] [-X] [-e <glob>] [paths...]",
+        exit_codes: &["0: baseline written", "2: invalid arguments or runtime/config error"],
+        flags: BASELINE_FLAGS,
+    },
+    CommandSchema {
+        name: "diff",
+        summary: "CI anti-weakening gate: fail if active laws were removed, disabled, downgraded, or unlocked",
+        usage: "lawgiver diff [-r <git-ref>] [-p <base-dir>] [-z|-Z]",
+        exit_codes: &[
+            "0: no law weakening detected",
+            "1: one or more laws were removed, disabled, downgraded, or unlocked",
+            "2: invalid arguments or git/load error",
+        ],
+        flags: DIFF_FLAGS,
+    },
+    CommandSchema {
+        name: "sync",
+        summary: "Generate or merge hook config files for Copilot CLI, Claude Code, and Codex CLI",
+        usage: "lawgiver sync [-a copilot|claude|codex|all] [-n] [-z|-Z]",
+        exit_codes: &["0: success", "2: invalid arguments or I/O error"],
+        flags: SYNC_FLAGS,
     },
     CommandSchema {
         name: "cache",

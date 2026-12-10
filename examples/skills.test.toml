@@ -1,0 +1,158 @@
+# Behavioral tests for examples/skills.dl covering skill & agent-guidance linting.
+
+[[case]]
+name = "valid_frontmatter_flags_unclosed_block"
+law = "skills/valid-frontmatter"
+expect = "fail"
+expect_lines = [1]
+files = { "skills/deploy/SKILL.md" = "---\nname: deploy\ndescription: Deploys service\n# Body without closing delimiter\n" }
+
+[[case]]
+name = "valid_frontmatter_flags_malformed_line"
+law = "skills/valid-frontmatter"
+expect = "fail"
+expect_lines = [3]
+files = { "skills/deploy/SKILL.md" = "---\nname: deploy\nnot a key value line\n---\n# Deploy\n" }
+
+[[case]]
+name = "valid_frontmatter_allows_clean_yaml"
+law = "skills/valid-frontmatter"
+expect = "pass"
+files = { "skills/deploy/SKILL.md" = "---\nname: deploy\ndescription: Deploys service\nglobs:\n  - src/**/*.rs\n---\n# Deploy\n" }
+
+[[case]]
+name = "required_skill_frontmatter_flags_missing_description"
+law = "skills/required-skill-frontmatter"
+expect = "fail"
+expect_lines = [1]
+files = { "skills/deploy/SKILL.md" = "---\nname: deploy\n---\n# Deploy\n" }
+
+[[case]]
+name = "required_skill_frontmatter_ignores_non_skill_markdown"
+law = "skills/required-skill-frontmatter"
+expect = "pass"
+files = { "README.md" = "# Regular documentation without frontmatter\n" }
+
+[[case]]
+name = "valid_skill_name_flags_uppercase_and_dir_mismatch"
+law = "skills/valid-skill-name"
+expect = "fail"
+expect_lines = [2]
+files = { "skills/deploy/SKILL.md" = "---\nname: Deploy_Tool\ndescription: Bad name\n---\n" }
+
+[[case]]
+name = "valid_skill_name_flags_parent_directory_mismatch"
+law = "skills/valid-skill-name"
+expect = "fail"
+expect_lines = [2]
+files = { "skills/deploy/SKILL.md" = "---\nname: release-helper\ndescription: Wrong dir\n---\n" }
+
+[[case]]
+name = "valid_skill_name_allows_matching_kebab_case"
+law = "skills/valid-skill-name"
+expect = "pass"
+files = { "skills/deploy-app/SKILL.md" = "---\nname: deploy-app\ndescription: Valid skill\n---\n" }
+
+[[case]]
+name = "no_broken_links_flags_missing_relative_and_at_include"
+law = "skills/no-broken-links"
+expect = "fail"
+expect_lines = [2, 3]
+files = { "docs/guide.md" = "# Guide\nSee [missing](./nope.md) for details.\nAlso @docs/gone.md\n", "docs/live.md" = "# Live\n" }
+
+[[case]]
+name = "no_broken_links_allows_live_targets_and_external_urls"
+law = "skills/no-broken-links"
+expect = "pass"
+files = { "docs/guide.md" = "# Guide\nSee [live](./live.md#intro) and [web](https://example.com) and [anchor](#guide).\nInclude @docs/live.md\n", "docs/live.md" = "# Live\n" }
+
+[[case]]
+name = "no_dead_globs_flags_unmatched_pattern"
+law = "skills/no-dead-globs"
+expect = "fail"
+expect_lines = [4]
+files = { "CLAUDE.md" = "---\nglobs:\n  - src/**/*.rs\n  - legacy/**/*.py\n---\n# Guidance\n", "src/main.rs" = "fn main() {}\n" }
+
+[[case]]
+name = "no_dead_globs_allows_matched_patterns"
+law = "skills/no-dead-globs"
+expect = "pass"
+files = { "CLAUDE.md" = "---\napplyTo: \"src/**/*.{rs,ts}\"\n---\n# Guidance\n", "src/lib.rs" = "pub fn ok() {}\n" }
+
+[[case]]
+name = "no_stale_doc_paths_flags_missing_file_reference"
+law = "skills/no-stale-doc-paths"
+expect = "fail"
+expect_lines = [2]
+files = { "AGENTS.md" = "# Repo Map\nEdit `src/deleted.rs` and `src/live.rs`.\n", "src/live.rs" = "pub fn live() {}\n" }
+
+[[case]]
+name = "no_stale_doc_paths_allows_existing_file_references"
+law = "skills/no-stale-doc-paths"
+expect = "pass"
+files = { "AGENTS.md" = "# Repo Map\nEdit `src/live.rs` and `docs/guide.md`.\n", "src/live.rs" = "pub fn live() {}\n", "docs/guide.md" = "# Guide\n" }
+
+[[case]]
+name = "no_stale_npm_scripts_flags_undefined_script"
+law = "skills/no-stale-npm-scripts"
+expect = "fail"
+expect_lines = [2]
+files = { "AGENTS.md" = "# Commands\nRun `npm run lint` before pushing.\n", "package.json" = "{\"scripts\":{\"test\":\"vitest\"}}\n" }
+
+[[case]]
+name = "no_stale_npm_scripts_allows_defined_script"
+law = "skills/no-stale-npm-scripts"
+expect = "pass"
+files = { "AGENTS.md" = "# Commands\nRun `npm run test` before pushing.\n", "package.json" = "{\"scripts\":{\"test\":\"vitest\"}}\n" }
+
+[[case]]
+name = "no_lockfile_contradiction_flags_npm_in_pnpm_repo"
+law = "skills/no-lockfile-contradiction"
+expect = "fail"
+expect_lines = [2]
+files = { "CLAUDE.md" = "# Setup\nRun `npm install` to restore packages.\n", "pnpm-lock.yaml" = "lockfileVersion: '9.0'\n" }
+
+[[case]]
+name = "no_lockfile_contradiction_allows_pnpm_in_pnpm_repo"
+law = "skills/no-lockfile-contradiction"
+expect = "pass"
+files = { "CLAUDE.md" = "# Setup\nRun `pnpm install` to restore packages.\n", "pnpm-lock.yaml" = "lockfileVersion: '9.0'\n" }
+
+[[case]]
+name = "no_duplicate_guidance_paragraphs_flags_repeated_block"
+law = "skills/no-duplicate-guidance-paragraphs"
+expect = "fail"
+expect_lines = [2]
+files = { "AGENTS.md" = "# Rules\nAlways run the full integration suite before opening any pull request in this repo.\n", "CLAUDE.md" = "# Rules\nAlways run the full integration suite before opening any pull request in this repo.\n" }
+
+[[case]]
+name = "no_duplicate_guidance_paragraphs_allows_distinct_guidance"
+law = "skills/no-duplicate-guidance-paragraphs"
+expect = "pass"
+files = { "AGENTS.md" = "# Rules\nRun cargo test for Rust crates before merging.\n", "CLAUDE.md" = "# Rules\nRun pnpm test for frontend bundles before merging.\n" }
+
+[[case]]
+name = "no_indented_code_fences_flags_four_space_fence"
+law = "skills/no-indented-code-fences"
+expect = "fail"
+expect_lines = [3]
+files = { "CLAUDE.md" = "# Commands\n- Step 1:\n    ```bash\n    cargo test\n    ```\n" }
+
+[[case]]
+name = "no_indented_code_fences_allows_top_level_and_two_space_fences"
+law = "skills/no-indented-code-fences"
+expect = "pass"
+files = { "CLAUDE.md" = "# Commands\n```bash\ncargo test\n```\n" }
+
+[[case]]
+name = "no_unchecked_normative_claims_flags_must_in_rules_section"
+law = "skills/no-unchecked-normative-claims"
+expect = "fail"
+expect_lines = [2]
+files = { "CLAUDE.md" = "# Architecture\nEvery handler must validate auth tokens before reading state.\n" }
+
+[[case]]
+name = "no_unchecked_normative_claims_allows_normative_wording_in_advice_section"
+law = "skills/no-unchecked-normative-claims"
+expect = "pass"
+files = { "CLAUDE.md" = "# Advice\nPrefer small commits and always write clear commit titles.\n" }

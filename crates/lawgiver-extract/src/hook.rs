@@ -3,11 +3,13 @@ use std::path::Path;
 
 use lawgiver_core::facts::{
     FactDatabase, RawFact, RawValue, RelationDomain, REL_HOOK_ARG, REL_HOOK_COMMAND,
-    REL_HOOK_EVENT, REL_HOOK_PATH, REL_HOOK_TARGET_DIR,
+    REL_HOOK_EVENT, REL_HOOK_PATH, REL_HOOK_TARGET_DIR, REL_SESSION_EDITED, REL_SESSION_TEST_RUN,
+    REL_SHELL_ARG, REL_SHELL_CMD, REL_SHELL_IO, REL_SHELL_OPAQUE,
 };
 use lawgiver_core::CoreError;
 use serde_json::Value;
 
+use crate::shell::extract_shell_facts;
 use crate::ExtractorInfo;
 
 pub const HOOK_EXTRACTOR_ID: &str = "hook-copilot";
@@ -17,7 +19,7 @@ pub fn hook_extractor_info() -> ExtractorInfo {
         id: HOOK_EXTRACTOR_ID.into(),
         domain: RelationDomain::Hook,
         language: "hook".into(),
-        version: "3".into(),
+        version: "5".into(),
         extensions: Vec::new(),
         emits: vec![
             REL_HOOK_EVENT.into(),
@@ -25,6 +27,12 @@ pub fn hook_extractor_info() -> ExtractorInfo {
             REL_HOOK_PATH.into(),
             REL_HOOK_ARG.into(),
             REL_HOOK_TARGET_DIR.into(),
+            REL_SHELL_CMD.into(),
+            REL_SHELL_ARG.into(),
+            REL_SHELL_IO.into(),
+            REL_SHELL_OPAQUE.into(),
+            REL_SESSION_EDITED.into(),
+            REL_SESSION_TEST_RUN.into(),
         ],
         external: false,
     }
@@ -156,12 +164,28 @@ pub fn extract_hook_payload_with_base(
     Ok(db)
 }
 
+fn normalize_event_name(raw: &str) -> String {
+    match raw.trim() {
+        "preToolUse" | "pre_tool_use" | "PreToolUse" => "PreToolUse".into(),
+        "postToolUse" | "post_tool_use" | "PostToolUse" => "PostToolUse".into(),
+        "postToolUseFailure" | "post_tool_use_failure" | "PostToolUseFailure" => {
+            "PostToolUseFailure".into()
+        }
+        "permissionRequest" | "permission_request" | "PermissionRequest" => {
+            "PermissionRequest".into()
+        }
+        "sessionStart" | "session_start" | "SessionStart" => "SessionStart".into(),
+        "agentStop" | "agent_stop" | "stop" | "Stop" => "Stop".into(),
+        other => other.to_owned(),
+    }
+}
+
 fn resolve_event_name(parsed: &Value, event_override: Option<&str>) -> String {
     if let Some(ev) = event_override {
-        return ev.to_owned();
+        return normalize_event_name(ev);
     }
     if let Some(ev) = first_str(parsed, &["hook_event_name", "hookEventName", "event"]) {
-        return ev;
+        return normalize_event_name(&ev);
     }
     let has_tool = first_str(parsed, &["tool_name", "toolName"]).is_some();
     if !has_tool
@@ -189,6 +213,54 @@ fn extract_single_tool_call(
         REL_HOOK_EVENT,
         vec![RawValue::str(event_name), RawValue::str(&tool_name)],
     ));
+
+    let session_id = first_str(
+        node,
+        &["session_id", "sessionId", "conversation_id", "conversationId"],
+    )
+    .unwrap_or_else(|| "default".into());
+    if let Some(arr) = node
+        .get("session_edited")
+        .or_else(|| node.get("sessionEdited"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(path) = item.as_str() {
+                db.insert_raw(&RawFact::new(
+                    REL_SESSION_EDITED,
+                    vec![
+                        RawValue::str(&session_id),
+                        RawValue::str(path.replace('\\', "/")),
+                    ],
+                ));
+            }
+        }
+    }
+    if let Some(arr) = node
+        .get("session_test_run")
+        .or_else(|| node.get("sessionTestRun"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                let cmd = obj
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let status = obj.get("status").and_then(Value::as_str).unwrap_or("ok");
+                if !cmd.is_empty() {
+                    db.insert_raw(&RawFact::new(
+                        REL_SESSION_TEST_RUN,
+                        vec![
+                            RawValue::str(&session_id),
+                            RawValue::str(cmd),
+                            RawValue::str(status),
+                        ],
+                    ));
+                }
+            }
+        }
+    }
 
     let raw_input = node
         .get("tool_input")
@@ -227,6 +299,7 @@ fn extract_single_tool_call(
             REL_HOOK_COMMAND,
             vec![RawValue::str(&tool_name), RawValue::str(c)],
         ));
+        extract_shell_facts(&tool_name, c, db);
     }
 
     for key in ["path", "file_path", "filePath", "target"] {

@@ -8,18 +8,18 @@ Lawgiver compiles into one standalone binary organized as a five-crate Cargo wor
 |---|---|
 | `lawgiver-core` | Canonical relation names, string interning, `Extractor` trait, Tarjan SCC import graph, and `FlatCache` with `repo.json` backlinks |
 | `lawgiver-datalog` | Recursive-descent `.dl` parser, alpha-renamed semantic AST BLAKE3 hasher, and stratified semi-naive Datalog evaluator |
-| `lawgiver-extract` | `ExtractorRegistry`, `rayon` parallel runner, native Rust (`syn`), TS/JS/JSX (`oxc_parser`), Tree-sitter (`C`, `C++`, `C#`, `Scala`), text, JSON, hook JSON, and external process extractors |
+| `lawgiver-extract` | `ExtractorRegistry`, `rayon` parallel runner, native Rust (`syn`), TS/JS/JSX (`oxc_parser`), Tree-sitter (`C`, `C++`, `C#`, `Scala`), Markdown/text (`md_*`), JSON, hook JSON + bypass-resistant shell lexer (`shell.rs`), demand-gated git diff facts, and external process extractors |
 | `lawgiver-laws` | `lawgiver.toml` loader, layered personal and repository `.dl` loading, `@locked` protection, and three-level deduplication |
-| `lawgiver-cli` | Single-letter argument parser, `-z`/`-Z` performance trace collector, JSON/SARIF output, `*.test.toml` unit/precision runner, and command dispatch |
+| `lawgiver-cli` | Single-letter argument parser, `-z`/`-Z` performance trace collector, JSON/SARIF/GitHub output, `*.test.toml` unit/precision runner, session state/shadow store (`session.rs`), rollout commands (`approve`, `baseline`, `diff`, `sync`), and `doctor` conflict checks (`W110`) |
 
 ## Execution Pipeline
 
 `lawgiver enforce` runs in four stages:
 
 1. **Load laws (`load_laws`).** Loads personal laws from `~/.lawgiver/laws/*.dl` and repository laws from `.lawgiver/laws/*.dl`. Applies `lawgiver.toml` overrides while enforcing `@locked true` laws, then collapses duplicates by law ID and canonical AST hash. No laws are enabled unless present in those directories.
-2. **Extract facts and build graph (`extract_and_graph`).** Walks target paths, matches files to extractors, checks the flat BLAKE3 cache, parses cache misses in parallel with `rayon`, merges `FileFacts` into one `FactDatabase`, and computes `import_cycle` and `scc` relations with Tarjan strongly connected components.
+2. **Extract facts and build graph (`extract_and_graph`).** Walks target paths, matches files to extractors needed by active laws, checks the flat BLAKE3 cache, parses cache misses in parallel with `rayon`, merges `FileFacts` into one `FactDatabase`, computes `import_cycle` and `scc` relations with Tarjan strongly connected components, and extracts `git_changed_file`/`git_changed_line` only when demanded by an active law.
 3. **Evaluate laws (`evaluate_laws`).** Evaluates each active `LawProgram` in parallel against the read-only `FactDatabase`. Each worker thread uses a `LocalInterner` overlay so ground string constants do not mutate shared state.
-4. **Deduplicate findings (`dedup_findings`).** Collapses duplicate `(file, line, column, symbol)` findings from the same law or with identical messages while keeping the highest severity, sorts results by file, line, column, severity, and law ID, and exits with code `0` (clean), `1` (error findings), or `2` (invalid arguments or runtime error).
+4. **Deduplicate findings (`dedup_findings`).** Collapses duplicate `(file, line, column, symbol)` findings from the same law or with identical messages while keeping the highest severity, applies optional `-b <baseline>` line-independent ratcheting, sorts results by file, line, column, severity, and law ID, and exits with code `0` (clean or shadow/warning-only), `1` (error findings), or `2` (invalid arguments or runtime error).
 
 ## Flat Binary Cache and Backlink Cleanup
 

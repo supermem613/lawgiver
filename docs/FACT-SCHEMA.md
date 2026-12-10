@@ -61,6 +61,8 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `repo_file(RelPath)` | `str` | `primitive` | `engine` | Normalized `/` relative path for every live non-ignored file in the workspace |
 | `import_cycle(FileA, FileB)` | `str, str` | `primitive` | `engine` | Computed by Tarjan SCC when two files participate in a dependency cycle |
 | `scc(File, ComponentId)` | `str, int` | `primitive` | `engine` | Strongly connected component assignment for `import` edges |
+| `git_changed_file(File, Status)` | `str, str` | `primitive` | `engine` | Working-tree modified or untracked file from `git status --porcelain` (`A`, `M`, `D`, `R`, `?`) |
+| `git_changed_line(File, Line)` | `str, int` | `primitive` | `engine` | 1-based added or modified line number from `git diff -U0 HEAD` |
 
 ## Cross-Language Code Relations
 
@@ -89,11 +91,24 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | Relation | Domain | Columns | Kind | Supported By | Description |
 |---|---|---|---|---|---|
 | `text_line(File, Line, Kind, Text)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Neutral `heading` or `prose` line outside code fences with inline code stripped |
+| `md_frontmatter(File, Line, Key, Value)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Parsed YAML frontmatter key/value pair from a Markdown document (one row per list item) |
+| `md_frontmatter_error(File, Line, Error)` | `text` | `str, int, str` | `primitive` | `text-markdown` | YAML frontmatter syntax error or unclosed delimiter in a Markdown document |
+| `md_link(File, Line, Label, Target, ResolvedPath)` | `text` | `str, int, str, str, str` | `primitive` | `text-markdown` | Local Markdown link or `@path` include with normalized repo-relative target path |
+| `md_code_span(File, Line, Text)` | `text` | `str, int, str` | `primitive` | `text-markdown` | Inline backtick code span extracted from Markdown prose |
+| `md_fence(File, Line, Indent, Lang, Content)` | `text` | `str, int, int, str, str` | `primitive` | `text-markdown` | Fenced code block with leading space count, info language tag, and raw content |
+| `md_section(File, Line, Heading)` | `text` | `str, int, str` | `primitive` | `text-markdown` | Active ATX heading context for a non-empty Markdown body line |
+| `md_paragraph(File, Line, Hash, Text)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Normalized contiguous prose paragraph with a deterministic content hash |
 | `hook_event(EventName, ToolName)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Copilot CLI hook event name and target tool |
 | `hook_command(ToolName, Command)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Shell or process command string inside a hook payload |
 | `hook_path(ToolName, Path)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Normalized file path targeted by a hook payload |
 | `hook_arg(ToolName, Key, Value)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Flattened `tool_input` key/value argument |
 | `hook_target_dir(ToolName, Dir)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Resolved target directory derived from tool `cwd`, `workingDirectory`, `possiblePaths`, or shell `cd`/`-C` segments |
+| `shell_cmd(ToolName, SegmentIdx, Binary, Subcommand, Depth)` | `hook` | `str, int, str, str, int` | `primitive` | `hook-copilot` | Parsed shell command segment with normalized binary basename, first subcommand, and nesting depth |
+| `shell_arg(ToolName, SegmentIdx, Index, Value)` | `hook` | `str, int, int, str` | `primitive` | `hook-copilot` | Unquoted argument or normalized short flag belonging to a parsed shell command segment |
+| `shell_io(ToolName, SegmentIdx, Kind, Target)` | `hook` | `str, int, str, str` | `primitive` | `hook-copilot` | Shell pipeline sink or file redirection (`pipe`, `write`, `append`, `read`, `heredoc`) for a command segment |
+| `shell_opaque(ToolName, Reason, Snippet)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Unresolvable or dynamic shell construct (`dynamic_binary`, `eval`, `encoded_shell_pipe`, `unclosed_quote`, `depth_limit`) |
+| `session_edited(SessionId, File)` | `hook` | `str, str` | `primitive` | `hook-copilot` | File path modified during the active agent hook session |
+| `session_test_run(SessionId, Command, Status)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Completed shell command recorded during the active hook session (`ok` or `fail`) |
 
 ## Language-Specific Relations
 

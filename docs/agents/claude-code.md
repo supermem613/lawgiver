@@ -13,7 +13,7 @@ Lawgiver integrates directly with Claude Code command hooks through `lawgiver ho
    New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
    Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
    ```
-3. Wire `lawgiver hook -f claude` into `~/.claude/settings.json` (global) or `.claude/settings.json` (project):
+3. Run `lawgiver sync -a claude` to merge Lawgiver hooks into `.claude/settings.json` while preserving existing keys, or wire `lawgiver hook -f claude` manually into `~/.claude/settings.json` (global) or `.claude/settings.json` (project):
 
 ```json
 {
@@ -46,11 +46,12 @@ Lawgiver integrates directly with Claude Code command hooks through `lawgiver ho
 
 ## Supported Capabilities and Host Protocol
 
-`lawgiver-extract` natively parses Claude Code hook payloads (`hook_event_name`, `tool_name`, `tool_input`, `cwd`) into the same five hook relations (`hook_event`, `hook_command`, `hook_path`, `hook_arg`, `hook_target_dir`) used by Copilot CLI and Codex CLI.
+`lawgiver-extract` natively parses Claude Code hook payloads (`hook_event_name`, `tool_name`, `tool_input`, `cwd`) into the same eleven hook, shell lexer, and session relations (`hook_*`, `shell_*`, `session_edited`, `session_test_run`) used by Copilot CLI and Codex CLI.
 
 In `-f claude` mode, `lawgiver hook` exits `0` and emits the exact `hookSpecificOutput` JSON contract Claude Code expects:
 
-- **`PreToolUse` allow**: `{}` (empty JSON object). Lawgiver intentionally does **not** emit `"permissionDecision": "allow"` so normal operator confirmation prompts are never bypassed.
+- **`PreToolUse` allow / warn**: `{}` on clean allow (never bypassing normal operator confirmation prompts), or `additionalContext` without denial for `@decision warn`.
+- **`PreToolUse` ask**: `hookSpecificOutput` with `"permissionDecision": "ask"` when a law sets `@decision ask`.
 - **`PreToolUse` deny**:
   ```json
   {
@@ -75,6 +76,8 @@ In `-f claude` mode, `lawgiver hook` exits `0` and emits the exact `hookSpecific
     }
   }
   ```
+- **`Stop` allow / block**: `{}` on allow, or `{"decision":"block","reason":"..."}` when a Stop law fires (for example `hooks/require-tests-before-stop` after `PostToolUse` recorded edited files without a passing test run).
+- **Shadow mode, scoped approvals, and repeat-deny escalation**: `@severity shadow` logs to `.lawgiver/shadow.jsonl` without blocking, `lawgiver approve` grants time-boxed single-use or multi-use overrides, and three or more consecutive denials for the same `(session_id, law_id)` append stop-retrying guidance.
 - **Fail-closed safety**: If a `.dl` file has a syntax error or fails to load, `-f claude` emits a `deny` `hookSpecificOutput` decision with exit code `0` instead of silently allowing the tool call.
 
 ## Writing Shared Laws for Claude Code
@@ -112,4 +115,4 @@ lawgiver test examples/hooks.test.toml
 ```
 
 - **Personal locks**: Set `@locked true` on laws in `~/.lawgiver/laws/` so project `.lawgiver/laws/` files cannot disable them.
-- **Examples**: See [`examples/hooks.dl`](../../examples/hooks.dl) and [`examples/hooks.test.toml`](../../examples/hooks.test.toml) for 7 starter laws and 23 unit and false-positive test cases.
+- **Examples**: See [`examples/hooks.dl`](../../examples/hooks.dl) and [`examples/hooks.test.toml`](../../examples/hooks.test.toml) for 10 starter laws and 31 unit, adversarial shell bypass, and Stop lifecycle test cases.

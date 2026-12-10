@@ -1,0 +1,222 @@
+// Starter skill and agent-guidance linting laws (`CLAUDE.md`, `AGENTS.md`, `SKILL.md`).
+// Copy into `.lawgiver/laws/` and customize for your repository.
+
+@law skills/valid-frontmatter
+@severity error
+@message "YAML frontmatter in a Markdown or skill file has a syntax error or unclosed delimiter."
+@fix "Fix the YAML frontmatter block between leading and closing `---` lines."
+@lang text
+
+violation(File, Line, 1, Error) :-
+    md_frontmatter_error(File, Line, Error).
+
+@law skills/required-skill-frontmatter
+@severity error
+@message "SKILL.md files must declare both `name` and `description` in YAML frontmatter."
+@fix "Add valid `name:` and `description:` keys inside the leading YAML frontmatter block."
+@lang text
+
+has_skill_name(File) :-
+    md_frontmatter(File, _, "name", Val),
+    !matches(Val, "^\\s*$").
+
+has_skill_desc(File) :-
+    md_frontmatter(File, _, "description", Val),
+    !matches(Val, "^\\s*$").
+
+violation(File, 1, 1, "missing name") :-
+    file(File, "text"),
+    matches(File, "(^|/)SKILL\\.md$"),
+    !has_skill_name(File).
+
+violation(File, 1, 1, "missing description") :-
+    file(File, "text"),
+    matches(File, "(^|/)SKILL\\.md$"),
+    !has_skill_desc(File).
+
+@law skills/valid-skill-name
+@severity error
+@message "Skill `name` must use lowercase kebab-case (<= 64 chars) and match its parent `skills/<name>/SKILL.md` directory."
+@fix "Rename the frontmatter `name` or skill directory so they match in lowercase kebab-case."
+@lang text
+
+violation(File, Line, 1, Name) :-
+    md_frontmatter(File, Line, "name", Name),
+    matches(File, "(^|/)SKILL\\.md$"),
+    !matches(Name, "^[a-z0-9]+(-[a-z0-9]+)*$").
+
+violation(File, Line, 1, Name) :-
+    md_frontmatter(File, Line, "name", Name),
+    matches(File, "(^|/)SKILL\\.md$"),
+    matches(Name, "^.{65,}$").
+
+violation(File, Line, 1, Name) :-
+    md_frontmatter(File, Line, "name", Name),
+    matches(File, "(^|/)skills/[^/]+/SKILL\\.md$"),
+    !contains(File, Name).
+
+@law skills/no-broken-links
+@severity error
+@message "Local Markdown link or `@path` include points to a missing repository file."
+@fix "Fix the relative target path or remove the stale link."
+@lang text
+
+violation(File, Line, 1, Target) :-
+    md_link(File, Line, _, Target, Resolved),
+    !repo_file(Resolved).
+
+@law skills/no-dead-globs
+@severity warning
+@message "Frontmatter `globs`, `paths`, or `applyTo` pattern matches zero files in the repository."
+@fix "Update the glob pattern to match live repository files or remove the dead entry."
+@lang text
+
+glob_key("globs").
+glob_key("paths").
+glob_key("applyTo").
+
+glob_has_match(Pattern) :-
+    md_frontmatter(_, _, Key, Pattern),
+    glob_key(Key),
+    repo_file(Path),
+    glob_match(Path, Pattern).
+
+violation(File, Line, 1, Pattern) :-
+    md_frontmatter(File, Line, Key, Pattern),
+    glob_key(Key),
+    !glob_has_match(Pattern).
+
+@law skills/no-stale-doc-paths
+@severity warning
+@message "Backticked repository path in guidance file does not exist on disk."
+@fix "Update the file path reference to match the current repository layout."
+@lang text
+
+guidance_file(File) :-
+    file(File, "text"),
+    matches(File, "(^|/)(CLAUDE|AGENTS|SKILL)\\.md$|\\.github/copilot-instructions\\.md$").
+
+violation(File, Line, 1, Span) :-
+    guidance_file(File),
+    md_code_span(File, Line, Span),
+    matches(Span, "^(src|crates|docs|scripts|examples)/[A-Za-z0-9._/-]+\\.[A-Za-z0-9]+$"),
+    !repo_file(Span).
+
+@law skills/no-stale-npm-scripts
+@severity warning
+@message "Guidance references an npm/pnpm/yarn script that is missing from package.json."
+@fix "Update the script name in guidance or add the script to package.json."
+@lang any
+
+guidance_file(File) :-
+    file(File, "text"),
+    matches(File, "(^|/)(CLAUDE|AGENTS|SKILL)\\.md$|\\.github/copilot-instructions\\.md$").
+
+has_pkg_script(KeyPath) :-
+    json_value("package.json", KeyPath, _),
+    starts_with(KeyPath, "scripts.").
+
+defined_script_cmd(Span) :-
+    md_code_span(_, _, Span),
+    has_pkg_script(KeyPath),
+    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9:_-]+$"),
+    ends_with(KeyPath, ".test"),
+    ends_with(Span, " test").
+
+defined_script_cmd(Span) :-
+    md_code_span(_, _, Span),
+    has_pkg_script(KeyPath),
+    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9:_-]+$"),
+    ends_with(KeyPath, ".build"),
+    ends_with(Span, " build").
+
+defined_script_cmd(Span) :-
+    md_code_span(_, _, Span),
+    has_pkg_script(KeyPath),
+    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9:_-]+$"),
+    ends_with(KeyPath, ".lint"),
+    ends_with(Span, " lint").
+
+defined_script_cmd(Span) :-
+    md_code_span(_, _, Span),
+    has_pkg_script(KeyPath),
+    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9:_-]+$"),
+    ends_with(KeyPath, ".dev"),
+    ends_with(Span, " dev").
+
+violation(File, Line, 1, Span) :-
+    guidance_file(File),
+    repo_file("package.json"),
+    md_code_span(File, Line, Span),
+    matches(Span, "^(npm|pnpm|yarn|bun) run (test|build|lint|dev)$"),
+    !defined_script_cmd(Span).
+
+@law skills/no-lockfile-contradiction
+@severity warning
+@message "Guidance instructs using npm or yarn in a repository locked to pnpm."
+@fix "Update the guidance command to use pnpm."
+@lang text
+
+guidance_file(File) :-
+    file(File, "text"),
+    matches(File, "(^|/)(CLAUDE|AGENTS|SKILL)\\.md$|\\.github/copilot-instructions\\.md$").
+
+violation(File, Line, 1, Span) :-
+    guidance_file(File),
+    repo_file("pnpm-lock.yaml"),
+    md_code_span(File, Line, Span),
+    matches(Span, "^(npm|yarn) (install|add|run|test)\\b").
+
+@law skills/no-duplicate-guidance-paragraphs
+@severity warning
+@message "Identical instruction paragraph is duplicated across guidance files."
+@fix "Keep one canonical copy and link to it from the other guidance file."
+@lang text
+
+guidance_file(File) :-
+    file(File, "text"),
+    matches(File, "(^|/)(CLAUDE|AGENTS|SKILL)\\.md$|\\.github/copilot-instructions\\.md$").
+
+violation(FileA, LineA, 1, Hash) :-
+    guidance_file(FileA),
+    guidance_file(FileB),
+    FileA < FileB,
+    md_paragraph(FileA, LineA, Hash, Text),
+    md_paragraph(FileB, _, Hash, _),
+    matches(Text, ".{40,}").
+
+@law skills/no-indented-code-fences
+@severity error
+@message "Code fence indented by 4+ spaces can be parsed as an indented code block instead of a fenced block."
+@fix "Remove leading 4-space indentation from the code fence."
+@lang text
+
+guidance_file(File) :-
+    file(File, "text"),
+    matches(File, "(^|/)(CLAUDE|AGENTS|SKILL)\\.md$|\\.github/copilot-instructions\\.md$").
+
+violation(File, Line, 1, Lang) :-
+    guidance_file(File),
+    md_fence(File, Line, Indent, Lang, _),
+    Indent >= 4.
+
+@law skills/no-unchecked-normative-claims
+@severity warning
+@message "Guidance contains a normative claim (`must`/`never`/`always`) outside an Advice/Notes section."
+@fix "Back enforceable rules with a deterministic .dl law or move soft guidance under a Notes/Advice heading."
+@lang text
+
+guidance_file(File) :-
+    file(File, "text"),
+    matches(File, "(^|/)(CLAUDE|AGENTS|SKILL)\\.md$|\\.github/copilot-instructions\\.md$").
+
+advice_heading(Heading) :-
+    md_section(_, _, Heading),
+    matches(Heading, "(?i)^(advice|notes|preferences|style|guidelines)$").
+
+violation(File, Line, 1, Text) :-
+    guidance_file(File),
+    text_line(File, Line, "prose", Text),
+    md_section(File, Line, Heading),
+    !advice_heading(Heading),
+    matches(Text, "(?i)\\b(must|never|always|do not)\\b").

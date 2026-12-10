@@ -28,6 +28,7 @@ impl Default for GlobalOpts {
 pub enum OutputFormat {
     Json,
     Sarif,
+    Github,
 }
 
 #[derive(Debug, Clone)]
@@ -36,12 +37,57 @@ pub struct EnforceOpts {
     pub laws: Vec<String>,
     pub config: Option<String>,
     pub cache_dir: Option<String>,
+    pub baseline: Option<String>,
     pub no_cache: bool,
     pub no_user_laws: bool,
     pub allow_repo_extractors: bool,
     pub excludes: Vec<String>,
     pub format: OutputFormat,
     pub quiet: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApproveOpts {
+    pub law: Option<String>,
+    pub command: Option<String>,
+    pub path: Option<String>,
+    pub ttl_secs: u64,
+    pub uses: u32,
+    pub list: bool,
+    pub revoke: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BaselineOpts {
+    pub paths: Vec<String>,
+    pub laws: Vec<String>,
+    pub config: Option<String>,
+    pub cache_dir: Option<String>,
+    pub output: Option<String>,
+    pub no_cache: bool,
+    pub no_user_laws: bool,
+    pub allow_repo_extractors: bool,
+    pub excludes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffOpts {
+    pub base_ref: Option<String>,
+    pub base_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncAgent {
+    Copilot,
+    Claude,
+    Codex,
+    All,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncOpts {
+    pub agent: SyncAgent,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +157,10 @@ pub enum CommandSpec {
     Hook(HookOpts),
     Laws(LawsOpts),
     Test(TestOpts),
+    Approve(ApproveOpts),
+    Baseline(BaselineOpts),
+    Diff(DiffOpts),
+    Sync(SyncOpts),
     Cache(CacheOpts),
     Clean(CleanOpts),
     Doctor(DoctorOpts),
@@ -278,6 +328,10 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
         "hook" => parse_hook(rest, &mut global)?,
         "laws" => parse_laws_cmd(rest, &mut global)?,
         "test" => parse_test(rest, &mut global)?,
+        "approve" => parse_approve(rest, &mut global)?,
+        "baseline" => parse_baseline(rest, &mut global)?,
+        "diff" => parse_diff(rest, &mut global)?,
+        "sync" => parse_sync(rest, &mut global)?,
         "cache" => parse_cache(rest, &mut global)?,
         "clean" => parse_clean(rest, &mut global)?,
         "doctor" => parse_doctor(rest, &mut global)?,
@@ -288,7 +342,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
                 command: Some(unknown.to_owned()),
                 message: format!("Unknown command `{unknown}`."),
                 hint: Some(
-                    "Valid commands: enforce, hook, laws, test, cache, clean, doctor, schema, help."
+                    "Valid commands: enforce, hook, laws, test, approve, baseline, diff, sync, cache, clean, doctor, schema, help."
                         .into(),
                 ),
                 schema: Some("lawgiver schema".into()),
@@ -305,6 +359,7 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
         laws: Vec::new(),
         config: None,
         cache_dir: None,
+        baseline: None,
         no_cache: false,
         no_user_laws: false,
         allow_repo_extractors: false,
@@ -337,6 +392,7 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
             }
             "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("enforce"))?),
             "-d" => opts.cache_dir = Some(take_value(args, &mut i, "-d", Some("enforce"))?),
+            "-b" => opts.baseline = Some(take_value(args, &mut i, "-b", Some("enforce"))?),
             "-N" => opts.no_cache = true,
             "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,
@@ -347,12 +403,13 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
                 opts.format = match fmt.as_str() {
                     "json" => OutputFormat::Json,
                     "sarif" => OutputFormat::Sarif,
+                    "github" => OutputFormat::Github,
                     other => {
                         return Err(MatrixError {
                             code: "invalid_args".into(),
                             command: Some("enforce".into()),
                             message: format!("Unsupported format `{other}` for `-f`."),
-                            hint: Some("Valid formats: json, sarif.".into()),
+                            hint: Some("Valid formats: json, sarif, github.".into()),
                             schema: Some("lawgiver schema enforce".into()),
                         });
                     }
@@ -670,6 +727,202 @@ fn parse_schema(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec,
     }
 
     Ok(CommandSpec::Schema(opts))
+}
+
+fn parse_approve(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+    let mut opts = ApproveOpts {
+        law: None,
+        command: None,
+        path: None,
+        ttl_secs: crate::commands::approve::DEFAULT_APPROVAL_TTL_SECS,
+        uses: 1,
+        list: false,
+        revoke: None,
+    };
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-z" => global.perf = PerfMode::Summary,
+            "-Z" => global.perf = PerfMode::Verbose,
+            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("approve"))?),
+            "-l" => opts.law = Some(take_value(args, &mut i, "-l", Some("approve"))?),
+            "-c" => opts.command = Some(take_value(args, &mut i, "-c", Some("approve"))?),
+            "-p" => opts.path = Some(take_value(args, &mut i, "-p", Some("approve"))?),
+            "-t" => {
+                let raw = take_value(args, &mut i, "-t", Some("approve"))?;
+                opts.ttl_secs = raw.parse::<u64>().map_err(|_| MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("approve".into()),
+                    message: format!("Invalid TTL seconds `{raw}` for `-t`."),
+                    hint: Some("Pass a positive integer number of seconds, e.g. `-t 300`.".into()),
+                    schema: Some("lawgiver schema approve".into()),
+                })?;
+            }
+            "-u" => {
+                let raw = take_value(args, &mut i, "-u", Some("approve"))?;
+                opts.uses = raw.parse::<u32>().map_err(|_| MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("approve".into()),
+                    message: format!("Invalid use count `{raw}` for `-u`."),
+                    hint: Some("Pass a non-negative integer (`0` = unlimited until TTL).".into()),
+                    schema: Some("lawgiver schema approve".into()),
+                })?;
+            }
+            "-L" => opts.list = true,
+            "-x" => opts.revoke = Some(take_value(args, &mut i, "-x", Some("approve"))?),
+            other => {
+                return Err(MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("approve".into()),
+                    message: format!("Unknown argument `{other}` for `approve`."),
+                    hint: Some("Run `lawgiver schema approve` to inspect valid flags.".into()),
+                    schema: Some("lawgiver schema approve".into()),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CommandSpec::Approve(opts))
+}
+
+fn parse_baseline(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+    let mut opts = BaselineOpts {
+        paths: Vec::new(),
+        laws: Vec::new(),
+        config: None,
+        cache_dir: None,
+        output: None,
+        no_cache: false,
+        no_user_laws: false,
+        allow_repo_extractors: false,
+        excludes: Vec::new(),
+    };
+
+    let mut i = 0usize;
+    let mut positional_only = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if positional_only || !arg.starts_with('-') {
+            opts.paths.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "-z" => global.perf = PerfMode::Summary,
+            "-Z" => global.perf = PerfMode::Verbose,
+            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("baseline"))?),
+            "-l" => {
+                let v = take_value(args, &mut i, "-l", Some("baseline"))?;
+                push_csv(&mut opts.laws, &v);
+            }
+            "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("baseline"))?),
+            "-d" => opts.cache_dir = Some(take_value(args, &mut i, "-d", Some("baseline"))?),
+            "-o" => opts.output = Some(take_value(args, &mut i, "-o", Some("baseline"))?),
+            "-N" => opts.no_cache = true,
+            "-U" => opts.no_user_laws = true,
+            "-X" => opts.allow_repo_extractors = true,
+            "-e" => opts.excludes.push(take_value(args, &mut i, "-e", Some("baseline"))?),
+            other => {
+                return Err(MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("baseline".into()),
+                    message: format!("Unknown flag `{other}` for `baseline`."),
+                    hint: Some("Run `lawgiver schema baseline` to inspect valid flags.".into()),
+                    schema: Some("lawgiver schema baseline".into()),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CommandSpec::Baseline(opts))
+}
+
+fn parse_diff(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+    let mut opts = DiffOpts {
+        base_ref: None,
+        base_dir: None,
+    };
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-z" => global.perf = PerfMode::Summary,
+            "-Z" => global.perf = PerfMode::Verbose,
+            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("diff"))?),
+            "-r" => opts.base_ref = Some(take_value(args, &mut i, "-r", Some("diff"))?),
+            "-p" => opts.base_dir = Some(take_value(args, &mut i, "-p", Some("diff"))?),
+            other => {
+                return Err(MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("diff".into()),
+                    message: format!("Unknown argument `{other}` for `diff`."),
+                    hint: Some("Run `lawgiver schema diff` to inspect valid flags.".into()),
+                    schema: Some("lawgiver schema diff".into()),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CommandSpec::Diff(opts))
+}
+
+fn parse_sync(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+    let mut opts = SyncOpts {
+        agent: SyncAgent::All,
+        dry_run: false,
+    };
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-z" => global.perf = PerfMode::Summary,
+            "-Z" => global.perf = PerfMode::Verbose,
+            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("sync"))?),
+            "-n" => opts.dry_run = true,
+            "-a" => {
+                let raw = take_value(args, &mut i, "-a", Some("sync"))?;
+                opts.agent = match raw.as_str() {
+                    "copilot" => SyncAgent::Copilot,
+                    "claude" => SyncAgent::Claude,
+                    "codex" => SyncAgent::Codex,
+                    "all" => SyncAgent::All,
+                    other => {
+                        return Err(MatrixError {
+                            code: "invalid_args".into(),
+                            command: Some("sync".into()),
+                            message: format!("Unsupported agent `{other}` for `-a`."),
+                            hint: Some("Valid agents: copilot, claude, codex, all.".into()),
+                            schema: Some("lawgiver schema sync".into()),
+                        });
+                    }
+                };
+            }
+            other => {
+                return Err(MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("sync".into()),
+                    message: format!("Unknown argument `{other}` for `sync`."),
+                    hint: Some("Run `lawgiver schema sync` to inspect valid flags.".into()),
+                    schema: Some("lawgiver schema sync".into()),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CommandSpec::Sync(opts))
 }
 
 #[cfg(test)]

@@ -25,6 +25,8 @@ struct EnforceSummary {
     errors: usize,
     warnings: usize,
     infos: usize,
+    shadows: usize,
+    baseline_suppressed: usize,
     collapsed_findings: usize,
     languages: Vec<String>,
     cache_dir: Option<String>,
@@ -231,20 +233,45 @@ pub fn run<W: Write>(
         Some(format!("{} raw findings", raw_findings.len())),
     );
 
-    // 4. Level-3 finding deduplication & severity filtering.
+    // 4. Level-3 finding deduplication, baseline ratcheting, & severity filtering.
     let phase_start = Instant::now();
     let (mut findings, collapsed_findings) = deduplicate_findings(raw_findings);
+    let baseline_suppressed = if let Some(base_arg) = opts.baseline.as_deref() {
+        let base_path = resolve_path(cwd, base_arg);
+        match crate::commands::baseline::load_baseline_snapshot(&base_path) {
+            Ok(snapshot) => {
+                let (filtered, suppressed) =
+                    crate::commands::baseline::apply_baseline(findings, &snapshot);
+                findings = filtered;
+                suppressed
+            }
+            Err(err) => {
+                return write_err(
+                    "enforce",
+                    "baseline_error",
+                    err,
+                    Some("Generate a baseline first with `lawgiver baseline`.".into()),
+                    started,
+                    perf.finish(),
+                    stdout,
+                );
+            }
+        }
+    } else {
+        0
+    };
     if opts.quiet {
-        findings.retain(|f| f.severity != Severity::Info);
+        findings.retain(|f| f.severity != Severity::Info && f.severity != Severity::Shadow);
     }
     perf.counts.findings = findings.len();
     perf.record_phase(
         "dedup_findings",
         phase_start.elapsed(),
         Some(format!(
-            "{} kept ({} collapsed)",
+            "{} kept ({} collapsed, {} baselined)",
             findings.len(),
-            collapsed_findings
+            collapsed_findings,
+            baseline_suppressed
         )),
     );
 
@@ -259,6 +286,10 @@ pub fn run<W: Write>(
     let infos = findings
         .iter()
         .filter(|f| f.severity == Severity::Info)
+        .count();
+    let shadows = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Shadow)
         .count();
     let exit_code = if !law_errors.is_empty() {
         2
@@ -278,6 +309,10 @@ pub fn run<W: Write>(
             );
             RunOutcome { exit_code }
         }
+        OutputFormat::Github => {
+            write_github_annotations(&findings, stdout);
+            RunOutcome { exit_code }
+        }
         OutputFormat::Json => {
             let output = EnforceOutput {
                 summary: EnforceSummary {
@@ -287,6 +322,8 @@ pub fn run<W: Write>(
                     errors,
                     warnings,
                     infos,
+                    shadows,
+                    baseline_suppressed,
                     collapsed_findings,
                     languages: extraction.languages_seen,
                     cache_dir: cache.as_ref().map(|c| c.root().to_string_lossy().to_string()),
@@ -315,11 +352,12 @@ fn resolve_path(cwd: &Path, input: &str) -> PathBuf {
 fn build_sarif(findings: &[Finding]) -> serde_json::Value {
     let results: Vec<serde_json::Value> = findings
         .iter()
+        .filter(|f| f.severity != Severity::Shadow)
         .map(|f| {
             let level = match f.severity {
                 Severity::Error => "error",
                 Severity::Warning => "warning",
-                Severity::Info => "note",
+                Severity::Info | Severity::Shadow => "note",
             };
             let mut msg = f.message.clone();
             if let Some(fix) = &f.fix {
@@ -359,4 +397,45 @@ fn build_sarif(findings: &[Finding]) -> serde_json::Value {
             "results": results
         }]
     })
+}
+
+fn write_github_annotations<W: Write>(findings: &[Finding], stdout: &mut W) {
+    for f in findings {
+        if f.severity == Severity::Shadow {
+            continue;
+        }
+        let kind = match f.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info | Severity::Shadow => "notice",
+        };
+        let mut msg = f.message.clone();
+        if let Some(fix) = &f.fix {
+            if !fix.is_empty() {
+                msg.push_str(" Fix: ");
+                msg.push_str(fix);
+            }
+        }
+        let _ = writeln!(
+            stdout,
+            "::{kind} file={},line={},col={},title={}::{}",
+            escape_gh_prop(&f.file),
+            f.line.max(1),
+            f.column.max(1),
+            escape_gh_prop(&f.law_id),
+            escape_gh_data(&msg),
+        );
+    }
+}
+
+fn escape_gh_data(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn escape_gh_prop(s: &str) -> String {
+    escape_gh_data(s)
+        .replace(':', "%3A")
+        .replace(',', "%2C")
 }

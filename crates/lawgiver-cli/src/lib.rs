@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod commands;
 pub mod envelope;
 pub mod perf;
+pub mod session;
 
 use std::io::Write;
 use std::path::PathBuf;
