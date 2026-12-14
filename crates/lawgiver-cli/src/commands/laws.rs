@@ -50,7 +50,11 @@ pub fn run<W: Write>(
         repo_root: cwd.to_path_buf(),
         config_path: opts.config.as_deref().map(|p| {
             let pb = PathBuf::from(p);
-            if pb.is_absolute() { pb } else { cwd.join(pb) }
+            if pb.is_absolute() {
+                pb
+            } else {
+                cwd.join(pb)
+            }
         }),
         user_dir: None,
         include_user_laws: !opts.no_user_laws,

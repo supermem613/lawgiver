@@ -1,0 +1,25 @@
+schema_version = 1
+laws = ["cli-contract.dl"]
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "flags long and multi-character declarations"
+law = "lawgiver/cli-single-letter-flags"
+file = "crates/lawgiver-cli/src/catalog.rs"
+code = """
+pub const BAD_LONG: &str = "--format";
+pub const BAD_MULTI: &str = "-full";
+"""
+expect_lines = [1, 2]
+
+[[case]]
+name = "allows valid single-letter declarations"
+law = "lawgiver/cli-single-letter-flags"
+file = "crates/lawgiver-cli/src/catalog.rs"
+code = """
+pub const HELP: &str = "-h";
+pub const FORMAT: &str = "-f";
+pub const PERF: &str = "-z";
+"""
+expect = "pass"

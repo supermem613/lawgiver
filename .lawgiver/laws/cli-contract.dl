@@ -1,0 +1,13 @@
+@schema 1
+
+@law lawgiver/cli-single-letter-flags
+@severity error
+@message "Lawgiver public CLI flag declarations must use one '-' and one ASCII letter or digit."
+@fix "Replace --name or -full-style declarations with a catalog entry such as -f."
+@lang rust
+
+violation(File, Line, Col, Value) :-
+    starts_with(File, "crates/lawgiver-cli/src/catalog.rs"),
+    string_lit(File, Line, Col, Value),
+    starts_with(Value, "-"),
+    !matches(Value, "^-[A-Za-z0-9]$").

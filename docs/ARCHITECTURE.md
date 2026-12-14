@@ -19,7 +19,7 @@ Lawgiver compiles into one standalone binary organized as a five-crate Cargo wor
 1. **Load laws (`load_laws`).** Loads personal laws from `~/.lawgiver/laws/*.dl` and repository laws from `.lawgiver/laws/*.dl`. Applies `lawgiver.toml` overrides while enforcing `@locked true` laws, then collapses duplicates by law ID and canonical AST hash. No laws are enabled unless present in those directories.
 2. **Extract facts and build graph (`extract_and_graph`).** Walks target paths, matches files to extractors needed by active laws, checks the flat BLAKE3 cache, parses cache misses in parallel with `rayon`, merges `FileFacts` into one `FactDatabase`, computes `import_cycle` and `scc` relations with Tarjan strongly connected components, and extracts `git_changed_file`/`git_changed_line` only when demanded by an active law.
 3. **Evaluate laws (`evaluate_laws`).** Evaluates each active `LawProgram` in parallel against the read-only `FactDatabase`. Each worker thread uses a `LocalInterner` overlay so ground string constants do not mutate shared state.
-4. **Deduplicate findings (`dedup_findings`).** Collapses duplicate `(file, line, column, symbol)` findings from the same law or with identical messages while keeping the highest severity, applies optional `-b <baseline>` line-independent ratcheting, sorts results by file, line, column, severity, and law ID, and exits with code `0` (clean or shadow/warning-only), `1` (error findings), or `2` (invalid arguments or runtime error).
+4. **Deduplicate findings (`dedup_findings`).** Applies exact-severity v2 baseline budgets per law before display dedup. It then collapses duplicate `(file, line, column, symbol)` findings from the same law or with identical messages while keeping the highest severity, sorts results by file, line, column, severity, and law ID, and exits with code `0` (clean or shadow/warning-only), `1` (error findings), or `2` (invalid arguments or runtime error).
 
 ## Flat Binary Cache and Backlink Cleanup
 
@@ -39,7 +39,7 @@ Every persisted Lawgiver artifact carries an explicit schema version (`1` in the
 - `.dl` laws: `@schema 1` at file top or inside a `@law` block (omitted defaults to `1`).
 - `*.test.toml` suites: `schema_version = 1` at top level (omitted defaults to `1`).
 - `lawgiver.toml` configs: `schema_version = 1` at top level (omitted defaults to `1`).
-- `.lawgiver/baseline.json`: `"version": 1` (omitted defaults to `1`), validated before both read and overwrite; existing `"version"` spelling is preserved on write and `"schemaVersion"` / `"schema_version"` are accepted as read aliases.
+- `.lawgiver/baseline.json`: `"version": 2`, the only accepted baseline format. Baseline entries include exact severity and are validated before both read and overwrite. Shadow findings never enter baselines.
 - `.lawgiver/approvals.json`: `"schemaVersion": 1` envelope (`{ "schemaVersion": 1, "approvals": [...] }`, matching Lawgiver's camelCase JSON wire convention with `"schema_version"` as a read alias); legacy bare JSON arrays and omitted-version envelopes are accepted on read and upgraded on write.
 - `.lawgiver/session-state.json`: `"schemaVersion": 1` (omitted defaults to `1`, `"schema_version"` read alias); incompatible versions fail closed during hook evaluation and are never overwritten.
 - `.lawgiver/shadow.jsonl`: `"schemaVersion": 1` on each appended JSONL record (omitted defaults to `1`, `"schema_version"` read alias); incompatible records are rejected before append and flagged by `lawgiver doctor`.

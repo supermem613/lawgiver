@@ -313,8 +313,7 @@ impl<'a> SpannedJsonParser<'a> {
                 escaped = true;
             } else if b == b'"' {
                 let raw = &self.src[start..self.pos];
-                return serde_json::from_str::<String>(raw)
-                    .map_err(|e| (line, e.to_string()));
+                return serde_json::from_str::<String>(raw).map_err(|e| (line, e.to_string()));
             }
         }
         Err((line, "unterminated JSON string".into()))
@@ -373,24 +372,26 @@ mod tests {
         // Verify exact line numbers and indexed array element paths via data_* relations.
         assert!(facts.iter().any(|f| {
             f.relation == REL_DATA_SCALAR
-                && f.args == vec![
-                    RawValue::str("manifest.json"),
-                    RawValue::int(5),
-                    RawValue::str("nested[0].id"),
-                    RawValue::str("p1"),
-                    RawValue::str("string"),
-                ]
+                && f.args
+                    == vec![
+                        RawValue::str("manifest.json"),
+                        RawValue::int(5),
+                        RawValue::str("nested[0].id"),
+                        RawValue::str("p1"),
+                        RawValue::str("string"),
+                    ]
         }));
         assert!(facts.iter().any(|f| {
             f.relation == REL_DATA_ARRAY_ITEM
-                && f.args == vec![
-                    RawValue::str("manifest.json"),
-                    RawValue::int(5),
-                    RawValue::str("nested"),
-                    RawValue::int(0),
-                    RawValue::str("nested[0]"),
-                    RawValue::str("object"),
-                ]
+                && f.args
+                    == vec![
+                        RawValue::str("manifest.json"),
+                        RawValue::int(5),
+                        RawValue::str("nested"),
+                        RawValue::int(0),
+                        RawValue::str("nested[0]"),
+                        RawValue::str("object"),
+                    ]
         }));
 
         let bad = ext

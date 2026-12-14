@@ -215,16 +215,17 @@ pub fn evaluate_law_with_cache(
     }
 
     let mut violations = Vec::new();
-    let lang_filter: Option<(FactValue, &BTreeSet<Vec<FactValue>>)> = law.lang.as_deref().and_then(|req| {
-        let file_rows = base_db.relation("file")?;
-        let sym = base_db.interner.get(req);
-        // When `file` facts exist in the DB, keep only violations whose file matches `@lang`.
-        // If `req` was never interned, no file has that language tag, so an empty match filters all.
-        let lang_val = sym
-            .map(FactValue::Sym)
-            .unwrap_or_else(|| FactValue::Sym(interner.intern(req)));
-        Some((lang_val, file_rows))
-    });
+    let lang_filter: Option<(FactValue, &BTreeSet<Vec<FactValue>>)> =
+        law.lang.as_deref().and_then(|req| {
+            let file_rows = base_db.relation("file")?;
+            let sym = base_db.interner.get(req);
+            // When `file` facts exist in the DB, keep only violations whose file matches `@lang`.
+            // If `req` was never interned, no file has that language tag, so an empty match filters all.
+            let lang_val = sym
+                .map(FactValue::Sym)
+                .unwrap_or_else(|| FactValue::Sym(interner.intern(req)));
+            Some((lang_val, file_rows))
+        });
 
     if let Some(rows) = derived.get("violation") {
         for tuple in rows {
@@ -308,10 +309,9 @@ fn eval_clause(
     for (lit_idx, atom) in pos_atoms {
         let mut next_envs = Vec::new();
         let candidate_sets: Vec<&BTreeSet<Vec<FactValue>>> = match delta_override {
-            Some((target_idx, delta_map)) if target_idx == lit_idx => delta_map
-                .get(&atom.predicate)
-                .into_iter()
-                .collect(),
+            Some((target_idx, delta_map)) if target_idx == lit_idx => {
+                delta_map.get(&atom.predicate).into_iter().collect()
+            }
             _ => {
                 let mut sets = Vec::new();
                 if let Some(base_rows) = base_db.relation(&atom.predicate) {
@@ -367,10 +367,7 @@ fn eval_clause(
             }
 
             for env in &envs {
-                let key: Vec<FactValue> = join_cols
-                    .iter()
-                    .map(|(_, name)| env[name])
-                    .collect();
+                let key: Vec<FactValue> = join_cols.iter().map(|(_, name)| env[name]).collect();
                 if let Some(matching) = index.get(&key) {
                     for tuple in matching {
                         if let Some(bound) = unify_atom(atom, tuple, env, interner) {
@@ -984,9 +981,12 @@ fn check_ancestor_has(
     }
     let marker_path = Path::new(rel_marker);
     if marker_path.is_absolute()
-        || marker_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        || marker_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         return false;
     }
@@ -1033,10 +1033,8 @@ fn stratify(clauses: &[Clause]) -> Result<Vec<HashSet<String>>, DatalogError> {
         derived_preds.insert(clause.head.predicate.clone());
     }
 
-    let mut strata: BTreeMap<String, usize> = derived_preds
-        .iter()
-        .map(|p| (p.clone(), 0usize))
-        .collect();
+    let mut strata: BTreeMap<String, usize> =
+        derived_preds.iter().map(|p| (p.clone(), 0usize)).collect();
     let max_stratum = derived_preds.len();
 
     let mut changed = true;
@@ -1090,12 +1088,10 @@ fn stratify(clauses: &[Clause]) -> Result<Vec<HashSet<String>>, DatalogError> {
         }
     }
     for clause in clauses {
-        let has_value_generating = clause.body.iter().any(|lit| {
-            matches!(
-                lit,
-                Literal::Concat { .. } | Literal::ResolvePath { .. }
-            )
-        });
+        let has_value_generating = clause
+            .body
+            .iter()
+            .any(|lit| matches!(lit, Literal::Concat { .. } | Literal::ResolvePath { .. }));
         if !has_value_generating {
             continue;
         }

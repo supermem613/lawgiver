@@ -423,20 +423,22 @@ impl ExternalExtractor {
             }
         };
 
-        let stdout_bytes = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                proc.terminate();
-                return Err(timeout_err());
-            }
-        };
-        let stderr_bytes = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                proc.terminate();
-                return Err(timeout_err());
-            }
-        };
+        let stdout_bytes =
+            match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    proc.terminate();
+                    return Err(timeout_err());
+                }
+            };
+        let stderr_bytes =
+            match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    proc.terminate();
+                    return Err(timeout_err());
+                }
+            };
 
         if !status.success() {
             let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -452,17 +454,21 @@ impl ExternalExtractor {
         let raw_json: Vec<ExternalFactJson> =
             serde_json::from_slice(&stdout_bytes).map_err(|err| CoreError::Extract {
                 path: input.rel_path.to_owned(),
-                message: format!("external extractor `{program}` returned invalid JSON facts: {err}"),
+                message: format!(
+                    "external extractor `{program}` returned invalid JSON facts: {err}"
+                ),
             })?;
 
         let mut facts = Vec::with_capacity(raw_json.len() + 1);
         for item in raw_json {
             let mut args = Vec::with_capacity(item.args.len());
             for val in item.args {
-                args.push(json_to_raw_value(val).map_err(|message| CoreError::Extract {
-                    path: input.rel_path.to_owned(),
-                    message,
-                })?);
+                args.push(
+                    json_to_raw_value(val).map_err(|message| CoreError::Extract {
+                        path: input.rel_path.to_owned(),
+                        message,
+                    })?,
+                );
             }
             facts.push(RawFact::new(item.relation, args));
         }
@@ -573,7 +579,8 @@ mod tests {
             let pid: u32 = pid_text.trim().parse().expect("valid descendant PID");
             // Give the kernel a brief window to finalize process teardown after TerminateJobObject.
             let wait_start = Instant::now();
-            while win_job::is_process_running(pid) && wait_start.elapsed() < Duration::from_secs(2) {
+            while win_job::is_process_running(pid) && wait_start.elapsed() < Duration::from_secs(2)
+            {
                 thread::sleep(Duration::from_millis(20));
             }
             assert!(

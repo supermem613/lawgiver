@@ -55,7 +55,12 @@ impl Extractor for CSharpExtractor {
 
     fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
         let mut facts = base_file_facts(input.rel_path, "csharp", input.source, false);
-        let Some(tree) = parse_source(tree_sitter_c_sharp::LANGUAGE.into(), input.source, input.rel_path)? else {
+        let Some(tree) = parse_source(
+            tree_sitter_c_sharp::LANGUAGE.into(),
+            input.source,
+            input.rel_path,
+        )?
+        else {
             return Ok(facts);
         };
         let mut ctx = WalkCtx {
@@ -304,7 +309,10 @@ fn inspect_csharp_method_attrs(method_node: Node<'_>, source: &str) -> (bool, bo
                     is_ignored = true;
                 }
             }
-            if matches!(short, "Ignore" | "IgnoreAttribute" | "Skip" | "SkipAttribute") {
+            if matches!(
+                short,
+                "Ignore" | "IgnoreAttribute" | "Skip" | "SkipAttribute"
+            ) {
                 is_ignored = true;
             }
         }
@@ -340,4 +348,3 @@ fn count_csharp_params(node: Node<'_>) -> i64 {
     }
     count
 }
-

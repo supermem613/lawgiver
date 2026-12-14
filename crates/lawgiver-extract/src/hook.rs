@@ -104,14 +104,7 @@ pub fn extract_hook_calls_with_base(
         base_dir_override,
         &mut db,
     );
-    Ok((
-        false,
-        vec![ExtractedHookCall {
-            id,
-            event_name,
-            db,
-        }],
-    ))
+    Ok((false, vec![ExtractedHookCall { id, event_name, db }]))
 }
 
 /// Extracts canonical Copilot CLI / agent hook JSON payloads into a single merged `FactDatabase`.
@@ -216,7 +209,12 @@ fn extract_single_tool_call(
 
     let session_id = first_str(
         node,
-        &["session_id", "sessionId", "conversation_id", "conversationId"],
+        &[
+            "session_id",
+            "sessionId",
+            "conversation_id",
+            "conversationId",
+        ],
     )
     .unwrap_or_else(|| "default".into());
     if let Some(arr) = node
@@ -277,10 +275,7 @@ fn extract_single_tool_call(
     let decoded_owned: Option<Value> = raw_input
         .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let input_obj: &Value = decoded_owned
-        .as_ref()
-        .or(raw_input)
-        .unwrap_or(node);
+    let input_obj: &Value = decoded_owned.as_ref().or(raw_input).unwrap_or(node);
 
     let cmd = first_str(
         input_obj,
@@ -564,7 +559,10 @@ fn split_shell_segments(command: &str) -> Vec<String> {
                 i += 1;
                 continue;
             }
-            if matches!(ch, ';' | '\n' | '\r' | '|' | '&' | '(' | ')' | '{' | '}' | '`') {
+            if matches!(
+                ch,
+                ';' | '\n' | '\r' | '|' | '&' | '(' | ')' | '{' | '}' | '`'
+            ) {
                 if !current.trim().is_empty() {
                     segments.push(std::mem::take(&mut current));
                 } else {
@@ -853,9 +851,6 @@ mod tests {
         );
         let mut dirs = target_dirs_of(&calls[0].db);
         dirs.sort();
-        assert_eq!(
-            dirs,
-            vec!["C:/repos/soda", "C:/repos/soda/Cargo.toml"]
-        );
+        assert_eq!(dirs, vec!["C:/repos/soda", "C:/repos/soda/Cargo.toml"]);
     }
 }

@@ -3,9 +3,7 @@ use lawgiver_core::schema::{
     validate_schema_version, LAW_SCHEMA_VERSION, LEGACY_DEFAULT_SCHEMA_VERSION,
 };
 
-use crate::ast::{
-    Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term,
-};
+use crate::ast::{Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
 use crate::DatalogError;
 
 /// Parses a `.dl` source file containing one or more `@law` blocks into `LawProgram` values.
@@ -59,23 +57,26 @@ pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
 
             match directive {
                 "severity" => {
-                    builder.severity = Severity::parse(value).ok_or_else(|| DatalogError::Parse {
-                        line: line_no,
-                        column: 1,
-                        message: format!(
-                            "invalid @severity `{value}`; expected error, warning, info, or shadow"
-                        ),
-                    })?;
-                }
-                "decision" => {
-                    builder.decision =
-                        Some(HookDecision::parse(value).ok_or_else(|| DatalogError::Parse {
+                    builder.severity =
+                        Severity::parse(value).ok_or_else(|| DatalogError::Parse {
                             line: line_no,
                             column: 1,
                             message: format!(
+                            "invalid @severity `{value}`; expected error, warning, info, or shadow"
+                        ),
+                        })?;
+                }
+                "decision" => {
+                    builder.decision =
+                        Some(
+                            HookDecision::parse(value).ok_or_else(|| DatalogError::Parse {
+                                line: line_no,
+                                column: 1,
+                                message: format!(
                                 "invalid @decision `{value}`; expected deny, ask, warn, or allow"
                             ),
-                        })?);
+                            })?,
+                        );
                 }
                 "message" => {
                     builder.message = unquote_or_trim(value, line_no)?;
@@ -102,7 +103,9 @@ pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
                             return Err(DatalogError::Parse {
                                 line: line_no,
                                 column: 1,
-                                message: format!("invalid @locked `{other}`; expected true or false"),
+                                message: format!(
+                                    "invalid @locked `{other}`; expected true or false"
+                                ),
                             });
                         }
                     };
@@ -203,7 +206,9 @@ fn parse_schema_version_directive(value: &str, line: usize) -> Result<u32, Datal
     let parsed: u32 = trimmed.parse().map_err(|_| DatalogError::Parse {
         line,
         column: 1,
-        message: format!("invalid @schema `{trimmed}`; expected a positive integer (e.g. `@schema 1`)"),
+        message: format!(
+            "invalid @schema `{trimmed}`; expected a positive integer (e.g. `@schema 1`)"
+        ),
     })?;
     validate_schema_version("law", parsed, LAW_SCHEMA_VERSION).map_err(|message| {
         DatalogError::Parse {
@@ -969,7 +974,10 @@ violation("<hook>", 1, 1, Dir) :-
         let l1 = parse_laws(base).expect("parse base");
         let l2 = parse_laws(with_ctx).expect("parse context");
         assert_eq!(l1[0].context, None);
-        assert_eq!(l2[0].context.as_deref(), Some("Hidden model guidance for retry."));
+        assert_eq!(
+            l2[0].context.as_deref(),
+            Some("Hidden model guidance for retry.")
+        );
         assert_eq!(
             crate::canonical::semantic_hash(&l1[0]),
             crate::canonical::semantic_hash(&l2[0]),
@@ -1020,7 +1028,8 @@ violation(F, L, C, Callee) :- call(F, L, C, Callee, false).
         let err_future = parse_laws(future).expect_err("@schema 2 must fail");
         assert!(err_future.to_string().contains("upgrade lawgiver"));
 
-        let bad_val = "@law demo/b\n@schema v1\nviolation(F, L, C, X) :- call(F, L, C, X, false).\n";
+        let bad_val =
+            "@law demo/b\n@schema v1\nviolation(F, L, C, X) :- call(F, L, C, X, false).\n";
         let err_bad = parse_laws(bad_val).expect_err("non-numeric @schema must fail");
         assert!(err_bad.to_string().contains("invalid @schema"));
     }

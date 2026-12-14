@@ -86,13 +86,9 @@ fn invalid_blank_and_unmerged_base_refs_fail_closed() {
 
     // 1. Nonexistent ref fails closed.
     let mut db = FactDatabase::default();
-    let err = extract_git_diff_facts_with_options(
-        root,
-        Some("nonexistent-base-ref-xyz"),
-        &[],
-        &mut db,
-    )
-    .expect_err("invalid base ref must return Err");
+    let err =
+        extract_git_diff_facts_with_options(root, Some("nonexistent-base-ref-xyz"), &[], &mut db)
+            .expect_err("invalid base ref must return Err");
     assert!(
         err.to_string().contains("nonexistent-base-ref-xyz"),
         "error should name the invalid ref, got: {err}"
@@ -136,13 +132,9 @@ fn invalid_blank_and_unmerged_base_refs_fail_closed() {
     run_git(root, &["checkout", &main_sha]);
 
     let mut db_unrelated = FactDatabase::default();
-    let err_unrelated = extract_git_diff_facts_with_options(
-        root,
-        Some(&orphan_sha),
-        &[],
-        &mut db_unrelated,
-    )
-    .expect_err("missing merge-base must fail closed");
+    let err_unrelated =
+        extract_git_diff_facts_with_options(root, Some(&orphan_sha), &[], &mut db_unrelated)
+            .expect_err("missing merge-base must fail closed");
     assert!(
         err_unrelated.to_string().contains(&orphan_sha),
         "error should name the unmerged ref, got: {err_unrelated}"
@@ -229,7 +221,10 @@ fn git_diff_joins_non_ascii_space_renamed_mnemonic_prefix_and_dirty_worktree_lin
     // Worktree lines 1 (`// local header`) and 3 (`fn two()`) changed relative to base_sha,
     // while unchanged line 2 (`fn one()`) must NOT be marked changed.
     assert!(has_line("café.rs", 1), "expected dirty header line 1");
-    assert!(!has_line("café.rs", 2), "unchanged line 2 must not be marked changed");
+    assert!(
+        !has_line("café.rs", 2),
+        "unchanged line 2 must not be marked changed"
+    );
     assert!(
         has_line("café.rs", 3),
         "expected committed line shifted to worktree line 3"
@@ -276,8 +271,14 @@ fn git_diff_hunk_containing_header_like_content_does_not_misattribute_subsequent
 
     // Hunk 1 adds `++ b/hijacked.rs` (appears as `+++ b/hijacked.rs` in the unified diff!),
     // which must NOT hijack hunk 2 (`inserted_tail` at line 9) away from `real.txt`.
-    assert!(has_line("real.txt", 2), "expected hunk 1 line 2 on real.txt");
-    assert!(has_line("real.txt", 9), "expected hunk 2 line 9 on real.txt");
+    assert!(
+        has_line("real.txt", 2),
+        "expected hunk 1 line 2 on real.txt"
+    );
+    assert!(
+        has_line("real.txt", 9),
+        "expected hunk 2 line 9 on real.txt"
+    );
     assert!(
         !has_line("hijacked.rs", 9),
         "header-like added content must not hijack subsequent hunks"

@@ -127,11 +127,7 @@ fn convert_table(table: &Table, lines: &LineIndex, fallback_line: i64) -> Spanne
     }
 }
 
-fn convert_inline_table(
-    table: &InlineTable,
-    lines: &LineIndex,
-    fallback_line: i64,
-) -> SpannedNode {
+fn convert_inline_table(table: &InlineTable, lines: &LineIndex, fallback_line: i64) -> SpannedNode {
     let table_line = span_line(table.span(), lines, fallback_line);
     let mut entries = Vec::new();
     for (key_str, val) in table.iter() {
@@ -233,31 +229,34 @@ path = \"src/main.rs\"
 
         assert!(facts.iter().any(|f| {
             f.relation == REL_TOML_VALUE
-                && f.args == vec![
-                    RawValue::str("Cargo.toml"),
-                    RawValue::str("dependencies.serde.features[]"),
-                    RawValue::str("derive"),
-                ]
+                && f.args
+                    == vec![
+                        RawValue::str("Cargo.toml"),
+                        RawValue::str("dependencies.serde.features[]"),
+                        RawValue::str("derive"),
+                    ]
         }));
         assert!(facts.iter().any(|f| {
             f.relation == REL_DATA_SCALAR
-                && f.args == vec![
-                    RawValue::str("Cargo.toml"),
-                    RawValue::int(7),
-                    RawValue::str("dependencies.unsafe-dep"),
-                    RawValue::str("*"),
-                    RawValue::str("string"),
-                ]
+                && f.args
+                    == vec![
+                        RawValue::str("Cargo.toml"),
+                        RawValue::int(7),
+                        RawValue::str("dependencies.unsafe-dep"),
+                        RawValue::str("*"),
+                        RawValue::str("string"),
+                    ]
         }));
         assert!(facts.iter().any(|f| {
             f.relation == REL_DATA_SCALAR
-                && f.args == vec![
-                    RawValue::str("Cargo.toml"),
-                    RawValue::int(10),
-                    RawValue::str("bin[0].name"),
-                    RawValue::str("demo-cli"),
-                    RawValue::str("string"),
-                ]
+                && f.args
+                    == vec![
+                        RawValue::str("Cargo.toml"),
+                        RawValue::int(10),
+                        RawValue::str("bin[0].name"),
+                        RawValue::str("demo-cli"),
+                        RawValue::str("string"),
+                    ]
         }));
     }
 

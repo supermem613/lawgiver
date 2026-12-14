@@ -55,7 +55,12 @@ impl Extractor for ScalaExtractor {
 
     fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
         let mut facts = base_file_facts(input.rel_path, "scala", input.source, false);
-        let Some(tree) = parse_source(tree_sitter_scala::LANGUAGE.into(), input.source, input.rel_path)? else {
+        let Some(tree) = parse_source(
+            tree_sitter_scala::LANGUAGE.into(),
+            input.source,
+            input.rel_path,
+        )?
+        else {
             return Ok(facts);
         };
         let mut ctx = WalkCtx {
@@ -199,10 +204,8 @@ fn walk_scala(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
                     let callee = ctx.text(func_node).trim().to_owned();
                     if !callee.is_empty() {
                         let first_arg = first_scala_string_arg(node, ctx.source);
-                        let enters_test = matches!(
-                            callee.as_str(),
-                            "test" | "it" | "property" | "ignore"
-                        );
+                        let enters_test =
+                            matches!(callee.as_str(), "test" | "it" | "property" | "ignore");
                         if matches!(callee.as_str(), "test" | "it" | "property") {
                             let label = first_arg.clone().unwrap_or_else(|| callee.clone());
                             ctx.push_test_fn(node, &label);
@@ -324,4 +327,3 @@ fn first_scala_string_arg(call_node: Node<'_>, source: &str) -> Option<String> {
     }
     None
 }
-

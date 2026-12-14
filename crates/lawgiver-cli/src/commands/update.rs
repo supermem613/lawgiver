@@ -113,7 +113,9 @@ fn resolve_mode(
     embedded_source_root: Option<&Path>,
 ) -> Result<ResolvedMode, String> {
     if opts.source_dir.is_some() && (opts.version.is_some() || opts.repo.is_some()) {
-        return Err("Cannot combine `-s <dir>` (source mode) with `-v` or `-r` (release mode).".into());
+        return Err(
+            "Cannot combine `-s <dir>` (source mode) with `-v` or `-r` (release mode).".into(),
+        );
     }
 
     if let Some(dir) = opts.source_dir.as_deref() {
@@ -208,12 +210,8 @@ fn verify_source_root(root: &Path) -> Result<PathBuf, String> {
             cli_manifest.display()
         )
     })?;
-    let parsed: toml::Value = toml::from_str(&content).map_err(|err| {
-        format!(
-            "Failed to parse {}: {err}",
-            cli_manifest.display()
-        )
-    })?;
+    let parsed: toml::Value = toml::from_str(&content)
+        .map_err(|err| format!("Failed to parse {}: {err}", cli_manifest.display()))?;
     let pkg_name = parsed
         .get("package")
         .and_then(|pkg| pkg.get("name"))
@@ -527,8 +525,7 @@ fn fetch_url_text(url: &str) -> Result<String, String> {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(format!("HTTP request failed for {url}: {stderr}"));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|err| format!("Non-UTF-8 response from {url}: {err}"))
+    String::from_utf8(output.stdout).map_err(|err| format!("Non-UTF-8 response from {url}: {err}"))
 }
 
 fn download_file(url: &str, dest: &Path) -> Result<(), String> {
@@ -544,9 +541,12 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
         cmd.args(["-H", &auth]);
     }
     cmd.arg(url);
-    let output = cmd
-        .output()
-        .map_err(|err| format!("Failed to invoke `{}` to download {url}: {err}", curl_binary()))?;
+    let output = cmd.output().map_err(|err| {
+        format!(
+            "Failed to invoke `{}` to download {url}: {err}",
+            curl_binary()
+        )
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(format!("Download failed for {url}: {stderr}"));
@@ -744,7 +744,9 @@ fn parse_expected_checksum(checksums_text: &str, asset_name: &str) -> Result<Str
         }
         let mut parts = trimmed.split_whitespace();
         let Some(hash) = parts.next() else { continue };
-        let Some(raw_name) = parts.next() else { continue };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
         let clean_name = raw_name.trim_start_matches('*');
         if clean_name == asset_name {
             let lower = hash.to_ascii_lowercase();
@@ -887,14 +889,20 @@ mod tests {
             "{digest}  lawgiver-linux-x86_64.tar.gz\n\
              {digest} *lawgiver-windows-x86_64.zip\n"
         );
-        assert!(verify_archive_checksum("lawgiver-linux-x86_64.tar.gz", payload, &manifest).is_ok());
+        assert!(
+            verify_archive_checksum("lawgiver-linux-x86_64.tar.gz", payload, &manifest).is_ok()
+        );
         assert!(verify_archive_checksum("lawgiver-windows-x86_64.zip", payload, &manifest).is_ok());
-        assert!(verify_archive_checksum("lawgiver-linux-x86_64.tar.gz", b"tampered", &manifest)
-            .unwrap_err()
-            .contains("SHA-256 mismatch"));
-        assert!(verify_archive_checksum("lawgiver-darwin-aarch64.tar.gz", payload, &manifest)
-            .unwrap_err()
-            .contains("did not contain an entry"));
+        assert!(
+            verify_archive_checksum("lawgiver-linux-x86_64.tar.gz", b"tampered", &manifest)
+                .unwrap_err()
+                .contains("SHA-256 mismatch")
+        );
+        assert!(
+            verify_archive_checksum("lawgiver-darwin-aarch64.tar.gz", payload, &manifest)
+                .unwrap_err()
+                .contains("did not contain an entry")
+        );
     }
 
     #[test]
@@ -903,7 +911,10 @@ mod tests {
         let fake_repo = tmp.path().join("repo");
         fs::create_dir_all(fake_repo.join("crates").join("lawgiver-cli")).expect("mkdir");
         fs::write(
-            fake_repo.join("crates").join("lawgiver-cli").join("Cargo.toml"),
+            fake_repo
+                .join("crates")
+                .join("lawgiver-cli")
+                .join("Cargo.toml"),
             "[package]\nname = \"lawgiver-cli\"\nversion = \"0.2.0\"\n",
         )
         .expect("write Cargo.toml");

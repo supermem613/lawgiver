@@ -119,7 +119,15 @@ pub fn run<W: Write>(
         opts.dry_run,
         &mut files,
     ) {
-        return write_err("init", "io_error", err, None, started, perf.finish(), stdout);
+        return write_err(
+            "init",
+            "io_error",
+            err,
+            None,
+            started,
+            perf.finish(),
+            stdout,
+        );
     }
 
     let laws_dir = cwd.join(".lawgiver").join("laws");
@@ -140,7 +148,15 @@ pub fn run<W: Write>(
             opts.dry_run,
             &mut files,
         ) {
-            return write_err("init", "io_error", err, None, started, perf.finish(), stdout);
+            return write_err(
+                "init",
+                "io_error",
+                err,
+                None,
+                started,
+                perf.finish(),
+                stdout,
+            );
         }
         if let Err(err) = write_init_file(
             "test",
@@ -150,7 +166,15 @@ pub fn run<W: Write>(
             opts.dry_run,
             &mut files,
         ) {
-            return write_err("init", "io_error", err, None, started, perf.finish(), stdout);
+            return write_err(
+                "init",
+                "io_error",
+                err,
+                None,
+                started,
+                perf.finish(),
+                stdout,
+            );
         }
     }
 
@@ -164,7 +188,15 @@ pub fn run<W: Write>(
             opts.dry_run,
             &mut files,
         ) {
-            return write_err("init", "io_error", err, None, started, perf.finish(), stdout);
+            return write_err(
+                "init",
+                "io_error",
+                err,
+                None,
+                started,
+                perf.finish(),
+                stdout,
+            );
         }
     }
 
@@ -178,7 +210,15 @@ pub fn run<W: Write>(
             opts.dry_run,
             &mut files,
         ) {
-            return write_err("init", "io_error", err, None, started, perf.finish(), stdout);
+            return write_err(
+                "init",
+                "io_error",
+                err,
+                None,
+                started,
+                perf.finish(),
+                stdout,
+            );
         }
     }
 
@@ -186,7 +226,15 @@ pub fn run<W: Write>(
         Some(agent) => match install_agent_hooks(agent, opts.dry_run, cwd) {
             Ok(items) => items,
             Err(err) => {
-                return write_err("init", "io_error", err, None, started, perf.finish(), stdout);
+                return write_err(
+                    "init",
+                    "io_error",
+                    err,
+                    None,
+                    started,
+                    perf.finish(),
+                    stdout,
+                );
             }
         },
         None => Vec::new(),
@@ -279,8 +327,7 @@ fn write_init_file(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(path, content)
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
         if existed {
             "overwritten"
         } else {

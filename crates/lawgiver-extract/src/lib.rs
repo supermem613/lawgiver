@@ -276,8 +276,7 @@ fn extractor_needed_for_path(
             if emits.iter().any(|e| e == rel) {
                 return true;
             }
-            if (rel == REL_IMPORT_CYCLE || rel == REL_SCC)
-                && emits.iter().any(|e| e == REL_IMPORT)
+            if (rel == REL_IMPORT_CYCLE || rel == REL_SCC) && emits.iter().any(|e| e == REL_IMPORT)
             {
                 return true;
             }
@@ -402,12 +401,9 @@ impl ExtractorRegistry {
 
                 if options.use_cache {
                     if let Some(cache) = cache {
-                        if let Some(cached) = cache.get(
-                            &content_hash,
-                            extractor.id(),
-                            extractor.version(),
-                            rel_path,
-                        ) {
+                        if let Some(cached) =
+                            cache.get(&content_hash, extractor.id(), extractor.version(), rel_path)
+                        {
                             hits.fetch_add(1, Ordering::Relaxed);
                             return Ok(Some(cached));
                         }
@@ -517,10 +513,7 @@ impl ExtractorRegistry {
     }
 
     /// Extracts facts from in-memory `(rel_path, source)` fixtures for law unit tests (`lawgiver test`).
-    pub fn extract_memory_files(
-        &self,
-        files: &[(&str, &str)],
-    ) -> Result<FactDatabase, CoreError> {
+    pub fn extract_memory_files(&self, files: &[(&str, &str)]) -> Result<FactDatabase, CoreError> {
         let mut db = FactDatabase::new();
         for &(rel_path, source) in files {
             let norm = rel_path.replace('\\', "/");
@@ -721,11 +714,7 @@ fn resolve_git_merge_base(repo_root: &Path, base_ref: &str) -> Result<String, Co
     Ok(sha)
 }
 
-fn run_git_checked(
-    repo_root: &Path,
-    args: &[&str],
-    base_ref: &str,
-) -> Result<Vec<u8>, CoreError> {
+fn run_git_checked(repo_root: &Path, args: &[&str], base_ref: &str) -> Result<Vec<u8>, CoreError> {
     let output = std::process::Command::new("git")
         .args(args)
         .current_dir(repo_root)
@@ -1047,9 +1036,7 @@ mod tests {
     use crate::treesitter::{CExtractor, CSharpExtractor, CppExtractor, ScalaExtractor};
     use crate::ts::TsExtractor;
     use crate::yaml_facts::YamlExtractor;
-    use crate::{
-        builtin_capability_matrix, ExtractOptions, ExtractorRegistry, LawDemand,
-    };
+    use crate::{builtin_capability_matrix, ExtractOptions, ExtractorRegistry, LawDemand};
 
     fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&str]) {
         let declared: BTreeSet<&str> = ext.emits().iter().map(String::as_str).collect();
@@ -1142,11 +1129,13 @@ fn skipped_test() {}
         let ts_sample = r#"
 // eslint-disable-next-line no-console
 import { foo } from "./foo";
+import { spawn } from "node:child_process";
 
 export async function render(items: string[]) {
     const label = "hi";
     for (const item of items) {
         await foo(item);
+        spawn("node");
         window.location.reload();
     }
     return <Button kind="primary">{label}</Button>;
@@ -1256,7 +1245,10 @@ object Demo {
         assert_extractor_coverage(
             &JsonExtractor::new(),
             "data.json",
-            &[r#"{"name":"lawgiver","ok":true,"items":[1,2]}"#, "{invalid json"],
+            &[
+                r#"{"name":"lawgiver","ok":true,"items":[1,2]}"#,
+                "{invalid json",
+            ],
         );
 
         assert_extractor_coverage(
@@ -1355,11 +1347,24 @@ object Demo {
             .expect("suppression");
         assert_eq!(
             suppression.supported_by,
-            vec!["rust-syn", "ts-oxc", "c-ts", "cpp-ts", "csharp-ts", "scala-ts"]
+            vec![
+                "rust-syn",
+                "ts-oxc",
+                "c-ts",
+                "cpp-ts",
+                "csharp-ts",
+                "scala-ts"
+            ]
         );
         assert!(suppression.missing_in.is_empty());
 
-        for rel_name in ["export", "import_symbol", "fn_meta", "loop_stmt", "loop_call"] {
+        for rel_name in [
+            "export",
+            "import_symbol",
+            "fn_meta",
+            "loop_stmt",
+            "loop_call",
+        ] {
             let rel = matrix
                 .relations
                 .iter()
@@ -1367,7 +1372,14 @@ object Demo {
                 .unwrap_or_else(|| panic!("missing relation `{rel_name}`"));
             assert_eq!(
                 rel.supported_by,
-                vec!["rust-syn", "ts-oxc", "c-ts", "cpp-ts", "csharp-ts", "scala-ts"]
+                vec![
+                    "rust-syn",
+                    "ts-oxc",
+                    "c-ts",
+                    "cpp-ts",
+                    "csharp-ts",
+                    "scala-ts"
+                ]
             );
             assert!(rel.missing_in.is_empty());
         }
@@ -1386,10 +1398,8 @@ object Demo {
 
     #[test]
     fn law_demands_skip_unrequested_languages_and_route_dot_h_to_c_and_cpp() {
-        let dir = std::env::temp_dir().join(format!(
-            "lawgiver-extract-filter-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lawgiver-extract-filter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("write rs");

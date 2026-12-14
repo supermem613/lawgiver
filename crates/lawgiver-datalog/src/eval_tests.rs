@@ -511,8 +511,7 @@ ancestor_has(Dir, "../.lawgiver-test-marker/meta.json").
 
     // Removing the marker on disk proves EvalCache serves the cached result without re-stating.
     std::fs::remove_file(&marker_file).expect("remove marker");
-    let cached_hits =
-        evaluate_law_with_cache(&pos_law[0], &db, &mut cache).expect("eval cached");
+    let cached_hits = evaluate_law_with_cache(&pos_law[0], &db, &mut cache).expect("eval cached");
     assert_eq!(cached_hits.len(), 1);
 
     // Fresh uncached evaluation sees the removal.
@@ -544,7 +543,10 @@ md_frontmatter(File, Line, "globs", Pat),
     .expect("parse");
 
     let mut db = FactDatabase::new();
-    db.insert_raw(&RawFact::new("repo_file", vec![RawValue::str("src/app.ts")]));
+    db.insert_raw(&RawFact::new(
+        "repo_file",
+        vec![RawValue::str("src/app.ts")],
+    ));
     db.insert_raw(&RawFact::new(
         "md_frontmatter",
         vec![

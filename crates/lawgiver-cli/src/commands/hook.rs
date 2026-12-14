@@ -174,8 +174,7 @@ fn write_copilot_error_denial<W: Write>(
     let _ = writeln!(
         stdout,
         "{}",
-        serde_json::to_string(&host)
-            .unwrap_or_else(|_| "{\"permissionDecision\":\"deny\"}".into())
+        serde_json::to_string(&host).unwrap_or_else(|_| "{\"permissionDecision\":\"deny\"}".into())
     );
     let _ = stdout.flush();
     RunOutcome { exit_code: 0 }
@@ -241,8 +240,7 @@ fn write_host_error_denial<W: Write>(
         let _ = writeln!(
             stdout,
             "{}",
-            serde_json::to_string(&host)
-                .unwrap_or_else(|_| "{\"decision\":\"block\"}".into())
+            serde_json::to_string(&host).unwrap_or_else(|_| "{\"decision\":\"block\"}".into())
         );
         let _ = stdout.flush();
         return RunOutcome { exit_code: 0 };
@@ -727,7 +725,12 @@ fn extract_session_id(raw_json: &str) -> String {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         return "default".into();
     };
-    for key in ["session_id", "sessionId", "conversation_id", "conversationId"] {
+    for key in [
+        "session_id",
+        "sessionId",
+        "conversation_id",
+        "conversationId",
+    ] {
         if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -743,7 +746,11 @@ fn load_hook_laws(opts: &HookOpts, cwd: &Path) -> Result<LoadedWorkspaceLaws, St
         repo_root: cwd.to_path_buf(),
         config_path: opts.config.as_deref().map(|p| {
             let pb = PathBuf::from(p);
-            if pb.is_absolute() { pb } else { cwd.join(pb) }
+            if pb.is_absolute() {
+                pb
+            } else {
+                cwd.join(pb)
+            }
         }),
         user_dir: None,
         include_user_laws: !opts.no_user_laws,
@@ -1065,8 +1072,7 @@ fn evaluate_and_write<W: Write>(
                 let _ = writeln!(
                     stdout,
                     "{}",
-                    serde_json::to_string(&host)
-                        .unwrap_or_else(|_| "{\"kind\":\"reject\"}".into())
+                    serde_json::to_string(&host).unwrap_or_else(|_| "{\"kind\":\"reject\"}".into())
                 );
             } else if is_batch {
                 let denied_map: BTreeMap<&str, &str> = call_decisions

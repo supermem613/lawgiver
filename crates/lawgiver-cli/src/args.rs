@@ -1,3 +1,4 @@
+use crate::catalog::{FlagSchema, COMMANDS, GLOBAL_FLAGS};
 use crate::perf::PerfMode;
 
 #[derive(Debug, Clone)]
@@ -46,6 +47,14 @@ pub struct EnforceOpts {
     pub excludes: Vec<String>,
     pub format: OutputFormat,
     pub quiet: bool,
+    pub shadow: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShadowOpts {
+    pub input: Option<String>,
+    pub laws: Vec<String>,
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +173,8 @@ pub struct TestOpts {
     pub config: Option<String>,
     pub no_user_laws: bool,
     pub allow_repo_extractors: bool,
+    pub exact_case: Option<String>,
+    pub mute_mutant: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +196,7 @@ pub struct UpdateOpts {
 pub enum CommandSpec {
     Enforce(EnforceOpts),
     Hook(HookOpts),
+    Shadow(ShadowOpts),
     Laws(LawsOpts),
     Test(TestOpts),
     Approve(ApproveOpts),
@@ -220,14 +232,31 @@ fn is_public_multi_character_short_flag(arg: &str) -> bool {
     arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2
 }
 
+fn find_flag_schema(cmd: Option<&str>, arg: &str) -> Option<&'static FlagSchema> {
+    if let Some(found) = GLOBAL_FLAGS.iter().find(|flag| flag.flag == arg) {
+        return Some(found);
+    }
+    cmd.and_then(|name| COMMANDS.iter().find(|command| command.name == name))
+        .and_then(|command| command.flags.iter().find(|flag| flag.flag == arg))
+}
+
 fn validate_matrix_flags(args: &[String], cmd: Option<&str>) -> Result<(), MatrixError> {
     let schema = cmd
         .map(|c| format!("lawgiver schema {c}"))
         .unwrap_or_else(|| "lawgiver schema".into());
 
-    for arg in args {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
         if arg == "--" {
             break;
+        }
+        if let Some(flag) = find_flag_schema(cmd, arg) {
+            i += 1;
+            if flag.value.is_some() {
+                i += 1;
+            }
+            continue;
         }
         if is_public_long_flag(arg) {
             return Err(MatrixError {
@@ -253,11 +282,39 @@ fn validate_matrix_flags(args: &[String], cmd: Option<&str>) -> Result<(), Matri
                 schema: Some(schema),
             });
         }
+        i += 1;
     }
     Ok(())
 }
 
-fn take_value(args: &[String], i: &mut usize, flag: &str, cmd: Option<&str>) -> Result<String, MatrixError> {
+fn command_help_requested(args: &[String], cmd: &str) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-h" {
+            return true;
+        }
+        if let Some(flag) = find_flag_schema(Some(cmd), arg) {
+            i += 1;
+            if flag.value.is_some() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn take_value(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    cmd: Option<&str>,
+) -> Result<String, MatrixError> {
     *i += 1;
     if *i >= args.len() {
         return Err(MatrixError {
@@ -299,7 +356,10 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
             break;
         }
         if is_public_long_flag(arg) || is_public_multi_character_short_flag(arg) {
-            validate_matrix_flags(&args[i..], None)?;
+            let is_known_global = GLOBAL_FLAGS.iter().any(|flag| flag.flag == arg.as_str());
+            if !is_known_global {
+                validate_matrix_flags(&args[i..], None)?;
+            }
         }
         match arg.as_str() {
             "-h" => return Ok(CliAction::Help(None)),
@@ -346,18 +406,14 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
     }
 
     // Any command with `-h` prints command help to stderr and exits 0.
-    for token in rest {
-        if token == "--" {
-            break;
-        }
-        if token == "-h" {
-            return Ok(CliAction::Help(Some(cmd)));
-        }
+    if command_help_requested(rest, &cmd) {
+        return Ok(CliAction::Help(Some(cmd)));
     }
 
     let command = match cmd.as_str() {
         "enforce" => parse_enforce(rest, &mut global)?,
         "hook" => parse_hook(rest, &mut global)?,
+        "shadow" => parse_shadow(rest, &mut global)?,
         "laws" => parse_laws_cmd(rest, &mut global)?,
         "test" => parse_test(rest, &mut global)?,
         "approve" => parse_approve(rest, &mut global)?,
@@ -376,7 +432,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliAction, MatrixError> {
                 command: Some(unknown.to_owned()),
                 message: format!("Unknown command `{unknown}`."),
                 hint: Some(
-                    "Valid commands: enforce, hook, hook-install, init, laws, test, approve, baseline, diff, cache, clean, doctor, update, schema, help."
+                    "Valid commands: enforce, hook, shadow, hook-install, init, laws, test, approve, baseline, diff, cache, clean, doctor, update, schema, help."
                         .into(),
                 ),
                 schema: Some("lawgiver schema".into()),
@@ -402,6 +458,7 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
         excludes: Vec::new(),
         format: OutputFormat::Json,
         quiet: false,
+        shadow: false,
     };
 
     let mut i = 0usize;
@@ -438,7 +495,10 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
             "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,
             "-q" => opts.quiet = true,
-            "-e" => opts.excludes.push(take_value(args, &mut i, "-e", Some("enforce"))?),
+            "-S" => opts.shadow = true,
+            "-e" => opts
+                .excludes
+                .push(take_value(args, &mut i, "-e", Some("enforce"))?),
             "-f" => {
                 let fmt = take_value(args, &mut i, "-f", Some("enforce"))?;
                 opts.format = match fmt.as_str() {
@@ -543,6 +603,66 @@ fn parse_hook(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
     }
 
     Ok(CommandSpec::Hook(opts))
+}
+
+fn parse_shadow(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+    let mut opts = ShadowOpts {
+        input: None,
+        laws: Vec::new(),
+        limit: 10,
+    };
+
+    let mut i = 0usize;
+    let mut positional_only = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if positional_only {
+            return Err(MatrixError {
+                code: "invalid_args".into(),
+                command: Some("shadow".into()),
+                message: format!("Unknown argument `{arg}` for `shadow`."),
+                hint: Some("Run `lawgiver schema shadow` to inspect valid flags.".into()),
+                schema: Some("lawgiver schema shadow".into()),
+            });
+        }
+        match arg.as_str() {
+            "-z" => global.perf = PerfMode::Summary,
+            "-Z" => global.perf = PerfMode::Verbose,
+            "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("shadow"))?),
+            "-i" => opts.input = Some(take_value(args, &mut i, "-i", Some("shadow"))?),
+            "-l" => {
+                let value = take_value(args, &mut i, "-l", Some("shadow"))?;
+                push_csv(&mut opts.laws, &value);
+            }
+            "-n" => {
+                let raw = take_value(args, &mut i, "-n", Some("shadow"))?;
+                opts.limit = raw.parse::<usize>().map_err(|_| MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("shadow".into()),
+                    message: format!("Invalid limit `{raw}` for `-n`."),
+                    hint: Some("Pass a non-negative integer sample limit.".into()),
+                    schema: Some("lawgiver schema shadow".into()),
+                })?;
+            }
+            other => {
+                return Err(MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("shadow".into()),
+                    message: format!("Unknown argument `{other}` for `shadow`."),
+                    hint: Some("Run `lawgiver schema shadow` to inspect valid flags.".into()),
+                    schema: Some("lawgiver schema shadow".into()),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CommandSpec::Shadow(opts))
 }
 
 fn parse_laws_cmd(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
@@ -693,6 +813,8 @@ fn parse_test(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
         config: None,
         no_user_laws: false,
         allow_repo_extractors: false,
+        exact_case: None,
+        mute_mutant: false,
     };
 
     let mut i = 0usize;
@@ -720,6 +842,42 @@ fn parse_test(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
             "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("test"))?),
             "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,
+            "-n" => {
+                if opts.exact_case.is_some() {
+                    return Err(MatrixError {
+                        code: "invalid_args".into(),
+                        command: Some("test".into()),
+                        message: "Duplicate exact case selection (`-n`)".into(),
+                        hint: Some("Pass `-n` only once with exactly one suite.".into()),
+                        schema: Some("lawgiver schema test".into()),
+                    });
+                }
+                let value = take_value(args, &mut i, "-n", Some("test"))?;
+                if value.trim().is_empty() {
+                    return Err(MatrixError {
+                        code: "invalid_args".into(),
+                        command: Some("test".into()),
+                        message: "Exact case selection is empty".into(),
+                        hint: Some(
+                            "Pass a non-empty exact case name or 1-based case number.".into(),
+                        ),
+                        schema: Some("lawgiver schema test".into()),
+                    });
+                }
+                opts.exact_case = Some(value);
+            }
+            "-m" => {
+                if opts.mute_mutant {
+                    return Err(MatrixError {
+                        code: "invalid_args".into(),
+                        command: Some("test".into()),
+                        message: "Duplicate mute mutant flag (`-m`)".into(),
+                        hint: Some("Pass `-m` once after `-n`.".into()),
+                        schema: Some("lawgiver schema test".into()),
+                    });
+                }
+                opts.mute_mutant = true;
+            }
             other => {
                 return Err(MatrixError {
                     code: "invalid_args".into(),
@@ -733,6 +891,16 @@ fn parse_test(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
         i += 1;
     }
 
+    if opts.mute_mutant && opts.exact_case.is_none() {
+        return Err(MatrixError {
+            code: "invalid_args".into(),
+            command: Some("test".into()),
+            message: "Mute mutation (`-m`) requires exact case selection (`-n`)".into(),
+            hint: Some("Use `test -n <case> -m <suite.test.toml>`.".into()),
+            schema: Some("lawgiver schema test".into()),
+        });
+    }
+
     Ok(CommandSpec::Test(opts))
 }
 
@@ -744,8 +912,29 @@ fn parse_schema(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec,
     };
 
     let mut i = 0usize;
+    let mut positional_only = false;
     while i < args.len() {
         let arg = &args[i];
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        if positional_only {
+            if opts.command.is_none() {
+                opts.command = Some(arg.clone());
+            } else {
+                return Err(MatrixError {
+                    code: "invalid_args".into(),
+                    command: Some("schema".into()),
+                    message: format!("Unknown argument `{arg}` for `schema`."),
+                    hint: Some("Usage: lawgiver schema [-s|-r] [command]".into()),
+                    schema: Some("lawgiver schema".into()),
+                });
+            }
+            i += 1;
+            continue;
+        }
         match arg.as_str() {
             "-z" => global.perf = PerfMode::Summary,
             "-Z" => global.perf = PerfMode::Verbose,
@@ -870,7 +1059,9 @@ fn parse_baseline(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpe
             "-N" => opts.no_cache = true,
             "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,
-            "-e" => opts.excludes.push(take_value(args, &mut i, "-e", Some("baseline"))?),
+            "-e" => opts
+                .excludes
+                .push(take_value(args, &mut i, "-e", Some("baseline"))?),
             other => {
                 return Err(MatrixError {
                     code: "invalid_args".into(),
@@ -934,7 +1125,10 @@ fn parse_agent_value(raw: &str, cmd: &str) -> Result<HookInstallAgent, MatrixErr
     }
 }
 
-fn parse_hook_install(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
+fn parse_hook_install(
+    args: &[String],
+    global: &mut GlobalOpts,
+) -> Result<CommandSpec, MatrixError> {
     let mut opts = HookInstallOpts {
         agent: HookInstallAgent::All,
         dry_run: false,
@@ -1106,5 +1300,39 @@ mod tests {
         );
         assert!(opts.no_cache);
         assert_eq!(opts.paths, vec!["src"]);
+    }
+
+    #[test]
+    fn consumes_literal_option_values_before_help_dispatch() {
+        let args: Vec<String> = vec!["update".into(), "-n".into(), "-v".into(), "-h".into()];
+        let CliAction::Execute(inv) = parse_cli(&args).expect("parse") else {
+            panic!("literal -h option value must not dispatch help");
+        };
+        let CommandSpec::Update(opts) = inv.command else {
+            panic!("expected update");
+        };
+        assert!(opts.dry_run);
+        assert_eq!(opts.version.as_deref(), Some("-h"));
+    }
+
+    #[test]
+    fn preserves_literal_h_and_schema_operands_after_separator() {
+        let enforce_args: Vec<String> = vec!["enforce".into(), "--".into(), "-h".into()];
+        let CliAction::Execute(inv) = parse_cli(&enforce_args).expect("parse") else {
+            panic!("positional -h must not dispatch help");
+        };
+        let CommandSpec::Enforce(opts) = inv.command else {
+            panic!("expected enforce");
+        };
+        assert_eq!(opts.paths, vec!["-h"]);
+
+        let schema_args: Vec<String> = vec!["schema".into(), "--".into(), "enforce".into()];
+        let CliAction::Execute(inv) = parse_cli(&schema_args).expect("parse") else {
+            panic!("positional schema operand must execute");
+        };
+        let CommandSpec::Schema(opts) = inv.command else {
+            panic!("expected schema");
+        };
+        assert_eq!(opts.command.as_deref(), Some("enforce"));
     }
 }

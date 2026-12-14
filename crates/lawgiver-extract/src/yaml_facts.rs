@@ -284,12 +284,9 @@ impl YamlTreeBuilder {
             } => {
                 if let Some((key, key_kind, key_line, pending_is_merge)) = pending_key.take() {
                     if pending_is_merge {
-                        if let Err(msg) = apply_merge_value(
-                            merged_entries,
-                            &node,
-                            key_line,
-                            &mut self.budget,
-                        ) {
+                        if let Err(msg) =
+                            apply_merge_value(merged_entries, &node, key_line, &mut self.budget)
+                        {
                             self.error = Some((key_line, msg));
                         }
                     } else {
@@ -501,7 +498,9 @@ fn apply_merge_value(
 /// first-seen key order so explicit mapping keys override merged `<<` keys cleanly. Emits a
 /// parse error if two keys (explicit or merged) collide across distinct YAML scalar types
 /// (for example integer `1` and string `"1"`), rather than silently discarding an entry.
-fn deduplicate_merged_entries(entries: Vec<TaggedEntry>) -> Result<Vec<TaggedEntry>, (i64, String)> {
+fn deduplicate_merged_entries(
+    entries: Vec<TaggedEntry>,
+) -> Result<Vec<TaggedEntry>, (i64, String)> {
     let mut order: Vec<String> = Vec::with_capacity(entries.len());
     let mut by_key: HashMap<String, (&'static str, i64, YamlNode)> = HashMap::new();
     for (k, kind, line, val) in entries {
@@ -532,9 +531,7 @@ fn node_to_scalar_key(node: &YamlNode) -> Result<(String, &'static str), String>
         YamlKind::Float(s) => Ok((s.clone(), "float")),
         YamlKind::Bool(b) => Ok((if *b { "true" } else { "false" }.into(), "bool")),
         YamlKind::Null => Ok(("null".into(), "null")),
-        YamlKind::Object(_) => {
-            Err("YAML mapping contains unsupported compound mapping key".into())
-        }
+        YamlKind::Object(_) => Err("YAML mapping contains unsupported compound mapping key".into()),
         YamlKind::Array(_) => Err("YAML mapping contains unsupported compound sequence key".into()),
     }
 }
@@ -615,7 +612,11 @@ fn parse_yaml_documents(source: &str) -> Result<Vec<SpannedNode>, (i64, String)>
     if let Some(err) = builder.error {
         return Err(err);
     }
-    Ok(builder.docs.into_iter().map(YamlNode::into_spanned).collect())
+    Ok(builder
+        .docs
+        .into_iter()
+        .map(YamlNode::into_spanned)
+        .collect())
 }
 
 #[cfg(test)]
@@ -653,32 +654,35 @@ jobs:
 
         assert!(facts.iter().any(|f| {
             f.relation == REL_YAML_VALUE
-                && f.args == vec![
-                    RawValue::str(".github/workflows/ci.yml"),
-                    RawValue::str("jobs.build.steps[].continue-on-error"),
-                    RawValue::str("true"),
-                ]
+                && f.args
+                    == vec![
+                        RawValue::str(".github/workflows/ci.yml"),
+                        RawValue::str("jobs.build.steps[].continue-on-error"),
+                        RawValue::str("true"),
+                    ]
         }));
         assert!(facts.iter().any(|f| {
             f.relation == REL_DATA_SCALAR
-                && f.args == vec![
-                    RawValue::str(".github/workflows/ci.yml"),
-                    RawValue::int(9),
-                    RawValue::str("jobs.build.steps[1].continue-on-error"),
-                    RawValue::str("true"),
-                    RawValue::str("bool"),
-                ]
+                && f.args
+                    == vec![
+                        RawValue::str(".github/workflows/ci.yml"),
+                        RawValue::int(9),
+                        RawValue::str("jobs.build.steps[1].continue-on-error"),
+                        RawValue::str("true"),
+                        RawValue::str("bool"),
+                    ]
         }));
         assert!(facts.iter().any(|f| {
             f.relation == REL_DATA_FIELD
-                && f.args == vec![
-                    RawValue::str(".github/workflows/ci.yml"),
-                    RawValue::int(4),
-                    RawValue::str("jobs"),
-                    RawValue::str("build"),
-                    RawValue::str("jobs.build"),
-                    RawValue::str("object"),
-                ]
+                && f.args
+                    == vec![
+                        RawValue::str(".github/workflows/ci.yml"),
+                        RawValue::int(4),
+                        RawValue::str("jobs"),
+                        RawValue::str("build"),
+                        RawValue::str("jobs.build"),
+                        RawValue::str("object"),
+                    ]
         }));
     }
 
@@ -700,8 +704,7 @@ metadata:
         let facts = extract("deploy.yaml", src);
 
         assert!(facts.iter().any(|f| {
-            f.relation == REL_YAML_ANCHOR
-                && f.args.get(3) == Some(&RawValue::str("base"))
+            f.relation == REL_YAML_ANCHOR && f.args.get(3) == Some(&RawValue::str("base"))
         }));
         // Merged key inherited from *base
         assert!(facts.iter().any(|f| {
@@ -793,7 +796,9 @@ f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
     fn yaml_large_scalar_alias_hits_byte_budget_and_typed_key_collision_reports_parse_error() {
         // Few nodes, large scalar repeated via aliases -> must exceed MAX_EXPANDED_BYTES cleanly.
         let chunk = "A".repeat(512 * 1024);
-        let aliases = std::iter::repeat_n("*big", 40).collect::<Vec<_>>().join(", ");
+        let aliases = std::iter::repeat_n("*big", 40)
+            .collect::<Vec<_>>()
+            .join(", ");
         let big_yaml = format!("seed: &big \"{chunk}\"\nexpanded: [{aliases}]\n");
         let big_facts = extract("big.yml", &big_yaml);
         assert!(big_facts.iter().any(|f| f.relation == REL_YAML_PARSE_ERROR));
@@ -803,13 +808,21 @@ f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
         // emit a parse error rather than silently discarding an entry, both directly and across `<<` merges.
         let collide = "1: int-val\n\"1\": str-val\n";
         let collide_facts = extract("collide.yml", collide);
-        assert!(collide_facts.iter().any(|f| f.relation == REL_YAML_PARSE_ERROR));
-        assert!(collide_facts.iter().any(|f| f.relation == REL_DATA_PARSE_ERROR));
+        assert!(collide_facts
+            .iter()
+            .any(|f| f.relation == REL_YAML_PARSE_ERROR));
+        assert!(collide_facts
+            .iter()
+            .any(|f| f.relation == REL_DATA_PARSE_ERROR));
 
         let merge_collide = "base: &b\n  1: int-val\ntarget:\n  <<: *b\n  \"1\": str-val\n";
         let merge_collide_facts = extract("merge_collide.yml", merge_collide);
-        assert!(merge_collide_facts.iter().any(|f| f.relation == REL_YAML_PARSE_ERROR));
-        assert!(merge_collide_facts.iter().any(|f| f.relation == REL_DATA_PARSE_ERROR));
+        assert!(merge_collide_facts
+            .iter()
+            .any(|f| f.relation == REL_YAML_PARSE_ERROR));
+        assert!(merge_collide_facts
+            .iter()
+            .any(|f| f.relation == REL_DATA_PARSE_ERROR));
 
         // Compound YAML mapping keys (sequences or mappings) cannot be represented unambiguously
         // in string-keyed data paths and must report a line-specific parse error.
@@ -817,12 +830,16 @@ f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
         assert!(seq_key_facts.iter().any(|f| {
             f.relation == REL_DATA_PARSE_ERROR && f.args.get(1) == Some(&RawValue::Int(1))
         }));
-        assert!(seq_key_facts.iter().any(|f| f.relation == REL_YAML_PARSE_ERROR));
+        assert!(seq_key_facts
+            .iter()
+            .any(|f| f.relation == REL_YAML_PARSE_ERROR));
 
         let map_key_facts = extract("map_key.yml", "ok: 1\n{a: 1}: x\n{b: 2}: y\n");
         assert!(map_key_facts.iter().any(|f| {
             f.relation == REL_DATA_PARSE_ERROR && f.args.get(1) == Some(&RawValue::Int(2))
         }));
-        assert!(map_key_facts.iter().any(|f| f.relation == REL_YAML_PARSE_ERROR));
+        assert!(map_key_facts
+            .iter()
+            .any(|f| f.relation == REL_YAML_PARSE_ERROR));
     }
 }

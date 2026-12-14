@@ -75,6 +75,7 @@ pub const REL_RUST_CALL_ARG: &str = "rust_call_arg";
 pub const REL_RUST_METHOD_CHAIN: &str = "rust_method_chain";
 pub const REL_TS_JSX_ATTR: &str = "ts_jsx_attr";
 pub const REL_TS_GLOBAL_ACCESS: &str = "ts_global_access";
+pub const REL_PROCESS_SPAWN: &str = "process_spawn";
 
 /// Relations emitted directly by the workspace/graph engine rather than a per-file extractor.
 pub const ENGINE_PRODUCER_ID: &str = "engine";
@@ -188,7 +189,8 @@ pub static DOMAIN_CATALOG: &[DomainSpec] = &[
     },
     DomainSpec {
         id: RelationDomain::Code,
-        description: "Source-code AST, call-graph, comment, and normalized test/suppression relations",
+        description:
+            "Source-code AST, call-graph, comment, and normalized test/suppression relations",
     },
     DomainSpec {
         id: RelationDomain::Text,
@@ -1134,6 +1136,21 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Access", ColumnType::Str),
         ],
         description: "Access to browser or Node global object (`window.*`, `document.*`, `process.env`)",
+    },
+    RelationSpec {
+        name: REL_PROCESS_SPAWN,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("ts"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Module", ColumnType::Str),
+            col("Api", ColumnType::Str),
+        ],
+        description: "Statically resolved Node child_process API call",
     },
 ];
 

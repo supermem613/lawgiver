@@ -29,11 +29,7 @@ where
     run_with_io(args, &mut stdout, &mut stderr)
 }
 
-pub fn run_with_io<I, S, W1, W2>(
-    args: I,
-    stdout: &mut W1,
-    stderr: &mut W2,
-) -> RunOutcome
+pub fn run_with_io<I, S, W1, W2>(args: I, stdout: &mut W1, stderr: &mut W2) -> RunOutcome
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -73,11 +69,7 @@ where
     }
 }
 
-fn emit_matrix_error<W: Write>(
-    err: MatrixError,
-    started: Instant,
-    stdout: &mut W,
-) -> RunOutcome {
+fn emit_matrix_error<W: Write>(err: MatrixError, started: Instant, stdout: &mut W) -> RunOutcome {
     let env: JsonEnvelope<serde_json::Value> = JsonEnvelope::err(
         err.command.unwrap_or_else(|| "lawgiver".into()),
         ErrorDetail {

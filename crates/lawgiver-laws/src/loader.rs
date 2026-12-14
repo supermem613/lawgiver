@@ -131,10 +131,7 @@ pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws,
     })
 }
 
-fn merge_configs(
-    user: Option<&LawgiverConfig>,
-    repo: Option<&LawgiverConfig>,
-) -> LawgiverConfig {
+fn merge_configs(user: Option<&LawgiverConfig>, repo: Option<&LawgiverConfig>) -> LawgiverConfig {
     let mut exclude = Vec::new();
     if let Some(u) = user {
         exclude.extend(u.exclude.iter().cloned());

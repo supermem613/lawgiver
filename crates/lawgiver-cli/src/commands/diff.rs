@@ -59,7 +59,15 @@ pub fn run<W: Write>(
             match load_snapshot_from_dir(&p) {
                 Ok(map) => (p.to_string_lossy().to_string(), map),
                 Err(err) => {
-                    return write_err("diff", "base_load_error", err, None, started, perf.finish(), stdout);
+                    return write_err(
+                        "diff",
+                        "base_load_error",
+                        err,
+                        None,
+                        started,
+                        perf.finish(),
+                        stdout,
+                    );
                 }
             }
         }
@@ -85,7 +93,15 @@ pub fn run<W: Write>(
     let head_laws = match load_snapshot_from_dir(cwd) {
         Ok(map) => map,
         Err(err) => {
-            return write_err("diff", "head_load_error", err, None, started, perf.finish(), stdout);
+            return write_err(
+                "diff",
+                "head_load_error",
+                err,
+                None,
+                started,
+                perf.finish(),
+                stdout,
+            );
         }
     };
 
@@ -226,8 +242,8 @@ fn load_snapshot_from_dir(root: &Path) -> Result<BTreeMap<String, LawSnapshot>, 
     let overrides: BTreeMap<String, LawOverride> = if config_path.is_file() {
         let raw = fs::read_to_string(&config_path)
             .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
-        let cfg: LawgiverConfig = toml::from_str(&raw)
-            .map_err(|e| format!("invalid {}: {e}", config_path.display()))?;
+        let cfg: LawgiverConfig =
+            toml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", config_path.display()))?;
         cfg.laws
     } else {
         BTreeMap::new()
@@ -244,8 +260,8 @@ fn load_snapshot_from_dir(root: &Path) -> Result<BTreeMap<String, LawSnapshot>, 
     for file in files {
         let src = fs::read_to_string(&file)
             .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
-        let programs = parse_laws(&src)
-            .map_err(|e| format!("parse error in {}: {e}", file.display()))?;
+        let programs =
+            parse_laws(&src).map_err(|e| format!("parse error in {}: {e}", file.display()))?;
         insert_programs(&mut out, programs, &overrides);
     }
     Ok(out)
@@ -255,15 +271,16 @@ fn load_snapshot_from_git_ref(
     repo_root: &Path,
     git_ref: &str,
 ) -> Result<BTreeMap<String, LawSnapshot>, String> {
-    let overrides: BTreeMap<String, LawOverride> = match git_show_file(repo_root, git_ref, "lawgiver.toml") {
-        Ok(Some(raw)) => {
-            let cfg: LawgiverConfig = toml::from_str(&raw)
-                .map_err(|e| format!("invalid lawgiver.toml at {git_ref}: {e}"))?;
-            cfg.laws
-        }
-        Ok(None) => BTreeMap::new(),
-        Err(e) => return Err(e),
-    };
+    let overrides: BTreeMap<String, LawOverride> =
+        match git_show_file(repo_root, git_ref, "lawgiver.toml") {
+            Ok(Some(raw)) => {
+                let cfg: LawgiverConfig = toml::from_str(&raw)
+                    .map_err(|e| format!("invalid lawgiver.toml at {git_ref}: {e}"))?;
+                cfg.laws
+            }
+            Ok(None) => BTreeMap::new(),
+            Err(e) => return Err(e),
+        };
 
     let list = Command::new("git")
         .current_dir(repo_root)
@@ -286,8 +303,8 @@ fn load_snapshot_from_git_ref(
             continue;
         }
         if let Some(src) = git_show_file(repo_root, git_ref, rel)? {
-            let programs = parse_laws(&src)
-                .map_err(|e| format!("parse error in {git_ref}:{rel}: {e}"))?;
+            let programs =
+                parse_laws(&src).map_err(|e| format!("parse error in {git_ref}:{rel}: {e}"))?;
             insert_programs(&mut out, programs, &overrides);
         }
     }
@@ -331,8 +348,8 @@ fn insert_programs(
 }
 
 fn collect_dl_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {

@@ -14,12 +14,7 @@ pub struct TextExtractor {
 impl TextExtractor {
     pub fn new() -> Self {
         Self {
-            extensions: vec![
-                ".md".into(),
-                ".mdx".into(),
-                ".txt".into(),
-                ".rst".into(),
-            ],
+            extensions: vec![".md".into(), ".mdx".into(), ".txt".into(), ".rst".into()],
             emits: vec![
                 REL_FILE.into(),
                 REL_LINE_COUNT.into(),
@@ -69,7 +64,10 @@ impl Extractor for TextExtractor {
 
     fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
         let mut facts = Vec::new();
-        let source = input.source.strip_prefix('\u{feff}').unwrap_or(input.source);
+        let source = input
+            .source
+            .strip_prefix('\u{feff}')
+            .unwrap_or(input.source);
         let lines: Vec<&str> = source.lines().collect();
         let line_count = lines.len() as i64;
         facts.push(RawFact::new(
@@ -138,7 +136,12 @@ impl Extractor for TextExtractor {
             }
 
             if let Some((marker, marker_len, lang)) = parse_opening_fence(trimmed) {
-                flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, &mut facts);
+                flush_paragraph(
+                    input.rel_path,
+                    &mut para_start_line,
+                    &mut para_buf,
+                    &mut facts,
+                );
                 fence_state = Some(FenceState {
                     start_line: line_no,
                     indent,
@@ -151,12 +154,22 @@ impl Extractor for TextExtractor {
             }
 
             if trimmed.is_empty() {
-                flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, &mut facts);
+                flush_paragraph(
+                    input.rel_path,
+                    &mut para_start_line,
+                    &mut para_buf,
+                    &mut facts,
+                );
                 continue;
             }
 
             if trimmed.starts_with('#') {
-                flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, &mut facts);
+                flush_paragraph(
+                    input.rel_path,
+                    &mut para_start_line,
+                    &mut para_buf,
+                    &mut facts,
+                );
                 for span in extract_inline_code_spans(trimmed) {
                     facts.push(RawFact::new(
                         REL_MD_CODE_SPAN,
@@ -241,7 +254,12 @@ impl Extractor for TextExtractor {
             }
 
             if is_structural_break(trimmed) {
-                flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, &mut facts);
+                flush_paragraph(
+                    input.rel_path,
+                    &mut para_start_line,
+                    &mut para_buf,
+                    &mut facts,
+                );
             } else {
                 if para_start_line.is_none() {
                     para_start_line = Some(line_no);
@@ -264,7 +282,12 @@ impl Extractor for TextExtractor {
                 ],
             ));
         }
-        flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, &mut facts);
+        flush_paragraph(
+            input.rel_path,
+            &mut para_start_line,
+            &mut para_buf,
+            &mut facts,
+        );
 
         Ok(facts)
     }
@@ -351,21 +374,20 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut Vec<RawFact>) -
     let mut active_list_key: Option<String> = None;
     let mut active_block_key: Option<(String, i64, String)> = None;
 
-    let flush_block_scalar = |rel_path: &str,
-                              block: &mut Option<(String, i64, String)>,
-                              facts: &mut Vec<RawFact>| {
-        if let Some((key, line_no, val)) = block.take() {
-            facts.push(RawFact::new(
-                REL_MD_FRONTMATTER,
-                vec![
-                    RawValue::str(rel_path),
-                    RawValue::int(line_no),
-                    RawValue::str(&key),
-                    RawValue::str(val.trim()),
-                ],
-            ));
-        }
-    };
+    let flush_block_scalar =
+        |rel_path: &str, block: &mut Option<(String, i64, String)>, facts: &mut Vec<RawFact>| {
+            if let Some((key, line_no, val)) = block.take() {
+                facts.push(RawFact::new(
+                    REL_MD_FRONTMATTER,
+                    vec![
+                        RawValue::str(rel_path),
+                        RawValue::int(line_no),
+                        RawValue::str(&key),
+                        RawValue::str(val.trim()),
+                    ],
+                ));
+            }
+        };
 
     for (idx, &raw_line) in lines.iter().enumerate().take(close_idx).skip(1) {
         let line_no = (idx + 1) as i64;
@@ -896,7 +918,9 @@ mod tests {
         assert_eq!(lines[1], ("prose", "Plain prose line."));
         assert_eq!(lines[2].0, "prose");
         assert!(!lines[2].1.contains("code_token"));
-        assert!(lines.iter().all(|(_, text)| !text.contains("code fence line")));
+        assert!(lines
+            .iter()
+            .all(|(_, text)| !text.contains("code fence line")));
     }
 
     #[test]

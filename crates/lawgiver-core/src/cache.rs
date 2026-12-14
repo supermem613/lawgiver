@@ -5,9 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::facts::FileFacts;
-use crate::schema::{
-    legacy_default_schema_version, validate_schema_version, CACHE_SCHEMA_VERSION,
-};
+use crate::schema::{legacy_default_schema_version, validate_schema_version, CACHE_SCHEMA_VERSION};
 use crate::CoreError;
 
 pub const BACKLINK_FILE: &str = "repo.json";
@@ -290,10 +288,7 @@ impl FlatCache {
             if let Err(err) = validate_existing_backlink(&backlink_path) {
                 return Err(CoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!(
-                        "cannot clear cache bucket `{}`: {err}",
-                        self.root.display()
-                    ),
+                    format!("cannot clear cache bucket `{}`: {err}", self.root.display()),
                 )));
             }
         }
@@ -555,9 +550,7 @@ fn is_owned_cache_entry_file(shard_name: &str, file_name: &str) -> bool {
     is_valid_shard_name(shard_name)
         && stem.len() == 64
         && stem.starts_with(shard_name)
-        && stem
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn repo_bucket_hash(normalized_path: &str) -> String {
@@ -595,8 +588,12 @@ fn validate_existing_backlink(path: &Path) -> Result<RepoBacklink, CoreError> {
     }
     let backlink: RepoBacklink =
         serde_json::from_str(&raw).map_err(|err| CoreError::CacheCodec(err.to_string()))?;
-    validate_schema_version("cache backlink", backlink.schema_version, CACHE_SCHEMA_VERSION)
-        .map_err(CoreError::CacheCodec)?;
+    validate_schema_version(
+        "cache backlink",
+        backlink.schema_version,
+        CACHE_SCHEMA_VERSION,
+    )
+    .map_err(CoreError::CacheCodec)?;
     Ok(backlink)
 }
 
@@ -705,7 +702,9 @@ mod tests {
         assert_eq!(dry.remaining_buckets, 1);
         // Dry run must not delete anything yet.
         assert_eq!(
-            FlatCache::inspect_root(&cache_root).expect("inspect").buckets,
+            FlatCache::inspect_root(&cache_root)
+                .expect("inspect")
+                .buckets,
             2
         );
 
@@ -722,7 +721,9 @@ mod tests {
         assert_eq!(cleaned.remaining_buckets, 1);
         assert_eq!(cleaned.remaining_entries, 1);
         assert_eq!(
-            FlatCache::inspect_root(&cache_root).expect("inspect after").buckets,
+            FlatCache::inspect_root(&cache_root)
+                .expect("inspect after")
+                .buckets,
             1
         );
 
@@ -766,7 +767,10 @@ mod tests {
         .expect("wipe");
         assert_eq!(wipe.expired_entries, 1);
         assert!(keep_file.exists(), "unrelated dir must never be deleted");
-        assert!(forged_note.exists(), "forged repo.json dir must never be deleted");
+        assert!(
+            forged_note.exists(),
+            "forged repo.json dir must never be deleted"
+        );
         assert!(
             unknown_inside_live.exists(),
             "unknown file inside bucket must survive full wipe"

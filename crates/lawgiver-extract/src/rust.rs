@@ -285,7 +285,10 @@ impl<'a> RustVisitor<'a> {
                 };
                 ("expr", format!("{callee}(...)"))
             }
-            syn::Expr::MethodCall(m) => ("expr", format!("{}.{}()", receiver_hint(&m.receiver), m.method)),
+            syn::Expr::MethodCall(m) => (
+                "expr",
+                format!("{}.{}()", receiver_hint(&m.receiver), m.method),
+            ),
             syn::Expr::Macro(m) => ("expr", format!("{}!(...)", path_to_string(&m.mac.path))),
             syn::Expr::Array(a) => {
                 let elems: Vec<String> = a.elems.iter().map(|e| self.classify_arg(e).1).collect();
@@ -393,7 +396,13 @@ impl<'a> RustVisitor<'a> {
         }
     }
 
-    fn collect_use_tree(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, is_pub: bool, span: Span) {
+    fn collect_use_tree(
+        &mut self,
+        tree: &syn::UseTree,
+        prefix: &mut Vec<String>,
+        is_pub: bool,
+        span: Span,
+    ) {
         match tree {
             syn::UseTree::Path(p) => {
                 prefix.push(p.ident.to_string());
@@ -415,7 +424,11 @@ impl<'a> RustVisitor<'a> {
                     REL_IMPORT_SYMBOL,
                     vec![
                         RawValue::str(self.rel_path),
-                        RawValue::str(if spec.is_empty() { joined.as_str() } else { spec.as_str() }),
+                        RawValue::str(if spec.is_empty() {
+                            joined.as_str()
+                        } else {
+                            spec.as_str()
+                        }),
                         RawValue::str(&ident),
                     ],
                 ));
@@ -439,7 +452,11 @@ impl<'a> RustVisitor<'a> {
                     REL_IMPORT_SYMBOL,
                     vec![
                         RawValue::str(self.rel_path),
-                        RawValue::str(if spec.is_empty() { joined.as_str() } else { spec.as_str() }),
+                        RawValue::str(if spec.is_empty() {
+                            joined.as_str()
+                        } else {
+                            spec.as_str()
+                        }),
                         RawValue::str(&ident),
                     ],
                 ));
@@ -1073,7 +1090,11 @@ fn type_to_string(ty: &syn::Type) -> String {
             format!("({})", elems.join(","))
         }
         syn::Type::Ptr(p) => {
-            let kw = if p.mutability.is_some() { "mut" } else { "const" };
+            let kw = if p.mutability.is_some() {
+                "mut"
+            } else {
+                "const"
+            };
             format!("*{kw} {}", type_to_string(&p.elem))
         }
         syn::Type::Paren(p) => type_to_string(&p.elem),

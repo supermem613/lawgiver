@@ -66,6 +66,10 @@ pub fn shadow_log_path(repo_root: &Path) -> PathBuf {
     repo_root.join(".lawgiver").join("shadow.jsonl")
 }
 
+pub fn shadow_scan_log_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(".lawgiver").join("shadow-scan.jsonl")
+}
+
 pub fn load_session_store_checked(repo_root: &Path) -> Result<SessionStore, String> {
     let path = session_state_path(repo_root);
     let raw = match fs::read_to_string(&path) {
@@ -126,7 +130,11 @@ pub fn record_denial(repo_root: &Path, session_id: &str, law_id: &str) -> Result
     Ok(current)
 }
 
-pub fn record_edited_file(repo_root: &Path, session_id: &str, rel_path: &str) -> Result<(), String> {
+pub fn record_edited_file(
+    repo_root: &Path,
+    session_id: &str,
+    rel_path: &str,
+) -> Result<(), String> {
     let mut store = load_session_store_checked(repo_root)?;
     store.schema_version = SESSION_STATE_SCHEMA_VERSION;
     let entry = store.sessions.entry(session_id.to_owned()).or_default();
@@ -181,6 +189,22 @@ pub fn validate_shadow_log(repo_root: &Path) -> Result<(), String> {
     validate_shadow_log_contents(&path, &raw)
 }
 
+pub fn validate_shadow_scan_log(repo_root: &Path) -> Result<(), String> {
+    let path = shadow_scan_log_path(repo_root);
+    let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("failed to read `{}`: {err}", path.display())),
+    };
+    file.lock_shared()
+        .map_err(|e| format!("failed to lock `{}`: {e}", path.display()))?;
+    let mut raw = String::new();
+    use std::io::Read;
+    file.read_to_string(&mut raw)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    validate_shadow_log_contents(&path, &raw)
+}
+
 fn validate_shadow_log_contents(path: &Path, raw: &str) -> Result<(), String> {
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -200,10 +224,17 @@ fn validate_shadow_log_contents(path: &Path, raw: &str) -> Result<(), String> {
                 path.display()
             )
         })?;
-        validate_schema_version("shadow log", header.schema_version, SHADOW_LOG_SCHEMA_VERSION)
-            .map_err(|e| {
-                format!("invalid shadow log `{}` line {line_no}: {e}", path.display())
-            })?;
+        validate_schema_version(
+            "shadow log",
+            header.schema_version,
+            SHADOW_LOG_SCHEMA_VERSION,
+        )
+        .map_err(|e| {
+            format!(
+                "invalid shadow log `{}` line {line_no}: {e}",
+                path.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -270,6 +301,66 @@ pub fn append_shadow_findings(
         .map_err(|e| format!("failed to flush `{}`: {e}", path.display()))
 }
 
+pub fn append_shadow_scan_findings(
+    repo_root: &Path,
+    findings: &[&lawgiver_core::finding::Finding],
+) -> Result<(), String> {
+    if findings.is_empty() {
+        return Ok(());
+    }
+    let path = shadow_scan_log_path(repo_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+    }
+
+    let at_unix = now_unix();
+    let mut batch_buf = String::new();
+    for finding in findings {
+        let line = serde_json::json!({
+            "schemaVersion": SHADOW_LOG_SCHEMA_VERSION,
+            "atUnix": at_unix,
+            "sessionId": "scan",
+            "event": "scan",
+            "source": "scan",
+            "lawId": finding.law_id,
+            "file": finding.file,
+            "line": finding.line,
+            "symbol": finding.symbol,
+            "message": finding.message,
+        });
+        batch_buf.push_str(&line.to_string());
+        batch_buf.push('\n');
+    }
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to lock `{}`: {e}", path.display()))?;
+
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    validate_shadow_log_contents(&path, &raw)?;
+    let payload = if !raw.is_empty() && !raw.ends_with('\n') {
+        format!("\n{batch_buf}")
+    } else {
+        batch_buf
+    };
+    file.seek(SeekFrom::End(0))
+        .map_err(|e| format!("failed to seek `{}`: {e}", path.display()))?;
+    file.write_all(payload.as_bytes())
+        .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
+    file.flush()
+        .map_err(|e| format!("failed to flush `{}`: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,7 +390,10 @@ mod tests {
         fs::write(&path, "[1]\n").expect("write array record");
 
         let err = validate_shadow_log(dir.path()).expect_err("array must fail validation");
-        assert!(err.contains("expected JSON object"), "unexpected err: {err}");
+        assert!(
+            err.contains("expected JSON object"),
+            "unexpected err: {err}"
+        );
 
         let f = sample_finding(0);
         let append_err =
@@ -347,7 +441,10 @@ mod tests {
         validate_shadow_log(&root).expect("concurrent shadow log must stay valid");
         let raw = fs::read_to_string(shadow_log_path(&root)).expect("read shadow log");
         let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(lines.len(), threads * batches_per_thread * findings_per_batch);
+        assert_eq!(
+            lines.len(),
+            threads * batches_per_thread * findings_per_batch
+        );
         for line in lines {
             let val: serde_json::Value = serde_json::from_str(line).expect("valid json line");
             assert!(val.is_object(), "each line must be a JSON object");

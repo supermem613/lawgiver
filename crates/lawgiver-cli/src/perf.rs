@@ -82,7 +82,12 @@ impl PerfCollector {
         self.mode.enabled()
     }
 
-    pub fn record_phase(&mut self, name: impl Into<String>, duration: Duration, detail: Option<String>) {
+    pub fn record_phase(
+        &mut self,
+        name: impl Into<String>,
+        duration: Duration,
+        detail: Option<String>,
+    ) {
         if !self.mode.enabled() {
             return;
         }

@@ -104,7 +104,8 @@ pub fn load_active_approvals_checked(repo_root: &Path) -> Result<Vec<ApprovalRec
 pub fn save_approvals(repo_root: &Path, records: &[ApprovalRecord]) -> Result<(), String> {
     let path = approvals_path(repo_root);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let store = ApprovalsStore {
         schema_version: APPROVALS_SCHEMA_VERSION,
@@ -134,10 +135,12 @@ pub fn consume_matching_approval(
     }
 
     let matched_idx = active.iter().position(|rec| {
-        let laws_ok = blocking_findings.iter().all(|f| match rec.law_id.as_deref() {
-            None | Some("*") => true,
-            Some(pat) => f.law_id == pat || glob_matches(&f.law_id, pat),
-        });
+        let laws_ok = blocking_findings
+            .iter()
+            .all(|f| match rec.law_id.as_deref() {
+                None | Some("*") => true,
+                Some(pat) => f.law_id == pat || glob_matches(&f.law_id, pat),
+            });
         let cmd_ok = match rec.command_pattern.as_deref() {
             None | Some("*") => true,
             Some(pat) => commands
@@ -215,7 +218,15 @@ pub fn run<W: Write>(
         }
         let removed = before.saturating_sub(active.len());
         if let Err(err) = save_approvals(cwd, &active) {
-            return write_err("approve", "io_error", err, None, started, perf.finish(), stdout);
+            return write_err(
+                "approve",
+                "io_error",
+                err,
+                None,
+                started,
+                perf.finish(),
+                stdout,
+            );
         }
         return write_ok(
             "approve",
@@ -254,12 +265,24 @@ pub fn run<W: Write>(
         path_pattern: opts.path,
         created_at_unix: now,
         expires_at_unix: now.saturating_add(ttl),
-        uses_remaining: if opts.uses == 0 { None } else { Some(opts.uses) },
+        uses_remaining: if opts.uses == 0 {
+            None
+        } else {
+            Some(opts.uses)
+        },
         used_count: 0,
     };
     active.push(record.clone());
     if let Err(err) = save_approvals(cwd, &active) {
-        return write_err("approve", "io_error", err, None, started, perf.finish(), stdout);
+        return write_err(
+            "approve",
+            "io_error",
+            err,
+            None,
+            started,
+            perf.finish(),
+            stdout,
+        );
     }
 
     write_ok(

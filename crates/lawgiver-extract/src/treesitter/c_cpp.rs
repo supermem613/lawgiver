@@ -125,7 +125,12 @@ impl Extractor for CppExtractor {
 
     fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
         let shared_header = is_c_cpp_shared_header(input.rel_path);
-        extract_c_like(input, tree_sitter_cpp::LANGUAGE.into(), "cpp", shared_header)
+        extract_c_like(
+            input,
+            tree_sitter_cpp::LANGUAGE.into(),
+            "cpp",
+            shared_header,
+        )
     }
 }
 
@@ -249,8 +254,7 @@ fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
             if let Some(name) = fn_name {
                 // GoogleTest macros (`TEST(Suite, Case) { ... }`) parse as function_definition
                 // with declarator `TEST(...)` or identifier `TEST`.
-                if let Some((test_name, disabled)) =
-                    detect_gtest_macro_def(node, &name, ctx.source)
+                if let Some((test_name, disabled)) = detect_gtest_macro_def(node, &name, ctx.source)
                 {
                     ctx.push_def(node, &test_name);
                     ctx.push_test_fn(node, &test_name);
@@ -384,7 +388,10 @@ fn extract_c_declarator_name(node: Node<'_>, source: &str) -> Option<String> {
 }
 
 fn is_gtest_macro_name(name: &str) -> bool {
-    matches!(name, "TEST" | "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P")
+    matches!(
+        name,
+        "TEST" | "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P"
+    )
 }
 
 fn detect_gtest_macro_def(node: Node<'_>, name: &str, source: &str) -> Option<(String, bool)> {

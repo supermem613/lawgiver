@@ -296,14 +296,15 @@ fn extract_subcommand(binary: &str, args: &[WordToken]) -> String {
     while i < args.len() {
         let val = args[i].value.as_str();
         if val == "--" {
-            return args
-                .get(i + 1)
-                .map(|w| w.value.clone())
-                .unwrap_or_default();
+            return args.get(i + 1).map(|w| w.value.clone()).unwrap_or_default();
         }
         // Skip option-with-value flags common on git/docker/kubectl/cargo so `git -C repo push`
         // still extracts `push` as the subcommand.
-        if binary == "git" && matches!(val, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace")
+        if binary == "git"
+            && matches!(
+                val,
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+            )
         {
             i += 2;
             continue;
@@ -360,15 +361,7 @@ fn normalize_binary(raw: &str) -> String {
 fn is_shell_interpreter(bin: &str) -> bool {
     matches!(
         bin,
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "ash"
-            | "ksh"
-            | "fish"
-            | "pwsh"
-            | "powershell"
-            | "cmd"
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "pwsh" | "powershell" | "cmd"
     )
 }
 
@@ -397,8 +390,7 @@ fn extract_nested_shell_script(binary: &str, args: &[WordToken]) -> Option<Strin
         "pwsh" | "powershell" => {
             for (i, w) in args.iter().enumerate() {
                 let lower = w.value.to_ascii_lowercase();
-                if matches!(lower.as_str(), "-c" | "-cmd" | "-command" | "/c")
-                    && i + 1 < args.len()
+                if matches!(lower.as_str(), "-c" | "-cmd" | "-command" | "/c") && i + 1 < args.len()
                 {
                     return Some(join_words(&args[i + 1..]));
                 }
@@ -428,8 +420,10 @@ fn unwrap_prefix_wrapper(binary: &str, args: &[WordToken]) -> Option<usize> {
                     i += 1;
                     break;
                 }
-                if matches!(s, "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U")
-                {
+                if matches!(
+                    s,
+                    "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U"
+                ) {
                     i += 2;
                     continue;
                 }
@@ -850,7 +844,12 @@ fn lex_shell(input: &str) -> (Vec<Token>, bool) {
                     i += 1 + ch.len_utf8();
                 }
             } else {
-                if b == b'$' && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' || bytes[i + 1] == b'{') {
+                if b == b'$'
+                    && i + 1 < len
+                    && (bytes[i + 1].is_ascii_alphabetic()
+                        || bytes[i + 1] == b'_'
+                        || bytes[i + 1] == b'{')
+                {
                     has_unquoted_var = true;
                 }
                 let ch = input[i..].chars().next().unwrap();
@@ -1090,8 +1089,14 @@ mod tests {
         );
         let c = cmds(&db);
         assert!(c.contains(&("git".into(), "push".into(), 0)), "cmds: {c:?}");
-        assert!(c.contains(&("rm".into(), "/tmp/x".into(), 0)), "cmds: {c:?}");
-        assert!(c.contains(&("git".into(), "reset".into(), 0)), "cmds: {c:?}");
+        assert!(
+            c.contains(&("rm".into(), "/tmp/x".into(), 0)),
+            "cmds: {c:?}"
+        );
+        assert!(
+            c.contains(&("git".into(), "reset".into(), 0)),
+            "cmds: {c:?}"
+        );
         let a = args(&db);
         assert!(a.contains(&"-rf".into()));
         assert!(a.contains(&"-r".into()));
@@ -1112,13 +1117,25 @@ mod tests {
         assert!(c.iter().any(|(b, _, _)| b == "sudo"));
         assert!(c.iter().any(|(b, _, _)| b == "env"));
         assert!(c.iter().any(|(b, _, _)| b == "bash"));
-        assert!(c.iter().any(|(b, _, d)| b == "curl" && *d >= 1), "cmds: {c:?}");
-        assert!(c.iter().any(|(b, _, d)| b == "sh" && *d >= 1), "cmds: {c:?}");
-        assert!(c.iter().any(|(b, _, d)| b == "rm" && *d >= 1), "cmds: {c:?}");
+        assert!(
+            c.iter().any(|(b, _, d)| b == "curl" && *d >= 1),
+            "cmds: {c:?}"
+        );
+        assert!(
+            c.iter().any(|(b, _, d)| b == "sh" && *d >= 1),
+            "cmds: {c:?}"
+        );
+        assert!(
+            c.iter().any(|(b, _, d)| b == "rm" && *d >= 1),
+            "cmds: {c:?}"
+        );
 
         let io = ios(&db);
         assert!(io.contains(&("pipe".into(), "sh".into())), "io: {io:?}");
-        assert!(io.contains(&("write".into(), "/tmp/out".into())), "io: {io:?}");
+        assert!(
+            io.contains(&("write".into(), "/tmp/out".into())),
+            "io: {io:?}"
+        );
     }
 
     #[test]
@@ -1148,11 +1165,13 @@ mod tests {
         );
         let c = cmds(&db);
         assert!(
-            c.iter().any(|(b, s, d)| b == "git" && s == "push" && *d == 1),
+            c.iter()
+                .any(|(b, s, d)| b == "git" && s == "push" && *d == 1),
             "cmds: {c:?}"
         );
         assert!(
-            c.iter().any(|(b, s, d)| b == "git" && s == "reset" && *d == 1),
+            c.iter()
+                .any(|(b, s, d)| b == "git" && s == "reset" && *d == 1),
             "cmds: {c:?}"
         );
     }

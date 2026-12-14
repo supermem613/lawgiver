@@ -116,7 +116,10 @@ pub fn deduplicate_laws(candidates: Vec<LoadedLaw>) -> DedupedLawSet {
                     kind: "ast_hash_dedup".into(),
                     kept_law_id: law.program.id.clone(),
                     dropped_law_id: dropped_id,
-                    reason: format!("Identical canonical Datalog AST ({})", &law.semantic_hash[..12]),
+                    reason: format!(
+                        "Identical canonical Datalog AST ({})",
+                        &law.semantic_hash[..12]
+                    ),
                 });
                 *existing = law;
             } else {
@@ -127,7 +130,10 @@ pub fn deduplicate_laws(candidates: Vec<LoadedLaw>) -> DedupedLawSet {
                     kind: "ast_hash_dedup".into(),
                     kept_law_id: existing.program.id.clone(),
                     dropped_law_id: law.program.id.clone(),
-                    reason: format!("Identical canonical Datalog AST ({})", &law.semantic_hash[..12]),
+                    reason: format!(
+                        "Identical canonical Datalog AST ({})",
+                        &law.semantic_hash[..12]
+                    ),
                 });
             }
         } else {

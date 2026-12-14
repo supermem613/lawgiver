@@ -7,10 +7,10 @@ pub use csharp::CSharpExtractor;
 pub use scala::ScalaExtractor;
 
 use lawgiver_core::facts::{
-    RawFact, RawValue, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE,
-    REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
-    REL_IMPORT_SYMBOL, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL,
-    REL_STRING_LIT, REL_SUPPRESSION, REL_TEST_FN,
+    RawFact, RawValue, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_COMMENT, REL_DEF,
+    REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
+    REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL, REL_STRING_LIT, REL_SUPPRESSION,
+    REL_TEST_FN,
 };
 use lawgiver_core::CoreError;
 use tree_sitter::{Language, Node, Parser};
@@ -383,10 +383,16 @@ pub(super) fn is_generic_test_path(rel_path: &str) -> bool {
 
 pub(super) fn unquote_string(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix("@\"").and_then(|s| s.strip_suffix('"')) {
+    if let Some(inner) = trimmed
+        .strip_prefix("@\"")
+        .and_then(|s| s.strip_suffix('"'))
+    {
         return inner.replace("\"\"", "\"");
     }
-    if let Some(inner) = trimmed.strip_prefix("$\"").and_then(|s| s.strip_suffix('"')) {
+    if let Some(inner) = trimmed
+        .strip_prefix("$\"")
+        .and_then(|s| s.strip_suffix('"'))
+    {
         return inner.to_owned();
     }
     if let Some(inner) = trimmed
@@ -402,10 +408,7 @@ pub(super) fn unquote_string(raw: &str) -> String {
 }
 
 pub(super) fn short_ident(name: &str) -> &str {
-    name.rsplit(['.', ':'])
-        .next()
-        .unwrap_or(name)
-        .trim()
+    name.rsplit(['.', ':']).next().unwrap_or(name).trim()
 }
 
 pub(super) fn split_name_args(raw: &str) -> (&str, &str) {
@@ -428,4 +431,3 @@ where
         visit(child, ctx);
     }
 }
-

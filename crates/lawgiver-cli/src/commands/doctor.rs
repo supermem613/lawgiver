@@ -18,7 +18,8 @@ use crate::commands::baseline::{load_baseline_snapshot, DEFAULT_BASELINE_PATH};
 use crate::commands::{build_registry, resolve_cache_dir, write_ok};
 use crate::perf::PerfCollector;
 use crate::session::{
-    load_session_store_checked, session_state_path, shadow_log_path, validate_shadow_log,
+    load_session_store_checked, session_state_path, shadow_log_path, shadow_scan_log_path,
+    validate_shadow_log, validate_shadow_scan_log,
 };
 use crate::{RunOutcome, VERSION};
 
@@ -59,7 +60,11 @@ pub fn run<W: Write>(
         repo_root: cwd.to_path_buf(),
         config_path: opts.config.as_deref().map(|p| {
             let pb = PathBuf::from(p);
-            if pb.is_absolute() { pb } else { cwd.join(pb) }
+            if pb.is_absolute() {
+                pb
+            } else {
+                cwd.join(pb)
+            }
         }),
         user_dir: None,
         include_user_laws: !opts.no_user_laws,
@@ -174,11 +179,7 @@ pub fn run<W: Write>(
             detail: if ok {
                 "0 conflicts between guidance files and active hook laws".into()
             } else {
-                format!(
-                    "{} conflict(s): {}",
-                    conflicts.len(),
-                    conflicts.join("; ")
-                )
+                format!("{} conflict(s): {}", conflicts.len(), conflicts.join("; "))
             },
         });
     }
@@ -260,6 +261,13 @@ fn check_persisted_artifacts(cwd: &Path) -> (usize, Vec<String>) {
     if shadow_log.is_file() {
         checked += 1;
         if let Err(err) = validate_shadow_log(cwd) {
+            errors.push(err);
+        }
+    }
+    let shadow_scan_log = shadow_scan_log_path(cwd);
+    if shadow_scan_log.is_file() {
+        checked += 1;
+        if let Err(err) = validate_shadow_scan_log(cwd) {
             errors.push(err);
         }
     }
@@ -430,4 +438,3 @@ fn is_prohibition_line(line: &str) -> bool {
         || lower.contains("prohibit")
         || lower.contains("blocked")
 }
-

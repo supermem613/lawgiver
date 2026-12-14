@@ -148,6 +148,12 @@ static ENFORCE_FLAGS: &[FlagSchema] = &[
         repeatable: false,
         description: "Omit info-severity findings",
     },
+    FlagSchema {
+        flag: "-S",
+        value: None,
+        repeatable: false,
+        description: "Capture effective shadow findings in .lawgiver/shadow-scan.jsonl",
+    },
 ];
 
 static HOOK_FLAGS: &[FlagSchema] = &[
@@ -228,6 +234,39 @@ static TEST_FLAGS: &[FlagSchema] = &[
         value: None,
         repeatable: false,
         description: "Trust and execute repository-defined external extractors from lawgiver.toml",
+    },
+    FlagSchema {
+        flag: "-n",
+        value: Some("<case>"),
+        repeatable: false,
+        description: "Run exactly one named or numbered test case",
+    },
+    FlagSchema {
+        flag: "-m",
+        value: None,
+        repeatable: false,
+        description: "Mute violation heads for exact-case mutation proof",
+    },
+];
+
+static SHADOW_FLAGS: &[FlagSchema] = &[
+    FlagSchema {
+        flag: "-i",
+        value: Some("<ndjson>"),
+        repeatable: false,
+        description: "Read shadow observations from an explicit NDJSON file",
+    },
+    FlagSchema {
+        flag: "-l",
+        value: Some("<law>"),
+        repeatable: true,
+        description: "Filter shadow observations to the specified law ID(s)",
+    },
+    FlagSchema {
+        flag: "-n",
+        value: Some("<limit>"),
+        repeatable: false,
+        description: "Limit displayed shadow samples (default 10)",
     },
 ];
 
@@ -446,19 +485,22 @@ static INIT_FLAGS: &[FlagSchema] = &[
         flag: "-p",
         value: Some("<pack>"),
         repeatable: true,
-        description: "Starter law pack to install: core (default), hooks, skills, security, docs, or all",
+        description:
+            "Starter law pack to install: core (default), hooks, skills, security, docs, or all",
     },
     FlagSchema {
         flag: "-g",
         value: None,
         repeatable: false,
-        description: "Generate .github/workflows/lawgiver.yml CI workflow using supermem613/lawgiver",
+        description:
+            "Generate .github/workflows/lawgiver.yml CI workflow using supermem613/lawgiver",
     },
     FlagSchema {
         flag: "-w",
         value: None,
         repeatable: false,
-        description: "Install cross-platform scripts/lawgiver.mjs bootstrap wrapper for zero-install clones",
+        description:
+            "Install cross-platform scripts/lawgiver.mjs bootstrap wrapper for zero-install clones",
     },
     FlagSchema {
         flag: "-a",
@@ -497,13 +539,15 @@ static UPDATE_FLAGS: &[FlagSchema] = &[
         flag: "-r",
         value: Some("<owner/repo>"),
         repeatable: false,
-        description: "Override GitHub release repository (default supermem613/lawgiver; forces release mode)",
+        description:
+            "Override GitHub release repository (default supermem613/lawgiver; forces release mode)",
     },
     FlagSchema {
         flag: "-s",
         value: Some("<dir>"),
         repeatable: false,
-        description: "Pull and rebuild from an explicit local Lawgiver checkout (forces source mode)",
+        description:
+            "Pull and rebuild from an explicit local Lawgiver checkout (forces source mode)",
     },
 ];
 
@@ -511,7 +555,7 @@ pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "enforce",
         summary: "Extract facts and evaluate active Datalog laws across repository files",
-        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-b <file>] [-r <git-ref>] [-G <csv>] [-N] [-U] [-X] [-e <glob>] [-f json|sarif|github] [-q] [-z|-Z] [paths...]",
+        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-b <file>] [-r <git-ref>] [-G <csv>] [-N] [-U] [-X] [-e <glob>] [-f json|sarif|github] [-q] [-S] [-z|-Z] [paths...]",
         exit_codes: &[
             "0: clean (zero error-severity findings)",
             "1: one or more error-severity findings",
@@ -528,6 +572,16 @@ pub static COMMANDS: &[CommandSchema] = &[
             "2: blocked in one-shot -f json mode, or invalid payload/args/runtime error",
         ],
         flags: HOOK_FLAGS,
+    },
+    CommandSchema {
+        name: "shadow",
+        summary: "Report opt-in scan and hook shadow observations from local JSONL logs",
+        usage: "lawgiver shadow [-i <ndjson>] [-l <law>] [-n <limit>] [-z|-Z]",
+        exit_codes: &[
+            "0: report generated",
+            "2: missing explicit input or malformed shadow log",
+        ],
+        flags: SHADOW_FLAGS,
     },
     CommandSchema {
         name: "laws",
@@ -642,12 +696,18 @@ pub fn catalog() -> CliCatalog {
 
 pub fn render_root_help() -> String {
     let mut out = String::new();
-    out.push_str(&format!("lawgiver v{VERSION} - Datalog static guardrail CLI\n\n"));
+    out.push_str(&format!(
+        "lawgiver v{VERSION} - Datalog static guardrail CLI\n\n"
+    ));
     out.push_str("USAGE:\n  lawgiver [-C <dir>] [-z|-Z] <command> [flags] [args]\n\n");
     out.push_str("GLOBAL FLAGS:\n");
     for f in GLOBAL_FLAGS {
         let val = f.value.map(|v| format!(" {v}")).unwrap_or_default();
-        out.push_str(&format!("  {:<10} {}\n", format!("{}{}", f.flag, val), f.description));
+        out.push_str(&format!(
+            "  {:<10} {}\n",
+            format!("{}{}", f.flag, val),
+            f.description
+        ));
     }
     out.push_str("\nCOMMANDS:\n");
     for c in COMMANDS {
@@ -667,7 +727,11 @@ pub fn render_command_help(name: &str) -> Option<String> {
         out.push_str("FLAGS:\n");
         for f in cmd.flags {
             let val = f.value.map(|v| format!(" {v}")).unwrap_or_default();
-            out.push_str(&format!("  {:<10} {}\n", format!("{}{}", f.flag, val), f.description));
+            out.push_str(&format!(
+                "  {:<10} {}\n",
+                format!("{}{}", f.flag, val),
+                f.description
+            ));
         }
         out.push('\n');
     }
