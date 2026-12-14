@@ -110,13 +110,30 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          tar -C "target/${{ matrix.target }}/release" -czf "dist/${{ matrix.asset }}.${{ matrix.ext }}" "${{ matrix.bin }}"
+          python3 -c '
+          import gzip, io, os, tarfile
+          source = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          destination = "dist/${{ matrix.asset }}.${{ matrix.ext }}"
+          data = open(source, "rb").read()
+          with open(destination, "wb") as raw:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+                  with tarfile.open(fileobj=compressed, mode="w|") as archive:
+                      info = tarfile.TarInfo(name="${{ matrix.bin }}")
+                      info.size = len(data)
+                      info.mode = 0o755
+                      info.mtime = 0
+                      info.uid = 0
+                      info.gid = 0
+                      info.uname = ""
+                      info.gname = ""
+                      archive.addfile(info, io.BytesIO(data))
+          '
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath "dist/${{ matrix.asset }}.${{ matrix.ext }}"
+          python -c "import zipfile; source=r'target/${{ matrix.target }}/release/${{ matrix.bin }}'; destination=r'dist/${{ matrix.asset }}.${{ matrix.ext }}'; data=open(source,'rb').read(); info=zipfile.ZipInfo('${{ matrix.bin }}',(1980,1,1,0,0,0)); info.compress_type=zipfile.ZIP_DEFLATED; info.external_attr=(0o100755 << 16); archive=zipfile.ZipFile(destination,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9); archive.writestr(info,data); archive.close()"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
@@ -141,9 +158,43 @@ jobs:
         run: |
           mkdir -p dist
           cargo build --release --locked --target aarch64-apple-darwin -p lawgiver-cli
-          tar -C "target/aarch64-apple-darwin/release" -czf "dist/lawgiver-darwin-aarch64.tar.gz" lawgiver
+          python3 -c '
+          import gzip, io, tarfile
+          source = "target/aarch64-apple-darwin/release/lawgiver"
+          destination = "dist/lawgiver-darwin-aarch64.tar.gz"
+          data = open(source, "rb").read()
+          with open(destination, "wb") as raw:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+                  with tarfile.open(fileobj=compressed, mode="w|") as archive:
+                      info = tarfile.TarInfo(name="lawgiver")
+                      info.size = len(data)
+                      info.mode = 0o755
+                      info.mtime = 0
+                      info.uid = 0
+                      info.gid = 0
+                      info.uname = ""
+                      info.gname = ""
+                      archive.addfile(info, io.BytesIO(data))
+          '
           cargo build --release --locked --target x86_64-apple-darwin -p lawgiver-cli
-          tar -C "target/x86_64-apple-darwin/release" -czf "dist/lawgiver-darwin-x86_64.tar.gz" lawgiver
+          python3 -c '
+          import gzip, io, tarfile
+          source = "target/x86_64-apple-darwin/release/lawgiver"
+          destination = "dist/lawgiver-darwin-x86_64.tar.gz"
+          data = open(source, "rb").read()
+          with open(destination, "wb") as raw:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+                  with tarfile.open(fileobj=compressed, mode="w|") as archive:
+                      info = tarfile.TarInfo(name="lawgiver")
+                      info.size = len(data)
+                      info.mode = 0o755
+                      info.mtime = 0
+                      info.uid = 0
+                      info.gid = 0
+                      info.uname = ""
+                      info.gname = ""
+                      archive.addfile(info, io.BytesIO(data))
+          '
       - uses: actions/upload-artifact@v7
         with:
           name: lawgiver-darwin
