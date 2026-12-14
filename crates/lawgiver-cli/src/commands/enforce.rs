@@ -34,6 +34,8 @@ struct EnforceSummary {
     cache_misses: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skipped_untrusted_extractors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_log_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -234,17 +236,21 @@ pub fn run<W: Write>(
         phase_start.elapsed(),
         Some(format!("{} raw findings", raw_findings.len())),
     );
+    let shadow_findings: Vec<Finding> = raw_findings
+        .iter()
+        .filter(|finding| finding.severity == Severity::Shadow)
+        .cloned()
+        .collect();
 
-    // 4. Level-3 finding deduplication, baseline ratcheting, & severity filtering.
+    // 4. Baseline ratcheting on raw per-law findings, then Level-3 finding deduplication.
     let phase_start = Instant::now();
-    let (mut findings, collapsed_findings) = deduplicate_findings(raw_findings);
     let baseline_suppressed = if let Some(base_arg) = opts.baseline.as_deref() {
         let base_path = resolve_path(cwd, base_arg);
         match crate::commands::baseline::load_baseline_snapshot(&base_path) {
             Ok(snapshot) => {
                 let (filtered, suppressed) =
-                    crate::commands::baseline::apply_baseline(findings, &snapshot);
-                findings = filtered;
+                    crate::commands::baseline::apply_baseline(raw_findings, &snapshot);
+                raw_findings = filtered;
                 suppressed
             }
             Err(err) => {
@@ -262,6 +268,14 @@ pub fn run<W: Write>(
     } else {
         0
     };
+    let mut shadow_log_error: Option<String> = None;
+    if opts.shadow && law_errors.is_empty() {
+        let refs = shadow_findings.iter().collect::<Vec<_>>();
+        if let Err(err) = crate::session::append_shadow_scan_findings(cwd, refs.as_slice()) {
+            shadow_log_error = Some(err);
+        }
+    }
+    let (mut findings, collapsed_findings) = deduplicate_findings(raw_findings);
     if opts.quiet {
         findings.retain(|f| f.severity != Severity::Info && f.severity != Severity::Shadow);
     }
@@ -313,6 +327,15 @@ pub fn run<W: Write>(
         }
         OutputFormat::Github => {
             write_github_annotations(&findings, stdout);
+            if let Some(err) = shadow_log_error.as_deref() {
+                let _ = writeln!(
+                    stdout,
+                    "::warning title=shadow-log::{}",
+                    escape_gh_data(&format!(
+                        "Could not append .lawgiver/shadow-scan.jsonl: {err}"
+                    ))
+                );
+            }
             RunOutcome { exit_code }
         }
         OutputFormat::Json => {
@@ -328,10 +351,13 @@ pub fn run<W: Write>(
                     baseline_suppressed,
                     collapsed_findings,
                     languages: extraction.languages_seen,
-                    cache_dir: cache.as_ref().map(|c| c.root().to_string_lossy().to_string()),
+                    cache_dir: cache
+                        .as_ref()
+                        .map(|c| c.root().to_string_lossy().to_string()),
                     cache_hits: extraction.cache_stats.hits,
                     cache_misses: extraction.cache_stats.misses,
                     skipped_untrusted_extractors,
+                    shadow_log_error,
                 },
                 dedup: workspace.law_set.report,
                 findings,
@@ -437,7 +463,5 @@ fn escape_gh_data(s: &str) -> String {
 }
 
 fn escape_gh_prop(s: &str) -> String {
-    escape_gh_data(s)
-        .replace(':', "%3A")
-        .replace(',', "%2C")
+    escape_gh_data(s).replace(':', "%3A").replace(',', "%2C")
 }

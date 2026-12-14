@@ -10,8 +10,8 @@ pub const LAW_SCHEMA_VERSION: u32 = 1;
 pub const TEST_SUITE_SCHEMA_VERSION: u32 = 1;
 /// Current supported schema version for `lawgiver.toml` configuration files (`schema_version = 1`).
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
-/// Current supported schema version for `.lawgiver/baseline.json` snapshots (`version: 1`).
-pub const BASELINE_SCHEMA_VERSION: u32 = 1;
+/// Current supported schema version for `.lawgiver/baseline.json` snapshots (`version: 2`).
+pub const BASELINE_SCHEMA_VERSION: u32 = 2;
 /// Current supported schema version for `.lawgiver/approvals.json` (`schemaVersion: 1`).
 pub const APPROVALS_SCHEMA_VERSION: u32 = 1;
 /// Current supported schema version for `.lawgiver/session-state.json` (`schemaVersion: 1`).
@@ -84,8 +84,8 @@ mod tests {
     fn validates_supported_and_rejects_zero_or_future_versions() {
         assert!(validate_schema_version("law", 1, LAW_SCHEMA_VERSION).is_ok());
 
-        let zero_err = validate_schema_version("law", 0, LAW_SCHEMA_VERSION)
-            .expect_err("version 0 must fail");
+        let zero_err =
+            validate_schema_version("law", 0, LAW_SCHEMA_VERSION).expect_err("version 0 must fail");
         assert!(zero_err.contains("version 0"));
 
         let future_err = validate_schema_version("test suite", 2, TEST_SUITE_SCHEMA_VERSION)
@@ -97,7 +97,7 @@ mod tests {
         assert_eq!(versions.law, 1);
         assert_eq!(versions.test_suite, 1);
         assert_eq!(versions.config, 1);
-        assert_eq!(versions.baseline, 1);
+        assert_eq!(versions.baseline, 2);
         assert_eq!(versions.approvals, 1);
         assert_eq!(versions.session_state, 1);
         assert_eq!(versions.shadow_log, 1);

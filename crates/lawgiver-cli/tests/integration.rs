@@ -57,6 +57,87 @@ fn matrix_v5_rejects_long_and_multi_char_flags_and_routes_help_to_stderr() {
         .any(|c| c["name"] == "clean"));
 }
 
+#[test]
+fn matrix_v5_consumes_option_values_before_help_dispatch() {
+    let (update_code, update_out, update_err) = run_cli(&["update", "-n", "-v", "-h"]);
+    assert_eq!(update_code, 0);
+    assert!(update_err.is_empty());
+    let update_json = parse_json(&update_out);
+    assert_eq!(update_json["ok"], true);
+    assert_eq!(update_json["command"], "update");
+    assert_eq!(update_json["data"]["targetVersion"], "v-h");
+
+    let (positional_code, positional_out, positional_err) = run_cli(&["enforce", "--", "-h"]);
+    assert_eq!(positional_code, 2);
+    let positional_json = parse_json(&positional_out);
+    assert_eq!(positional_json["ok"], false);
+    assert_eq!(positional_json["command"], "enforce");
+    assert_eq!(positional_json["error"]["code"], "extract_error");
+    assert!(positional_err.is_empty());
+}
+
+#[test]
+fn matrix_v5_preserves_schema_command_operand_after_separator() {
+    let (code, out, err) = run_cli(&["schema", "--", "enforce"]);
+    assert_eq!(code, 0);
+    let json = parse_json(&out);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["command"], "schema");
+    assert_eq!(json["data"]["name"], "enforce");
+    assert!(err.is_empty());
+}
+
+#[test]
+fn test_repro_proof_and_law_filter_mismatch() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let root_s = root.path().to_string_lossy().to_string();
+    let proof = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates")
+        .parent()
+        .expect("workspace")
+        .join("examples")
+        .join("testing")
+        .join("repro-proof")
+        .join("proof.test.toml");
+    let proof_s = proof.to_string_lossy().to_string();
+
+    let (green_code, green_out, _) =
+        run_cli(&["-C", &root_s, "test", "-U", "-n", "positive", &proof_s]);
+    assert_eq!(green_code, 0, "positive exact case failed:\n{green_out}");
+
+    let (mismatch_code, mismatch_out, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "test",
+        "-U",
+        "-n",
+        "positive",
+        "-l",
+        "proof/mismatched-law",
+        &proof_s,
+    ]);
+    assert_eq!(mismatch_code, 2);
+    let mismatch_json = parse_json(&mismatch_out);
+    assert_eq!(mismatch_json["data"]["outcomes"][0]["status"], 2);
+    assert_eq!(mismatch_json["data"]["outcomes"][0]["outcome"], "notRun");
+    let repro_args = mismatch_json["data"]["outcomes"][0]["reproArgs"]
+        .as_array()
+        .expect("reproArgs");
+    assert!(repro_args.iter().any(|arg| arg == "proof/mismatched-law"));
+}
+
+#[test]
+fn shadow_report_and_capture_preserves_enforcement() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let root_s = root.path().to_string_lossy().to_string();
+
+    let (code, out, _) = run_cli(&["-C", &root_s, "shadow", "-i", "missing.jsonl"]);
+    assert_eq!(code, 2);
+    let json = parse_json(&out);
+    assert_eq!(json["error"]["code"], "shadow_log_error");
+}
+
 fn copy_example_laws(repo: &Path, files: &[&str]) {
     let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -95,7 +176,10 @@ fn unconfigured_repo_has_zero_active_laws_and_user_dir_is_dot_lawgiver() {
 
     let repo_s = repo.to_string_lossy().to_string();
     let (code, out, _) = run_cli(&["-C", &repo_s, "enforce", "-U", "-N"]);
-    assert_eq!(code, 0, "unconfigured repo must exit 0 with 0 active laws:\n{out}");
+    assert_eq!(
+        code, 0,
+        "unconfigured repo must exit 0 with 0 active laws:\n{out}"
+    );
     let json = parse_json(&out);
     assert_eq!(json["data"]["summary"]["lawsEvaluated"], 0);
     assert_eq!(json["data"]["findings"].as_array().unwrap().len(), 0);
@@ -288,7 +372,10 @@ export function App() {
         "-i",
         &bad_hook.to_string_lossy(),
     ]);
-    assert_eq!(bcode, 0, "copilot host mode must exit 0 with permissionDecision JSON:\\n{bout}");
+    assert_eq!(
+        bcode, 0,
+        "copilot host mode must exit 0 with permissionDecision JSON:\\n{bout}"
+    );
     let bjson = parse_json(&bout);
     assert_eq!(bjson["permissionDecision"], "deny");
     assert!(bjson["permissionDecisionReason"].is_string());
@@ -327,17 +414,22 @@ export function App() {
         "-i",
         &batch_hook.to_string_lossy(),
     ]);
-    assert_eq!(batch_code, 0, "copilot batch hook must exit 0:\\n{batch_out}");
+    assert_eq!(
+        batch_code, 0,
+        "copilot batch hook must exit 0:\\n{batch_out}"
+    );
     let batch_json = parse_json(&batch_out);
     let batch_map = batch_json.as_object().expect("bare map of denied call IDs");
-    assert_eq!(batch_map.len(), 1, "only denied call ID should appear: {batch_json}");
-    assert!(!batch_map.contains_key("call-safe"));
-    assert!(
-        batch_map["call-bad"]
-            .as_str()
-            .unwrap()
-            .contains("hooks/no-force-push")
+    assert_eq!(
+        batch_map.len(),
+        1,
+        "only denied call ID should appear: {batch_json}"
     );
+    assert!(!batch_map.contains_key("call-safe"));
+    assert!(batch_map["call-bad"]
+        .as_str()
+        .unwrap()
+        .contains("hooks/no-force-push"));
 
     // Diagnostic envelope mode (-f json) exits 2 on block and carries structured findings + decisions.
     let (jcode, jout, _) = run_cli(&[
@@ -353,8 +445,14 @@ export function App() {
     assert_eq!(jcode, 2);
     let jjson = parse_json(&jout);
     assert_eq!(jjson["data"]["decision"], "block");
-    assert_eq!(jjson["data"]["decisions"]["call-safe"]["permissionDecision"], "allow");
-    assert_eq!(jjson["data"]["decisions"]["call-bad"]["permissionDecision"], "deny");
+    assert_eq!(
+        jjson["data"]["decisions"]["call-safe"]["permissionDecision"],
+        "allow"
+    );
+    assert_eq!(
+        jjson["data"]["decisions"]["call-bad"]["permissionDecision"],
+        "deny"
+    );
 
     // Malformed repository law must fail-closed with host-native denials in copilot mode
     // (never leaking a diagnostic envelope that could bypass personal guardrails) while
@@ -379,12 +477,10 @@ export function App() {
     assert_eq!(fb_single_code, 0);
     let fb_single_json = parse_json(&fb_single_out);
     assert_eq!(fb_single_json["permissionDecision"], "deny");
-    assert!(
-        fb_single_json["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .contains("fail-closed")
-    );
+    assert!(fb_single_json["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("fail-closed"));
 
     let (fb_batch_code, fb_batch_out, _) = run_cli(&[
         "-C",
@@ -396,7 +492,9 @@ export function App() {
     ]);
     assert_eq!(fb_batch_code, 0);
     let fb_batch_json = parse_json(&fb_batch_out);
-    let fb_map = fb_batch_json.as_object().expect("bare fail-closed denial map");
+    let fb_map = fb_batch_json
+        .as_object()
+        .expect("bare fail-closed denial map");
     assert!(fb_map.contains_key("call-safe"));
     assert!(fb_map.contains_key("call-bad"));
 
@@ -449,7 +547,10 @@ export function App() {
     .expect("write common ts");
     let parity_s = parity_repo.to_string_lossy().to_string();
     let (pcode, pout, _) = run_cli(&["-C", &parity_s, "enforce", "-U", "-N"]);
-    assert_eq!(pcode, 1, "expected testing + architecture parity errors, got:\n{pout}");
+    assert_eq!(
+        pcode, 1,
+        "expected testing + architecture parity errors, got:\n{pout}"
+    );
     let pjson = parse_json(&pout);
     let pfindings = pjson["data"]["findings"].as_array().unwrap();
     let plaws: Vec<&str> = pfindings
@@ -571,7 +672,10 @@ command = {cmd_arr}
 
     // Without `-X`, repo-defined external extractors must NOT be executed.
     let (code_untrusted, out_untrusted, _) = run_cli(&["-C", &repo_s, "enforce", "-U", "-N"]);
-    assert_eq!(code_untrusted, 0, "untrusted repo extractor must be skipped:\n{out_untrusted}");
+    assert_eq!(
+        code_untrusted, 0,
+        "untrusted repo extractor must be skipped:\n{out_untrusted}"
+    );
     let untrusted_json = parse_json(&out_untrusted);
     assert_eq!(
         untrusted_json["data"]["summary"]["skippedUntrustedExtractors"],
@@ -626,7 +730,10 @@ fn schema_exposes_relation_catalog_and_extractor_capability_matrix() {
         .iter()
         .map(|d| d["id"].as_str().expect("domain id"))
         .collect();
-    assert_eq!(domain_ids, vec!["workspace", "code", "text", "data", "hook"]);
+    assert_eq!(
+        domain_ids,
+        vec!["workspace", "code", "text", "data", "hook"]
+    );
 
     let extractors = json["data"]["extractors"]
         .as_array()
@@ -772,9 +879,16 @@ fn check_filters_extraction_to_active_laws_and_enforces_lang_directive() {
     .expect("write h");
     fs::write(root.join("impl.cpp"), "void cpp_fn() { bad_call(); }\n").expect("write cpp");
     fs::write(root.join("extra.cxx"), "void cxx_fn() { bad_call(); }\n").expect("write cxx");
-    fs::write(root.join("types.hpp"), "inline void hpp_fn() { bad_call(); }\n")
-        .expect("write hpp");
-    fs::write(root.join("defs.hxx"), "inline void hxx_fn() { bad_call(); }\n").expect("write hxx");
+    fs::write(
+        root.join("types.hpp"),
+        "inline void hpp_fn() { bad_call(); }\n",
+    )
+    .expect("write hpp");
+    fs::write(
+        root.join("defs.hxx"),
+        "inline void hxx_fn() { bad_call(); }\n",
+    )
+    .expect("write hxx");
     fs::write(
         root.join("App.cs"),
         "public class App { void F() { bad_call(); } }\n",
@@ -971,7 +1085,7 @@ fn all_example_pillar_laws_pass_toml_tests() {
     let json = parse_json(&out);
     assert_eq!(json["ok"], true);
     assert_eq!(json["command"], "test");
-    assert_eq!(json["data"]["summary"]["suitesRun"], 13);
+    assert_eq!(json["data"]["summary"]["suitesRun"], 14);
     assert_eq!(json["data"]["summary"]["lawsUntested"], 0);
     assert_eq!(json["data"]["summary"]["casesFailed"], 0);
     assert_eq!(json["data"]["summary"]["precision"], 1.0);
@@ -1029,7 +1143,10 @@ violation(F, L, C, T) :- suppression(F, L, C, T).
     assert_eq!(ecode, 0, "pure .dl laws must enforce cleanly:\n{eout}");
 
     let (tcode0, tout0, _) = run_cli(&["-C", &root_s, "test", "-U"]);
-    assert_eq!(tcode0, 0, "untested laws are optional and must exit 0:\n{tout0}");
+    assert_eq!(
+        tcode0, 0,
+        "untested laws are optional and must exit 0:\n{tout0}"
+    );
     let tjson0 = parse_json(&tout0);
     assert_eq!(tjson0["data"]["summary"]["suitesRun"], 0);
     assert_eq!(tjson0["data"]["summary"]["lawsUntested"], 2);
@@ -1092,7 +1209,10 @@ expect_lines = [2, 3]
     .expect("write bench_pass");
     let bench_pass_s = bench_pass.to_string_lossy().to_string();
     let (bp_code, bp_out, _) = run_cli(&["test", &bench_pass_s]);
-    assert_eq!(bp_code, 0, "benchmark meeting thresholds must pass:\n{bp_out}");
+    assert_eq!(
+        bp_code, 0,
+        "benchmark meeting thresholds must pass:\n{bp_out}"
+    );
     let bp_json = parse_json(&bp_out);
     assert_eq!(bp_json["data"]["summary"]["tp"], 2);
     assert_eq!(bp_json["data"]["summary"]["fp"], 1);
@@ -1116,7 +1236,10 @@ expect_lines = [2]
     .expect("write bench_fail");
     let bench_fail_s = bench_fail.to_string_lossy().to_string();
     let (bf_code, bf_out, _) = run_cli(&["test", &bench_fail_s]);
-    assert_eq!(bf_code, 1, "benchmark below min_precision must exit 1:\n{bf_out}");
+    assert_eq!(
+        bf_code, 1,
+        "benchmark below min_precision must exit 1:\n{bf_out}"
+    );
     let bf_json = parse_json(&bf_out);
     assert!(bf_json["data"]["failures"][0]["reason"]
         .as_str()
@@ -1198,7 +1321,10 @@ violation(F, L, C, Callee) :- loop_call(F, L, C, Callee, _, false), contains(Cal
 
     let root_s = root.to_string_lossy().to_string();
     let (code, out, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-N"]);
-    assert_eq!(code, 1, "expected violations across all 6 languages:\n{out}");
+    assert_eq!(
+        code, 1,
+        "expected violations across all 6 languages:\n{out}"
+    );
     let json = parse_json(&out);
     let findings = json["data"]["findings"].as_array().expect("findings");
 
@@ -1303,7 +1429,11 @@ fn hook_stream_mode_evaluates_multiple_events_and_fails_closed() {
         .filter(|l| !l.trim().is_empty())
         .map(parse_json)
         .collect();
-    assert_eq!(responses.len(), 5, "expected 5 NDJSON responses, got: {out}");
+    assert_eq!(
+        responses.len(),
+        5,
+        "expected 5 NDJSON responses, got: {out}"
+    );
 
     // 1. PreToolUse inside managed repo -> deny with additionalContext
     assert_eq!(responses[0]["permissionDecision"], "deny");
@@ -1469,7 +1599,10 @@ fn hook_claude_and_codex_formats_emit_hook_specific_output_and_never_force_allow
         ]);
         assert_eq!(code, 0, "{fmt} PermissionRequest deny must exit 0");
         let j = parse_json(&out);
-        assert_eq!(j["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+        assert_eq!(
+            j["hookSpecificOutput"]["hookEventName"],
+            "PermissionRequest"
+        );
         assert_eq!(j["hookSpecificOutput"]["decision"]["behavior"], "deny");
         assert!(j["hookSpecificOutput"]["decision"]["message"]
             .as_str()
@@ -1509,7 +1642,10 @@ fn hook_claude_and_codex_formats_emit_hook_specific_output_and_never_force_allow
         "-i",
         &pre_allow.to_string_lossy(),
     ]);
-    assert_eq!(code, 0, "fail-closed claude hook must exit 0 with deny JSON");
+    assert_eq!(
+        code, 0,
+        "fail-closed claude hook must exit 0 with deny JSON"
+    );
     let j = parse_json(&out);
     assert_eq!(j["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(j["hookSpecificOutput"]["permissionDecisionReason"]
@@ -1739,6 +1875,165 @@ violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "rm".
 }
 
 #[test]
+fn baseline_v2_exact_severity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let root_s = root.to_string_lossy().to_string();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&laws_dir).expect("mkdir laws");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+
+    fs::write(
+        laws_dir.join("severity.dl"),
+        r#"
+@law demo/exact
+@severity warning
+@message "Exact warning."
+@lang rust
+violation(F, L, C, "exact") :- rust_macro_call(F, L, C, "println", false).
+
+@law demo/promotion
+@severity warning
+@message "Promoted diagnostic."
+@lang rust
+violation(F, L, C, "promotion") :- rust_macro_call(F, L, C, "println", false).
+
+@law demo/downgrade
+@severity error
+@message "Downgraded diagnostic."
+@lang rust
+violation(F, L, C, "downgrade") :- rust_macro_call(F, L, C, "println", false).
+"#,
+    )
+    .expect("write severity.dl");
+
+    fs::write(
+        src_dir.join("lib.rs"),
+        "pub fn alpha() {\n    println!(\"baseline\");\n}\n",
+    )
+    .expect("write baseline src");
+
+    let (baseline_code, baseline_out, baseline_err) =
+        run_cli(&["-C", &root_s, "baseline", "-U", "-N"]);
+    assert_eq!(
+        baseline_code, 0,
+        "v2 baseline must generate: {baseline_err}\n{baseline_out}"
+    );
+
+    let baseline_file = root.join(".lawgiver").join("baseline.json");
+    let baseline_raw = fs::read_to_string(&baseline_file).expect("read generated baseline");
+    let baseline_json: Value = serde_json::from_str(&baseline_raw).expect("parse baseline");
+    assert_eq!(baseline_json["version"], 2);
+    let entries = baseline_json["entries"]
+        .as_array()
+        .expect("baseline entries");
+    assert_eq!(
+        entries.len(),
+        3,
+        "baseline must contain raw per-law entries"
+    );
+
+    for (law_id, severity) in [
+        ("demo/exact", "warning"),
+        ("demo/promotion", "warning"),
+        ("demo/downgrade", "error"),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["lawId"] == law_id)
+            .unwrap_or_else(|| panic!("missing baseline entry for {law_id}: {entries:?}"));
+        assert_eq!(entry["severity"], severity);
+        assert_eq!(entry["count"], 1);
+    }
+
+    fs::write(
+        src_dir.join("lib.rs"),
+        "pub fn alpha() {\n    println!(\"baseline\");\n    println!(\"extra\");\n}\n",
+    )
+    .expect("write extra finding");
+    fs::write(
+        root.join("lawgiver.toml"),
+        r#"
+[laws."demo/promotion"]
+severity = "error"
+
+[laws."demo/downgrade"]
+severity = "warning"
+"#,
+    )
+    .expect("write effective-severity overrides");
+
+    let baseline_s = baseline_file.to_string_lossy().to_string();
+    let (enforce_code, enforce_out, enforce_err) =
+        run_cli(&["-C", &root_s, "enforce", "-U", "-N", "-b", &baseline_s]);
+    assert_eq!(
+        enforce_code, 1,
+        "promoted findings must remain visible: {enforce_err}\n{enforce_out}"
+    );
+    let enforce_json = parse_json(&enforce_out);
+    assert_eq!(enforce_json["data"]["summary"]["baselineSuppressed"], 1);
+
+    let findings = enforce_json["data"]["findings"]
+        .as_array()
+        .expect("findings array");
+    let exact: Vec<&Value> = findings
+        .iter()
+        .filter(|finding| finding["law_id"] == "demo/exact")
+        .collect();
+    assert_eq!(exact.len(), 1, "one exact-key finding should be extra");
+    assert_eq!(exact[0]["severity"], "warning");
+
+    let promoted: Vec<&Value> = findings
+        .iter()
+        .filter(|finding| finding["law_id"] == "demo/promotion")
+        .collect();
+    assert_eq!(
+        promoted.len(),
+        2,
+        "promotion must defeat the warning budget"
+    );
+    assert!(
+        promoted
+            .iter()
+            .all(|finding| finding["severity"] == "error"),
+        "promoted findings must remain error severity: {promoted:?}"
+    );
+
+    let downgraded: Vec<&Value> = findings
+        .iter()
+        .filter(|finding| finding["law_id"] == "demo/downgrade")
+        .collect();
+    assert_eq!(
+        downgraded.len(),
+        2,
+        "downgrade must defeat the error budget"
+    );
+    assert!(
+        downgraded
+            .iter()
+            .all(|finding| finding["severity"] == "warning"),
+        "downgraded findings must remain warning severity: {downgraded:?}"
+    );
+
+    for bad_raw in [
+        r#"{"generatedAtUnix":1,"entries":[]}"#,
+        r#"{"version":1,"generatedAtUnix":1,"entries":[]}"#,
+        r#"{"version":0,"generatedAtUnix":1,"entries":[]}"#,
+        r#"{"version":3,"generatedAtUnix":1,"entries":[]}"#,
+        r#"{"version":2,"generatedAtUnix":1,"entries":[{"lawId":"demo/exact","file":"src/lib.rs","symbol":"exact","count":1}]}"#,
+    ] {
+        fs::write(&baseline_file, bad_raw).expect("write bad v2 baseline");
+        let (bad_code, bad_out, _) =
+            run_cli(&["-C", &root_s, "enforce", "-U", "-N", "-b", &baseline_s]);
+        assert_eq!(
+            bad_code, 2,
+            "strict v2 baseline must reject `{bad_raw}`:\n{bad_out}"
+        );
+    }
+}
+
+#[test]
 fn baseline_ratchets_findings_across_line_shifts_and_github_annotations_emit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
@@ -1793,10 +2088,13 @@ violation(F, L, C, Name) :- fn_meta(F, L, C, Name, _, _, _, _).
         "-b",
         ".lawgiver/baseline.json",
     ]);
-    assert_eq!(e_code, 0, "baselined finding shifted lines must pass:\n{e_out}");
+    assert_eq!(
+        e_code, 0,
+        "baselined finding shifted lines must pass:\n{e_out}"
+    );
     let ej = parse_json(&e_out);
     assert_eq!(ej["data"]["summary"]["errors"], 0);
-    assert_eq!(ej["data"]["summary"]["baselineSuppressed"], 2);
+    assert_eq!(ej["data"]["summary"]["baselineSuppressed"], 1);
 
     // 3. Adding a new violation breaks the ratchet and emits GitHub Actions annotations.
     fs::write(
@@ -1818,7 +2116,10 @@ violation(F, L, C, Name) :- fn_meta(F, L, C, Name, _, _, _, _).
     assert_eq!(gh_code, 1, "new finding beyond baseline count must fail");
     assert!(gh_out.contains("::error file=src/lib.rs,line=6,"));
     assert!(gh_out.contains("title=demo/no-println::"));
-    assert!(!gh_out.contains("demo/shadow-note"), "shadow must not emit github annotations");
+    assert!(
+        !gh_out.contains("demo/shadow-note"),
+        "shadow must not emit github annotations"
+    );
 }
 
 #[test]
@@ -1858,7 +2159,11 @@ violation(F, L, C, T) :- suppression(F, L, C, T).
 
     // 2. Weakening (deleting sec/keep-rule, downgrading + unlocking sec/locked-rule) fails diff.
     fs::write(
-        head_dir.path().join(".lawgiver").join("laws").join("policy.dl"),
+        head_dir
+            .path()
+            .join(".lawgiver")
+            .join("laws")
+            .join("policy.dl"),
         r#"
 @law sec/locked-rule
 @severity warning
@@ -1904,7 +2209,10 @@ violation(F, L, C, T) :- suppression(F, L, C, T).
         &fs::read_to_string(claude_dir.join("settings.json")).expect("read claude settings"),
     )
     .expect("parse claude settings");
-    assert_eq!(claude_json["theme"], "dark", "existing keys must be preserved");
+    assert_eq!(
+        claude_json["theme"], "dark",
+        "existing keys must be preserved"
+    );
     assert!(claude_json["hooks"]["PreToolUse"].is_array());
     assert!(head_dir.path().join(".codex").join("hooks.json").is_file());
     assert!(head_dir
@@ -2059,7 +2367,10 @@ violation(File, Line, Col, "unwrap") :-
     .expect("write diff_only.dl");
 
     let (code, out, err) = run_cli(&["-C", &root_s, "enforce", "-U", "-f", "json", "src"]);
-    assert_eq!(code, 1, "diff-scoped law must catch new unwrap: {err}\n{out}");
+    assert_eq!(
+        code, 1,
+        "diff-scoped law must catch new unwrap: {err}\n{out}"
+    );
     let j = parse_json(&out);
     let findings = j["data"]["findings"].as_array().expect("findings array");
     assert_eq!(
@@ -2140,7 +2451,10 @@ violation(File, Line, 1, SpecPath) :-
     .expect("write data_suite.dl");
 
     let (code, out, err) = run_cli(&["-C", &root_s, "enforce", "-U", "-f", "json"]);
-    assert_eq!(code, 1, "expected findings across yaml/toml/json: {err}\n{out}");
+    assert_eq!(
+        code, 1,
+        "expected findings across yaml/toml/json: {err}\n{out}"
+    );
     let j = parse_json(&out);
     let findings = j["data"]["findings"].as_array().expect("findings array");
     assert_eq!(findings.len(), 3, "expected 3 findings, got: {findings:?}");
@@ -2158,7 +2472,10 @@ violation(File, Line, 1, SpecPath) :-
         by_law.get("test/yaml-no-continue-on-error"),
         Some(&(".github/workflows/ci.yml", 7))
     );
-    assert_eq!(by_law.get("test/toml-no-wildcard"), Some(&("Cargo.toml", 7)));
+    assert_eq!(
+        by_law.get("test/toml-no-wildcard"),
+        Some(&("Cargo.toml", 7))
+    );
     assert_eq!(
         by_law.get("test/json-spec-exists"),
         Some(&("golden-paths.json", 9))
@@ -2230,18 +2547,29 @@ violation(File, Line, 1, Watched) :-
     run_git(&["commit", "-q", "-m", "base"]);
 
     // Commit a change ONLY to src/submit.rs (working tree is now completely clean).
-    fs::write(src_dir.join("submit.rs"), "pub fn submit() { let _ = 1; }\n").expect("edit submit");
+    fs::write(
+        src_dir.join("submit.rs"),
+        "pub fn submit() { let _ = 1; }\n",
+    )
+    .expect("edit submit");
     run_git(&["add", "src/submit.rs"]);
     run_git(&["commit", "-q", "-m", "pr change without oracle"]);
 
     // Without -r, working tree is clean so git_changed_file is empty.
-    let (code_clean, out_clean, err_clean) = run_cli(&["-C", &root_s, "enforce", "-U", "-f", "json"]);
-    assert_eq!(code_clean, 0, "clean tree without -r should pass: {err_clean}\n{out_clean}");
+    let (code_clean, out_clean, err_clean) =
+        run_cli(&["-C", &root_s, "enforce", "-U", "-f", "json"]);
+    assert_eq!(
+        code_clean, 0,
+        "clean tree without -r should pass: {err_clean}\n{out_clean}"
+    );
 
     // With -r HEAD~1, committed PR change triggers drift lock on exact line 8.
     let (code_ref, out_ref, err_ref) =
         run_cli(&["-C", &root_s, "enforce", "-U", "-r", "HEAD~1", "-f", "json"]);
-    assert_eq!(code_ref, 1, "-r HEAD~1 must catch committed drift: {err_ref}\n{out_ref}");
+    assert_eq!(
+        code_ref, 1,
+        "-r HEAD~1 must catch committed drift: {err_ref}\n{out_ref}"
+    );
     let j_ref = parse_json(&out_ref);
     let findings = j_ref["data"]["findings"].as_array().expect("findings");
     assert_eq!(findings.len(), 1);
@@ -2259,7 +2587,10 @@ violation(File, Line, 1, Watched) :-
         "-f",
         "json",
     ]);
-    assert_eq!(code_g, 1, "-G src/submit.rs must trigger drift lock: {err_g}\n{out_g}");
+    assert_eq!(
+        code_g, 1,
+        "-G src/submit.rs must trigger drift lock: {err_g}\n{out_g}"
+    );
 
     // With explicit -G src/submit.rs,tests/submit_oracle.rs, drift lock passes.
     let (code_g_ok, out_g_ok, err_g_ok) = run_cli(&[
@@ -2401,7 +2732,11 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         "shadowLog",
         "cache",
     ] {
-        assert_eq!(av[key], 1, "expected artifactVersions.{key} == 1");
+        let expected = if key == "baseline" { 2 } else { 1 };
+        assert_eq!(
+            av[key], expected,
+            "expected artifactVersions.{key} == {expected}"
+        );
     }
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2437,7 +2772,10 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
     let bad_law_root_s = bad_law_root.to_string_lossy().to_string();
     fs::create_dir_all(bad_law_root.join(".lawgiver").join("laws")).expect("mkdir");
     fs::write(
-        bad_law_root.join(".lawgiver").join("laws").join("future.dl"),
+        bad_law_root
+            .join(".lawgiver")
+            .join("laws")
+            .join("future.dl"),
         "@schema 2\n@law demo/future\nviolation(F, L, C, X) :- call(F, L, C, X, false).\n",
     )
     .expect("write future.dl");
@@ -2452,13 +2790,7 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         "schema_version = 1\nlaws = [\"../laws/v1.dl\"]\n[[case]]\nlaw = \"demo/v1\"\ncode = \"fn ok() {}\"\nexpect = \"pass\"\n",
     )
     .expect("write v1.test.toml");
-    let (t_code, t_out, _) = run_cli(&[
-        "-C",
-        &root_s,
-        "test",
-        "-U",
-        &good_suite.to_string_lossy(),
-    ]);
+    let (t_code, t_out, _) = run_cli(&["-C", &root_s, "test", "-U", &good_suite.to_string_lossy()]);
     assert_eq!(t_code, 0, "v1 test suite must pass:\n{t_out}");
 
     let bad_suite = tests_dir.join("v2.test.toml");
@@ -2467,36 +2799,36 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         "schema_version = 2\nlaws = [\"../laws/v1.dl\"]\n[[case]]\nlaw = \"demo/v1\"\ncode = \"fn ok() {}\"\nexpect = \"pass\"\n",
     )
     .expect("write v2.test.toml");
-    let (bt_code, bt_out, _) = run_cli(&[
-        "-C",
-        &root_s,
-        "test",
-        "-U",
-        &bad_suite.to_string_lossy(),
-    ]);
+    let (bt_code, bt_out, _) =
+        run_cli(&["-C", &root_s, "test", "-U", &bad_suite.to_string_lossy()]);
     assert_eq!(bt_code, 2, "v2 test suite must fail:\n{bt_out}");
     assert!(bt_out.contains("upgrade lawgiver"));
 
-    // 6. Baseline: omitted version defaults to 1; version 0, version 2, and schema_version 2
-    //    fail closed; generating a baseline never overwrites an incompatible existing file.
+    // 6. Baseline: only an exact v2 baseline loads. Omitted, v1, v0, future, aliased,
+    //    and malformed entries fail closed; baseline generation never overwrites them.
     let baseline_file = root.join(".lawgiver").join("baseline.json");
     let baseline_s = baseline_file.to_string_lossy().to_string();
     fs::write(&baseline_file, r#"{"generatedAtUnix": 1, "entries": []}"#)
         .expect("write omitted-version baseline");
     let (bo_code, bo_out, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-b", &baseline_s]);
-    assert_eq!(bo_code, 0, "omitted-version baseline must default to v1:\n{bo_out}");
+    assert_eq!(
+        bo_code, 2,
+        "omitted-version baseline must fail closed:\n{bo_out}"
+    );
 
     for bad_raw in [
+        r#"{"generatedAtUnix": 1, "entries": []}"#,
+        r#"{"version": 1, "generatedAtUnix": 1, "entries": []}"#,
         r#"{"version": 0, "generatedAtUnix": 1, "entries": []}"#,
-        r#"{"version": 2, "generatedAtUnix": 1, "entries": []}"#,
+        r#"{"version": 3, "generatedAtUnix": 1, "entries": []}"#,
         r#"{"schema_version": 2, "generatedAtUnix": 1, "entries": []}"#,
+        r#"{"version": 2, "generatedAtUnix": 1, "entries": [{"lawId":"demo/v1","file":"src/lib.rs","symbol":"v","count":1}]}"#,
     ] {
         fs::write(&baseline_file, bad_raw).expect("write bad baseline");
         let (b_code, b_out, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-b", &baseline_s]);
         assert_eq!(b_code, 2, "bad baseline `{bad_raw}` must fail:\n{b_out}");
 
-        let (bw_code, bw_out, _) =
-            run_cli(&["-C", &root_s, "baseline", "-U", "-o", &baseline_s]);
+        let (bw_code, bw_out, _) = run_cli(&["-C", &root_s, "baseline", "-U", "-o", &baseline_s]);
         assert_eq!(
             bw_code, 2,
             "baseline command must refuse to overwrite incompatible baseline `{bad_raw}`:\n{bw_out}"
@@ -2533,8 +2865,14 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
     )
     .expect("write omitted-version approvals object");
     let (ao_code, ao_out, _) = run_cli(&["-C", &root_s, "approve", "-L"]);
-    assert_eq!(ao_code, 0, "omitted-version approvals envelope must default to v1:\n{ao_out}");
-    assert_eq!(parse_json(&ao_out)["data"]["active"][0]["id"], "apr-omitted");
+    assert_eq!(
+        ao_code, 0,
+        "omitted-version approvals envelope must default to v1:\n{ao_out}"
+    );
+    assert_eq!(
+        parse_json(&ao_out)["data"]["active"][0]["id"],
+        "apr-omitted"
+    );
 
     for bad_approvals in [
         r#"{"schemaVersion": 0, "approvals": []}"#,
@@ -2563,7 +2901,10 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
     fs::write(&session_file, future_session_raw).expect("write future session");
 
     let (d_code, d_out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
-    assert_eq!(d_code, 2, "doctor must flag incompatible artifacts:\n{d_out}");
+    assert_eq!(
+        d_code, 2,
+        "doctor must flag incompatible artifacts:\n{d_out}"
+    );
     let d_json = parse_json(&d_out);
     assert_eq!(d_json["data"]["healthy"], false);
     let artifact_check = d_json["data"]["checks"]
@@ -2588,7 +2929,10 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         "-i",
         &stop_in.to_string_lossy(),
     ]);
-    assert_eq!(hs_code, 0, "host hook returns 0 with block envelope:\n{hs_out}");
+    assert_eq!(
+        hs_code, 0,
+        "host hook returns 0 with block envelope:\n{hs_out}"
+    );
     assert_eq!(
         parse_json(&hs_out)["decision"],
         "block",
@@ -2606,7 +2950,10 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         "-i",
         &stop_in.to_string_lossy(),
     ]);
-    assert_eq!(hj_code, 2, "hook -f json must exit 2 on incompatible session-state:\n{hj_out}");
+    assert_eq!(
+        hj_code, 2,
+        "hook -f json must exit 2 on incompatible session-state:\n{hj_out}"
+    );
 
     // Triggering SessionStart must NOT overwrite future session-state.json.
     let hook_in = root.join("session-start.json");
@@ -2665,7 +3012,10 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         "-i",
         &shadow_in.to_string_lossy(),
     ]);
-    assert_eq!(sh_ok, 0, "legacy shadow log must accept v1 append:\n{sh_out}");
+    assert_eq!(
+        sh_ok, 0,
+        "legacy shadow log must accept v1 append:\n{sh_out}"
+    );
     assert_eq!(parse_json(&sh_out)["permissionDecision"], "allow");
     let lines: Vec<String> = fs::read_to_string(&shadow_file)
         .expect("read shadow log")
@@ -2675,7 +3025,10 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
     assert_eq!(lines.len(), 2);
     assert_eq!(parse_json(&lines[1])["schemaVersion"], 1);
     let (d_sh_ok, d_sh_out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
-    assert_eq!(d_sh_ok, 0, "doctor must pass after appending to non-newline-terminated shadow.jsonl:\n{d_sh_out}");
+    assert_eq!(
+        d_sh_ok, 0,
+        "doctor must pass after appending to non-newline-terminated shadow.jsonl:\n{d_sh_out}"
+    );
 
     for bad_shadow in [
         "{\"schemaVersion\":2,\"atUnix\":1,\"sessionId\":\"s0\"}\n",
@@ -2730,7 +3083,10 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
     assert_eq!(fresh_session["schemaVersion"], 1);
 
     let (d2_code, d2_out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
-    assert_eq!(d2_code, 0, "doctor must be healthy on valid v1 artifacts:\n{d2_out}");
+    assert_eq!(
+        d2_code, 0,
+        "doctor must be healthy on valid v1 artifacts:\n{d2_out}"
+    );
     let d2_json = parse_json(&d2_out);
     assert_eq!(d2_json["data"]["healthy"], true);
 }
@@ -2753,14 +3109,20 @@ fn init_scaffolds_packs_ci_wrapper_and_hooks_end_to_end() {
     assert!(!root.join(".lawgiver").exists());
 
     // 2. Full init writes config, all 5 starter packs + tests, CI workflow, wrapper, and hooks.
-    let (code, out, _) = run_cli(&[
-        "-C", &root_s, "init", "-p", "all", "-g", "-w", "-a", "all",
-    ]);
+    let (code, out, _) = run_cli(&["-C", &root_s, "init", "-p", "all", "-g", "-w", "-a", "all"]);
     assert_eq!(code, 0, "init must succeed:\n{out}");
     assert!(root.join("lawgiver.toml").is_file());
     for stem in ["core", "hooks", "skills", "security", "docs"] {
-        assert!(root.join(".lawgiver").join("laws").join(format!("{stem}.dl")).is_file());
-        assert!(root.join(".lawgiver").join("laws").join(format!("{stem}.test.toml")).is_file());
+        assert!(root
+            .join(".lawgiver")
+            .join("laws")
+            .join(format!("{stem}.dl"))
+            .is_file());
+        assert!(root
+            .join(".lawgiver")
+            .join("laws")
+            .join(format!("{stem}.test.toml"))
+            .is_file());
     }
     let ci_yml = fs::read_to_string(root.join(".github").join("workflows").join("lawgiver.yml"))
         .expect("read lawgiver.yml");
@@ -2769,7 +3131,11 @@ fn init_scaffolds_packs_ci_wrapper_and_hooks_end_to_end() {
     assert!(root.join("scripts").join("lawgiver.mjs").is_file());
     assert!(root.join(".claude").join("settings.json").is_file());
     assert!(root.join(".codex").join("hooks.json").is_file());
-    assert!(root.join(".github").join("hooks").join("lawgiver.json").is_file());
+    assert!(root
+        .join(".github")
+        .join("hooks")
+        .join("lawgiver.json")
+        .is_file());
 
     // 3. Re-running init without -f skips existing files; -f overwrites.
     let (skip_code, skip_out, _) = run_cli(&["-C", &root_s, "init"]);
@@ -2783,8 +3149,7 @@ fn init_scaffolds_packs_ci_wrapper_and_hooks_end_to_end() {
     assert_eq!(force_json["data"]["files"][0]["action"], "overwritten");
 
     // 4. Every generated starter law pack passes `lawgiver test` out of the box.
-    let (test_code, test_out, test_err) =
-        run_cli(&["-C", &root_s, "test", "-U", ".lawgiver/laws"]);
+    let (test_code, test_out, test_err) = run_cli(&["-C", &root_s, "test", "-U", ".lawgiver/laws"]);
     assert_eq!(
         test_code, 0,
         "generated starter suites must pass lawgiver test:\n{test_err}\n{test_out}"

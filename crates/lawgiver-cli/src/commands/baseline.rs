@@ -5,13 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lawgiver_core::cache::FlatCache;
-use lawgiver_core::finding::Finding;
-use lawgiver_core::schema::{
-    legacy_default_schema_version, validate_schema_version, BASELINE_SCHEMA_VERSION,
-};
+use lawgiver_core::finding::{Finding, Severity};
+use lawgiver_core::schema::BASELINE_SCHEMA_VERSION;
 use lawgiver_datalog::eval::evaluate_law;
 use lawgiver_extract::{ExtractOptions, LawDemand};
-use lawgiver_laws::dedup::deduplicate_findings;
 use lawgiver_laws::loader::{load_workspace_laws, LoadOptions};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -25,22 +22,18 @@ use crate::RunOutcome;
 pub const DEFAULT_BASELINE_PATH: &str = ".lawgiver/baseline.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BaselineEntry {
     pub law_id: String,
     pub file: String,
     pub symbol: String,
+    pub severity: Severity,
     pub count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BaselineSnapshot {
-    #[serde(
-        default = "legacy_default_schema_version",
-        alias = "schemaVersion",
-        alias = "schema_version"
-    )]
     pub version: u32,
     pub generated_at_unix: u64,
     pub entries: Vec<BaselineEntry>,
@@ -57,18 +50,27 @@ struct BaselineOutput {
 }
 
 pub fn build_baseline_snapshot(findings: &[Finding]) -> BaselineSnapshot {
-    let mut counts: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut counts: BTreeMap<(String, String, String, Severity), usize> = BTreeMap::new();
     for f in findings {
+        if f.severity == Severity::Shadow {
+            continue;
+        }
         *counts
-            .entry((f.law_id.clone(), f.file.clone(), f.symbol.clone()))
+            .entry((
+                f.law_id.clone(),
+                f.file.clone(),
+                f.symbol.clone(),
+                f.severity,
+            ))
             .or_insert(0) += 1;
     }
     let entries = counts
         .into_iter()
-        .map(|((law_id, file, symbol), count)| BaselineEntry {
+        .map(|((law_id, file, symbol, severity), count)| BaselineEntry {
             law_id,
             file,
             symbol,
+            severity,
             count,
         })
         .collect();
@@ -90,24 +92,32 @@ pub fn load_baseline_snapshot(path: &Path) -> Result<BaselineSnapshot, String> {
     }
     let snapshot: BaselineSnapshot = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid baseline JSON in `{}`: {e}", path.display()))?;
-    validate_schema_version("baseline", snapshot.version, BASELINE_SCHEMA_VERSION)
-        .map_err(|e| format!("invalid baseline `{}`: {e}", path.display()))?;
+    if snapshot.version != BASELINE_SCHEMA_VERSION {
+        return Err(format!(
+            "invalid baseline `{}`: unsupported baseline schema version {}; expected exactly {}",
+            path.display(),
+            snapshot.version,
+            BASELINE_SCHEMA_VERSION
+        ));
+    }
     Ok(snapshot)
 }
 
-/// Filters out findings covered by a baseline snapshot's `(law_id, file, symbol)` count budget.
+/// Filters out findings covered by a baseline snapshot's
+/// `(law_id, file, symbol, severity)` count budget.
 /// Returns `(remaining_findings, suppressed_count)`.
 pub fn apply_baseline(
     findings: Vec<Finding>,
     snapshot: &BaselineSnapshot,
 ) -> (Vec<Finding>, usize) {
-    let mut budgets: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut budgets: BTreeMap<(String, String, String, Severity), usize> = BTreeMap::new();
     for entry in &snapshot.entries {
         *budgets
             .entry((
                 entry.law_id.clone(),
                 entry.file.clone(),
                 entry.symbol.clone(),
+                entry.severity,
             ))
             .or_insert(0) += entry.count;
     }
@@ -115,7 +125,12 @@ pub fn apply_baseline(
     let mut remaining = Vec::with_capacity(findings.len());
     let mut suppressed = 0usize;
     for f in findings {
-        let key = (f.law_id.clone(), f.file.clone(), f.symbol.clone());
+        let key = (
+            f.law_id.clone(),
+            f.file.clone(),
+            f.symbol.clone(),
+            f.severity,
+        );
         if let Some(rem) = budgets.get_mut(&key) {
             if *rem > 0 {
                 *rem -= 1;
@@ -253,13 +268,9 @@ pub fn run<W: Write>(
             }
         }
     }
-    let (findings, _) = deduplicate_findings(raw_findings);
-    let snapshot = build_baseline_snapshot(&findings);
+    let snapshot = build_baseline_snapshot(&raw_findings);
 
-    let out_rel = opts
-        .output
-        .as_deref()
-        .unwrap_or(DEFAULT_BASELINE_PATH);
+    let out_rel = opts.output.as_deref().unwrap_or(DEFAULT_BASELINE_PATH);
     let out_path = resolve_path(cwd, out_rel);
     if out_path.is_file() {
         if let Err(err) = load_baseline_snapshot(&out_path) {
@@ -315,7 +326,7 @@ pub fn run<W: Write>(
 
     perf.counts.files_scanned = extraction.files_scanned;
     perf.counts.active_laws = workspace.law_set.laws.len();
-    perf.counts.findings = findings.len();
+    perf.counts.findings = raw_findings.len();
 
     write_ok(
         "baseline",
@@ -323,7 +334,7 @@ pub fn run<W: Write>(
             output_path: out_path.to_string_lossy().to_string(),
             files_scanned: extraction.files_scanned,
             laws_evaluated: workspace.law_set.laws.len(),
-            findings_recorded: findings.len(),
+            findings_recorded: raw_findings.len(),
             entries: snapshot.entries.len(),
         },
         started,
