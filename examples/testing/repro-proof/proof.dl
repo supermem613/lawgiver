@@ -1,0 +1,9 @@
+@schema 1
+@law proof/mute-violation
+@severity error
+@message "Proof violation: direct println macro call"
+@lang rust
+
+violation(F, L, C, M) :-
+    rust_macro_call(F, L, C, M, false),
+    M == "println".

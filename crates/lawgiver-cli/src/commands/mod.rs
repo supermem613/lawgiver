@@ -10,7 +10,9 @@ pub mod hook_install;
 pub mod init;
 pub mod laws;
 pub mod schema;
+pub mod shadow;
 pub mod test;
+pub mod test_repro;
 pub mod update;
 
 use std::io::Write;
@@ -38,6 +40,7 @@ pub fn dispatch<W1: Write, W2: Write>(
     match inv.command {
         CommandSpec::Enforce(opts) => enforce::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Hook(opts) => hook::run(opts, &inv.global, cwd, started, stdout),
+        CommandSpec::Shadow(opts) => shadow::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Laws(opts) => laws::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Test(opts) => test::run(opts, &inv.global, cwd, started, stdout),
         CommandSpec::Approve(opts) => approve::run(opts, &inv.global, cwd, started, stdout),
@@ -62,11 +65,19 @@ pub fn resolve_cache_dir(
 ) -> PathBuf {
     if let Some(dir) = cli_override {
         let p = PathBuf::from(dir);
-        return if p.is_absolute() { p } else { repo_root.join(p) };
+        return if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
     }
     if let Some(dir) = config_override {
         let p = PathBuf::from(dir);
-        return if p.is_absolute() { p } else { repo_root.join(p) };
+        return if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
     }
     default_cache_dir()
 }

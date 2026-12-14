@@ -1,0 +1,24 @@
+schema_version = 1
+law = "proof/mute-violation"
+
+[[case]]
+name = "positive"
+file = "src/positive.rs"
+code = "pub fn positive() {\n    println!(\"positive\");\n}\n"
+expect = "fail"
+expect_lines = [2]
+expect_count = 1
+
+[[case]]
+name = "benign"
+file = "src/benign.rs"
+code = "pub fn benign() {}\n"
+expect = "pass"
+
+[[case]]
+name = "exact"
+file = "src/exact.rs"
+code = "pub fn exact() {\n    println!(\"one\");\n    println!(\"two\");\n}\n"
+expect = "fail"
+expect_lines = [2, 3]
+expect_count = 2
