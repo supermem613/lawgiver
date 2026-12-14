@@ -103,8 +103,10 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
       - name: Build release binary
+        env:
+          SOURCE_DATE_EPOCH: "0"
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C debuginfo=0 -C strip=symbols -C link-arg=/Brepro' || runner.os == 'macOS' && '-C debuginfo=0 -C strip=symbols -C link-arg=-Wl,-no_uuid' || '-C debuginfo=0 -C strip=symbols -C link-arg=-Wl,--build-id=none' }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p lawgiver-cli
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
@@ -152,11 +154,13 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
       - name: Run macOS workspace tests
         run: cargo test --workspace --locked
       - name: Build and package macOS binaries
         shell: bash
+        env:
+          SOURCE_DATE_EPOCH: "0"
+          RUSTFLAGS: "-C debuginfo=0 -C strip=symbols -C link-arg=-Wl,-no_uuid"
         run: |
           mkdir -p dist
           cargo build --release --locked --target aarch64-apple-darwin -p lawgiver-cli
