@@ -4,6 +4,14 @@ Lawgiver is a single-binary Rust CLI that evaluates Datalog (`.dl`) laws against
 
 Lawgiver requires no database engine and no background daemon. It extracts facts in parallel across CPU cores, caches per-file facts as flat BLAKE3-addressed binary files in `~/.lawgiver/cache`, and evaluates laws with a stratified semi-naive Datalog engine.
 
+## 0.3.0 Behavior
+
+Lawgiver 0.3.0 uses Matrix v5: every public switch is a single-letter flag. Test selection uses `-n`, mutations use `-m`, law filtering uses `-l`, and mismatches carry exact `reproArgs`. Mismatch exit status is `1`; invalid setup or law filtering is `2`, and filtered cases are `notRun`.
+
+Baseline v2 is the only supported baseline format. It keys exact severity, and a severity change requires a separate baseline decision. `@severity shadow` captures reports and `.lawgiver/shadow.jsonl` findings, with no automatic promotion.
+
+Gort-style repositories may place a root `golden_paths.json` with `paths` and `guard_paths` arrays. Native Lawgiver extractors and `.dl` laws remain authoritative. Static `process_spawn` facts describe source or payload evidence only, not runtime process outcomes.
+
 ## Quick Start
 
 Lawgiver ships with no built-in laws enabled. It evaluates only the `.dl` files you place in `~/.lawgiver/laws/` (personal) and `<repo>/.lawgiver/laws/` (repository). Copyable starter laws live in `examples/`.

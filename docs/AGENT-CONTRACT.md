@@ -118,6 +118,33 @@ lawgiver test -l perf/no-await-in-loop examples/performance.test.toml
 
 Exit codes for `test`: `0` when all suites pass (including when no `*.test.toml` suites exist), `1` when any assertion or precision/recall threshold fails, `2` on invalid flags, bad syntax, or I/O error.
 
+## Scenario 8: Reproduce exact test mismatches
+
+Use Matrix v5 single-letter flags:
+
+```powershell
+lawgiver test -n 3 suite.test.toml
+lawgiver test -n 3 -m suite.test.toml
+lawgiver test -l security/no-secret-prefix suite.test.toml
+```
+
+`-n` selects one exact case. `-n <case> -m` mutates violation heads for exactly that case. `-l` filters one exact law. A mismatch returns exit `1` and includes `reproArgs` as the exact argument vector for reproduction. Invalid setup or law filtering returns exit `2`. Filtered cases report `notRun`.
+
+Corpus suites should be preceded by suite scalar fields and place all scalar `[[case]]` fields before `[case.files]`, `[case.fixtures]`, or `[case.hook]` sub-tables. Include at least 15 diverse hard negatives for heuristic rules.
+
+## Scenario 9: Use baseline v2 and shadow evidence
+
+Baseline v2 is the only supported baseline format:
+
+```powershell
+lawgiver baseline -o .lawgiver/baseline.json
+lawgiver enforce -U -b .lawgiver/baseline.json
+```
+
+Baseline keys use exact severity. A severity change requires a reviewed baseline decision. `@severity shadow` writes `.lawgiver/shadow.jsonl` and emits reports but never promotes automatically.
+
+`process_spawn` is static evidence from source or hook parsing. It does not prove runtime execution or an expanded shell result.
+
 ## Scenario 7: Inspect active laws, conflicts, and cache
 
 ```powershell

@@ -140,3 +140,47 @@ Lawgiver deduplicates laws and findings at three levels:
 3. **Finding site (Level 3)**: Duplicate findings at the same `(file, line, column, symbol)` site from the same law or with the same message collapse before output, keeping the highest severity.
 
 Run `lawgiver laws` to inspect active laws, layers, lock status, semantic hashes, and deduplication events.
+
+## Matrix v5 Test Contract
+
+All public CLI switches are single-letter Matrix v5 switches. Use `-n` for exact case selection and `-m` for exact mutation selection. Use `-l` for exact law filtering.
+
+```powershell
+lawgiver test -n 3 examples/security.test.toml
+lawgiver test -n 3 -m examples/security.test.toml
+lawgiver test -l security/no-hardcoded-secret-prefix examples/security.test.toml
+```
+
+Mismatch output carries `reproArgs`, the exact argument vector needed to reproduce the mismatch. Assertion or metric mismatch returns exit `1`. Invalid setup, TOML or I/O failure, and law-filter failure return exit `2`. Filtered suites report `notRun`.
+
+Heuristic laws use at least 15 diverse hard-negative fixtures or virtual files. Put suite scalars before sub-table headers. Do not place `[case.files]`, `[case.fixtures]`, or `[case.hook]` before the remaining scalar fields of a `[[case]]`.
+
+## Baseline v2
+
+Baseline v2 is the only supported format:
+
+```powershell
+lawgiver baseline -o .lawgiver/baseline.json
+lawgiver enforce -U -b .lawgiver/baseline.json
+```
+
+Keys include exact severity. A severity change is a distinct policy decision and must be reviewed before baselining. Shadow findings are reported separately and never auto-promote.
+
+## Static Process Spawn Facts
+
+`process_spawn` facts describe static source or hook evidence. They do not prove a runtime process ran, arguments were expanded as parsed, shell expansion succeeded, or the process exited successfully.
+
+Do not use `process_spawn` as an execution trace. Combine it with shell AST facts only where the static limitation is clear.
+
+## Golden Registry
+
+At repository root, Gort-style `golden_paths.json` may contain `paths` and `guard_paths` arrays:
+
+```json
+{
+  "paths": [],
+  "guard_paths": []
+}
+```
+
+Native JSON extractors and `.dl` laws remain authoritative. The registry routes golden coverage and does not weaken missing-file, parse, or self-registration guards.

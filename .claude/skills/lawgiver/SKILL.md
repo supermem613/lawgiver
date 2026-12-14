@@ -1,58 +1,63 @@
 ---
 name: lawgiver
-description: Use when authoring Lawgiver Datalog (.dl) laws, harvesting existing repo lints or tests into Lawgiver rules, writing statistical precision and recall test suites (*.test.toml), wiring Copilot CLI, Claude Code, or Codex CLI hooks, linting SKILL.md or AGENTS.md files, or rolling out baselines and CI gates.
-compatibility: Requires lawgiver CLI on PATH.
+description: Use when authoring Lawgiver Datalog (.dl) laws, calibrating test suites (*.test.toml), wiring agent hooks, routing golden registries, or rolling out shadow and CI gates.
+compatibility: Requires Lawgiver 0.3.0 CLI on PATH.
 metadata:
-  version: 0.2.0
+  version: 0.3.0
 ---
 
-# Lawgiver - Deterministic Policy Authoring, Testing, and Rollout
+# Lawgiver
 
-Lawgiver compiles declarative Datalog (`.dl`) laws over AST, Markdown, JSON, YAML, TOML, shell-AST, git-diff, and agent-hook facts into one deterministic enforcement engine.
+Lawgiver compiles `.dl` laws over code, text, data, git-diff, shell-AST, and agent-hook facts. Native extractors and Datalog guards remain the authority.
 
 ## Route by Task
 
-Pick the branch that matches the request and read its reference before editing `.dl` or `.test.toml` files.
-
 | Need | Read |
 |------|------|
-| Overview of every reference branch | [references/README.md](references/README.md) |
-| Author or refactor `.dl` laws for code, docs, JSON, or diffs | [references/author-laws.md](references/author-laws.md) |
-| Audit an existing repo's lints, scripts, CI checks, tests, or guidance and codify them into laws | [references/harvest-repo-guards.md](references/harvest-repo-guards.md) |
-| Design unit tests or statistical precision/recall corpora (`*.test.toml`) | [references/statistical-testing.md](references/statistical-testing.md) |
-| Author or wire Copilot CLI, Claude Code, or Codex CLI hooks | [references/agent-hooks/README.md](references/agent-hooks/README.md) |
-| Lint skill files and agent guidance instructions | [references/skill-linting.md](references/skill-linting.md) |
-| Roll out via shadow mode, baselines, approvals, CI anti-weakening, or profiling | [references/rollout-and-ci.md](references/rollout-and-ci.md) |
+| Author or refactor laws | [references/author-laws.md](references/author-laws.md) |
+| Audit repo guards and harvest laws | [references/harvest-repo-guards.md](references/harvest-repo-guards.md) |
+| Build unit or statistical corpus tests | [references/statistical-testing.md](references/statistical-testing.md) |
+| Wire Copilot, Claude, or Codex hooks | [references/agent-hooks/README.md](references/agent-hooks/README.md) |
+| Roll out shadow, baseline, and CI gates | [references/rollout-and-ci.md](references/rollout-and-ci.md) |
+| Register Gort-style golden paths | [references/golden-registry.md](references/golden-registry.md) |
+| Lint skill and agent guidance files | [references/skill-linting.md](references/skill-linting.md) |
+| Browse every reference | [references/README.md](references/README.md) |
 
-## Core Workflow
+## Matrix v5
 
-Run this loop for every law change. Each step ends on a checkable exit state.
+Use only public single-letter flags. Query `lawgiver schema -s`, `lawgiver schema -r`, and `lawgiver schema <command>` before invoking unfamiliar commands. Reject long and multi-character public flags.
 
-1. **Query live CLI contracts first.** Run `lawgiver schema -s` for commands and flags, `lawgiver schema -r` for the active fact relation catalog, and `lawgiver doctor` for workspace health. Rely on live `schema` output rather than memory.
-   - *Done when:* exact relation names, arities, and single-letter flags for the task are verified from CLI output.
-2. **Load the branch reference.** Open only the reference file(s) from the routing table above that match the active task.
-   - *Done when:* the target relation set, test strategy (unit vs statistical corpus), and rollout tier are chosen.
-3. **Write laws and sibling tests together (Red -> Green).** Author `.dl` rules with `@law`, `@severity`, `@message`, `@fix`, and `@lang` (when language-scoped). Add sibling `<stem>.test.toml` cases covering true positives, exact line numbers (`expect_lines`), hard-negative false-positive traps, and bypass attempts.
-   - *Done when:* new test cases fail against an intentionally broken rule or unfixed fixture and pass against the authored `.dl` law.
-4. **Verify accuracy and speed.** Run `lawgiver test <path-or-dir>` and inspect precision, recall, `fp`, and `fnCount`. Run `lawgiver enforce -U -z` on the target repo to check real-world findings and timing.
-   - *Done when:* every suite passes its `min_precision` and `min_recall` thresholds, `lawgiver doctor` reports zero conflicts, and scan latency stays within budget.
-5. **Choose the safe rollout tier.** Start noisy or legacy-repo laws in `@severity shadow` or snapshot existing debt with `lawgiver baseline -o .lawgiver/baseline.json`, then enforce new regressions with `lawgiver enforce -U -b .lawgiver/baseline.json` and CI `lawgiver diff -r origin/main`.
-   - *Done when:* rollout mode matches the repo's existing debt and CI/hook integration is verified with a real invocation.
+Core test contract:
 
-## Standing Rules
+- `-n <index>` selects one exact corpus case or reproducer.
+- `-n <index> -m` selects an exact case and mutes violation heads for mutation proof.
+- `reproArgs` is the exact argument vector needed to reproduce a mismatch.
+- A mismatch exits `1`; invalid setup or law-filter failures exit `2`.
+- `notRun` is the explicit result for filtered or non-selected cases.
 
-- **Matrix v5 flags:** Lawgiver uses single-letter short flags (such as `-f`, `-l`, `-U`, `-z`, `-b`, `-r`, `-a`). Run `lawgiver schema <cmd>` before invoking any subcommand you have not verified in this session.
-- **Policy in `.dl`, facts in extractors:** Express every allowlist, path carve-out, and heuristic predicate in `.dl` rules rather than hardcoding policy into extractors or wrapper scripts.
-- **Sibling tests only:** Place tests in `<stem>.test.toml` beside `<stem>.dl`; keep `.dl` files free of inline test blocks.
-- **Host-neutral hook logic:** Match parsed shell AST relations (`shell_cmd`, `shell_arg`, `shell_io`, `shell_opaque`) and `hook_event`/`hook_tool_kind` so one hook law protects Copilot CLI, Claude Code, and Codex CLI identically.
-- **Personal guardrails:** Mark user-owned global laws with `@locked true` so project configs can only tighten them.
+Core rollout contract:
+
+- Baseline format v2 is the only supported format.
+- Baselines key exact severity, so changing severity requires a separate baseline decision.
+- Shadow severity captures findings in `.lawgiver/shadow.jsonl` and reports calibration data. Shadow never auto-promotes.
+- `process_spawn` facts are static facts from source or hook parsing, not runtime evidence. Do not infer command execution, expansion, or exit status from them.
+- Root `golden_paths.json` is a Gort-style registry convention. Native Lawgiver JSON parsing and `.dl` laws decide actual validity and enforcement.
+
+## Workflow
+
+1. Query live schema and relation contracts.
+2. Load only the matching reference.
+3. Author `.dl` laws and sibling `.test.toml` cases together.
+4. Add exact positive lines and at least 15 diverse hard-negative corpus cases for heuristic rules.
+5. Run `lawgiver test <path-or-dir>`, audit reproArgs and mutation mismatches, then run `lawgiver enforce -U -z`.
+6. Capture shadow findings, review them, and decide promotion manually.
+7. For checked-in debt, write baseline v2, run exact-severity enforcement, and gate CI with `lawgiver diff -r origin/main`.
 
 ## Verification Checklist
 
-Confirm every applicable gate before reporting completion:
-
-- `lawgiver laws` lists every new law with the intended `@severity`, `@decision`, and `@lang`.
-- `lawgiver test <suite-or-dir>` passes with `failed: 0` and meets `min_precision` / `min_recall`.
-- `lawgiver enforce -U -z` exits cleanly (or shows only expected baselined/shadowed findings) with acceptable extraction and solve milliseconds.
-- `lawgiver doctor` reports `healthy: true` with zero `W110` guidance-vs-hook conflicts.
-- For hook changes: `lawgiver hook -f <copilot|claude|codex>` tested with both an allow payload and a block payload returns the expected JSON contract.
+- Active laws show the intended `@severity`, `@decision`, and `@lang`.
+- Test suites pass with exact lines and corpus thresholds.
+- Shadow reports contain no unreviewed false positives.
+- Baselines use v2 keying.
+- Golden registries keep native guards authoritative.
+- Hooks return the expected JSON contract and fail closed on setup errors.

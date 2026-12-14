@@ -150,3 +150,10 @@ Language-specific extractors emit prefixed relations when a law needs syntax or 
 | `rust_method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
 | `ts_jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | JSX element attribute name and value |
 | `ts_global_access(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Access to browser or Node global object (`window.*`, `document.*`, `process.env`) |
+| `process_spawn(File, Line, Col, Module, Api)` | `code` | `ts` | `str, int, int, str, str` | Statically resolved Node child_process call fact for `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync`, or `fork` |
+
+## Static Process Spawn Fact
+
+`process_spawn` is static evidence for source or hook parsing. It records a syntactic process or spawn intent. It does not include runtime argument expansion, shell expansion success, process start confirmation, process exit status, or result data.
+
+Laws that inspect `process_spawn` must describe the static boundary. Dynamic binaries and unresolved shell constructs may not emit complete facts. Use hook shell relations only for payload evidence, never for a runtime claim.

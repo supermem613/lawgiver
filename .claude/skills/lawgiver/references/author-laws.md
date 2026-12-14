@@ -1,45 +1,61 @@
-# Authoring Datalog (`.dl`) Laws
+# Authoring Datalog Laws
 
-Discover live fact relations before drafting any rule:
+Discover live fact relations and exact command switches before drafting rules:
 
-```bash
+```powershell
 lawgiver schema -r
+lawgiver schema enforce
 ```
+
+## Matrix v5 CLI
+
+Every public flag uses one hyphen and one ASCII letter, for example `-l`, `-n`, `-m`, `-U`, `-z`, `-b`, `-r`, and `-f`. Long flags and multi-character flags are invalid.
+
+Use `lawgiver test -n <index>` for exact case selection, `lawgiver test -n <index> -m` for exact mutation proof, and `lawgiver test -l <law-id>` for law filtering.
+
+Mismatch output must include `reproArgs`, the exact argument vector for reproducing it. A mismatch is exit `1`. Invalid setup or law-filter failure is exit `2`, and a filtered case is `notRun`.
 
 ## Directives
 
-Place directives directly above the rules for each law. A file may contain multiple `@law` blocks; helper predicates declared inside a block are scoped to that law.
-
 | Directive | Purpose |
 |-----------|---------|
-| `@law <namespace/name>` | Unique kebab-case ID (for example `arch/no-circular-imports`) |
-| `@severity error\|warning\|info\|shadow` | Failure level; `shadow` logs to `.lawgiver/shadow.jsonl` without failing exit codes |
-| `@decision deny\|ask\|warn\|allow` | Hook enforcement action (default `deny` for hook laws) |
-| `@message "..."` | Short human- and agent-readable explanation |
-| `@fix "..."` | Concrete action to resolve the violation |
-| `@context "..."` | Recovery guidance injected back into the coding agent after a hook block or warn |
-| `@lang <lang>` | Restricts evaluation to one language (`rust`, `typescript`, `javascript`, `python`, `go`, `csharp`, `markdown`, `json`, `hook`) |
-| `@locked true` | Prevents project configs from disabling or weakening a user-level law |
+| `@law <namespace/name>` | Stable law ID |
+| `@severity error\|warning\|info\|shadow` | Severity and enforcement behavior |
+| `@decision deny\|ask\|warn\|allow` | Hook decision override |
+| `@message "..."` | Default diagnostic |
+| `@fix "..."` | Resolution guidance |
+| `@context "..."` | Hook recovery guidance |
+| `@lang <tag>` | Language or format scope |
+| `@locked true` | Personal guard cannot be weakened |
 
-## Violation Head Shapes
+## Static Process Facts
 
-Emit violations with either 4 or 5 terms:
+`process_spawn` facts report static source or payload evidence. They do not prove runtime execution, arguments after expansion, shell outcome, or process exit status.
 
-- `violation(File, Line, Col, Detail)` uses the law's `@message` and renders `Detail` as the diagnostic subject.
-- `violation(File, Line, Col, Detail, CustomMsg)` overrides `@message` per match when dynamic context (such as a cycle path or line count) makes fixes faster.
+Use hook shell facts and source call facts together only when the law can state that limitation explicitly. A dynamic binary, opaque shell pipe, or expanded argument may be absent or unresolved. Treat `process_spawn` as an evidence fact, not a runtime trace.
 
-## Built-In Predicates and Stratification
+## Baselines
 
-Available built-ins: `contains(S, Sub)`, `contains_ci(S, Sub)`, `starts_with(S, Prefix)`, `ends_with(S, Suffix)`, `matches(S, Regex)`, `glob_match(Path, Glob)`, `ancestor_has(Dir, Marker)`.
+Baseline v2 is the only supported format. It records exact severity keying; changing severity is not the same key. Create and enforce with:
 
-- **Regex syntax:** `matches/2` uses Rust `regex` syntax (no lookahead/lookbehind). Escape backslashes twice inside `.dl` double-quoted strings (`"\\\\bfoo\\\\b"`).
-- **Stratified negation:** Prefix negative goals with `!pred(...)`. Bind every variable appearing inside a negated predicate or comparison (`<`, `>`, `!=`) in a positive body goal first. Keep recursion monotonic (positive cycles only; place negation on a lower stratum).
-- **Multi-file graph rules:** Build recursive relations over `import(From, To)` or `call_edge(File, Caller, Callee, Line, Col)` for circular dependency checks, layer boundary rules, and dead-export detection.
-- **Diff-scoped rules:** Join against `git_changed_file(File, Status)` or `git_changed_line(File, Line)` so strict rules check only lines touched in the active change. Lawgiver runs `git diff` only when an active law references those relations.
+```powershell
+lawgiver baseline -o .lawgiver/baseline.json
+lawgiver enforce -U -b .lawgiver/baseline.json
+```
 
-## Scope and Precision Patterns
+Do not describe or support older baseline formats.
 
-- **Tag `@lang` whenever possible.** Scoping a Rust rule with `@lang rust` avoids scanning Markdown, JSON, and TypeScript files.
-- **Prefer AST relations over raw text.** Use `call`, `import`, `rust_unsafe`, `md_prose_line`, `json_key`, or `shell_cmd` instead of `text_line` regexes so comments, string literals, and code fences stay noise-free.
-- **Exclude test and boundary modules explicitly** using `glob_match(File, "**/*_test.rs")`, `fn_in_test`, or helper predicates like `allowed_boundary(File)` so exceptions remain transparent and auditable.
-- **Deduplicate noisy lines.** When a rule joins on multiple sub-facts per line, project a clean helper relation `flagged(File, Line, Col, Detail)` before emitting `violation(...)`.
+## Golden Registries
+
+Root `golden_paths.json` may use Gort-style `paths` and `guard_paths` arrays. Keep native `.dl` laws and extractors authoritative. The registry is an orchestration aid and may not replace validation or enforcement.
+
+Register files that native guards cannot or should not infer. When adding a golden registry entry, ensure the native law can prove or audit the file and add a regression case.
+
+## Precision
+
+- Prefer AST relations over raw text.
+- Tag `@lang` whenever possible.
+- Scope test and boundary exceptions in `.dl`.
+- Put exact `expect_lines` in sibling tests.
+- Heuristic laws require 15 or more diverse hard negatives.
+- Shadow findings require manual review. There is no auto-promotion.
