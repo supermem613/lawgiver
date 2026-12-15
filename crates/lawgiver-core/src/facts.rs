@@ -1425,6 +1425,19 @@ macro_rules! range_col0_fixed {
     }};
 }
 
+#[inline]
+fn gallop_col0_end<const N: usize>(rows: &[[FactValue; N]], start: usize) -> usize {
+    let val = rows[start][0];
+    let mut step = 1usize;
+    let mut hi = start + 1;
+    while hi < rows.len() && rows[hi][0] == val {
+        step <<= 1;
+        hi = start.saturating_add(step).min(rows.len());
+    }
+    let lo = start + (step >> 1);
+    lo + rows[lo..hi].partition_point(|r| r[0] == val)
+}
+
 impl FactRelation {
     pub fn new() -> Self {
         Self::default()
@@ -1464,6 +1477,61 @@ impl FactRelation {
             RelationStorage::Arity7(v) => FactRelationIter::Arity7(v.iter()),
             RelationStorage::Arity8(v) => FactRelationIter::Arity8(v.iter()),
             RelationStorage::General(v) => FactRelationIter::General(v.iter()),
+        }
+    }
+
+    /// Returns the number of tuples whose column 0 equals `col0` in O(log N).
+    #[inline]
+    pub fn range_len_by_col0(&self, col0: FactValue) -> usize {
+        self.range_by_col0(col0).len()
+    }
+
+    /// Invokes `f(col0_val, run_iter)` once for each distinct column-0 value in sorted order,
+    /// using exponential galloping + binary search to jump over contiguous runs in O(log run_len).
+    #[inline]
+    pub fn for_each_col0_run<E, F>(&self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(FactValue, FactRelationIter<'_>) -> Result<(), E>,
+    {
+        macro_rules! walk_runs_fixed {
+            ($rows:expr, $variant:ident) => {{
+                let mut start = 0usize;
+                let len = $rows.len();
+                while start < len {
+                    let col0 = $rows[start][0];
+                    let end = gallop_col0_end($rows, start);
+                    f(col0, FactRelationIter::$variant($rows[start..end].iter()))?;
+                    start = end;
+                }
+                Ok(())
+            }};
+        }
+
+        match &self.storage {
+            RelationStorage::Empty => Ok(()),
+            RelationStorage::Arity1(v) => walk_runs_fixed!(v, Arity1),
+            RelationStorage::Arity2(v) => walk_runs_fixed!(v, Arity2),
+            RelationStorage::Arity3(v) => walk_runs_fixed!(v, Arity3),
+            RelationStorage::Arity4(v) => walk_runs_fixed!(v, Arity4),
+            RelationStorage::Arity5(v) => walk_runs_fixed!(v, Arity5),
+            RelationStorage::Arity6(v) => walk_runs_fixed!(v, Arity6),
+            RelationStorage::Arity7(v) => walk_runs_fixed!(v, Arity7),
+            RelationStorage::Arity8(v) => walk_runs_fixed!(v, Arity8),
+            RelationStorage::General(v) => {
+                let mut start = 0usize;
+                let len = v.len();
+                while start < len {
+                    let Some(&col0) = v[start].first() else {
+                        start += 1;
+                        continue;
+                    };
+                    let end = start
+                        + v[start..].partition_point(|r| r.first().is_some_and(|&c| c == col0));
+                    f(col0, FactRelationIter::General(v[start..end].iter()))?;
+                    start = end;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2414,5 +2482,16 @@ mod tests {
         assert_eq!(mixed_blob[0], 2);
         let decoded_mixed = FactRelation::decode_binary(&mixed_blob, 10).expect("mixed decode");
         assert_eq!(decoded_mixed.len(), 2);
+
+        // Verify for_each_col0_run groups all sorted runs accurately via galloping.
+        let mut seen_runs = Vec::new();
+        decoded
+            .for_each_col0_run(|col0, iter| -> Result<(), ()> {
+                seen_runs.push((col0, iter.len()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen_runs.len(), 100);
+        assert_eq!(seen_runs.iter().map(|(_, n)| *n).sum::<usize>(), 20_000);
     }
 }

@@ -480,6 +480,122 @@ fn is_inlineable_filter(filter: &CompiledFilter<'_>) -> bool {
     )
 }
 
+fn select_next_atom(
+    remaining: &[(usize, CompiledAtom<'_>)],
+    bound_vars: &[bool],
+    any_bound: bool,
+    filters: &[CompiledFilter<'_>],
+    filter_applied: &[bool],
+    delta_override: Option<(usize, &RelationMap)>,
+    ctx: &EvalCtx<'_, '_>,
+) -> usize {
+    if remaining.len() == 1 {
+        return 0;
+    }
+
+    let mut best_idx = 0usize;
+    let mut best_score = (u8::MAX, usize::MAX);
+
+    for (pos, &(lit_idx, ref atom)) in remaining.iter().enumerate() {
+        let (base_source, derived_source) = match delta_override {
+            Some((target_idx, delta_map)) if target_idx == lit_idx => {
+                (None, delta_map.get(atom.predicate))
+            }
+            _ => (
+                ctx.base_db.relation(atom.predicate),
+                ctx.derived.get(atom.predicate),
+            ),
+        };
+        let base_len = base_source.map_or(0, FactRelation::len);
+        let derived_len = derived_source.map_or(0, BTreeSet::len);
+
+        let mut ground_non_col0 = 0usize;
+        let mut has_bound_var = false;
+        let mut col0_bound = false;
+        let mut col0_ground: Option<FactValue> = None;
+        let mut col0_new_var: Option<usize> = None;
+
+        for (col, term) in atom.terms.iter().enumerate() {
+            match *term {
+                CompiledTerm::Wildcard => {}
+                CompiledTerm::Ground(v) => {
+                    if col == 0 {
+                        col0_ground = Some(v);
+                    } else {
+                        ground_non_col0 += 1;
+                    }
+                }
+                CompiledTerm::Var(slot) => {
+                    if bound_vars[slot] {
+                        has_bound_var = true;
+                        if col == 0 {
+                            col0_bound = true;
+                        }
+                    } else if col == 0 {
+                        col0_new_var = Some(slot);
+                    }
+                }
+            }
+        }
+
+        let mut est = if let (Some(v), Some(base_rows), None) =
+            (col0_ground, base_source, derived_source)
+        {
+            base_rows.range_len_by_col0(v)
+        } else {
+            base_len.saturating_add(derived_len)
+        };
+
+        for _ in 0..ground_non_col0 {
+            est = est.div_ceil(8);
+        }
+
+        if let Some(slot0) = col0_new_var {
+            let has_col0_filter = filters.iter().enumerate().any(|(idx, f)| {
+                !filter_applied[idx]
+                    && is_inlineable_filter(f)
+                    && filter_depends_only_on_slot(f, slot0, bound_vars)
+            });
+            if has_col0_filter {
+                est = est.div_ceil(4);
+            }
+        }
+
+        let tier = if !any_bound || (has_bound_var && (col0_bound || col0_ground.is_some())) {
+            0
+        } else if has_bound_var {
+            1
+        } else {
+            2
+        };
+
+        let score = (tier, est);
+        if score < best_score {
+            best_score = score;
+            best_idx = pos;
+        }
+    }
+
+    best_idx
+}
+
+#[inline]
+fn filter_depends_only_on_slot(
+    filter: &CompiledFilter<'_>,
+    slot0: usize,
+    bound_vars: &[bool],
+) -> bool {
+    let check = |term: CompiledTerm| match term {
+        CompiledTerm::Var(slot) => slot == slot0 || bound_vars[slot],
+        CompiledTerm::Wildcard | CompiledTerm::Ground(_) => true,
+    };
+    match filter {
+        CompiledFilter::Compare { left, right, .. }
+        | CompiledFilter::StringPred { left, right, .. } => check(*left) && check(*right),
+        _ => false,
+    }
+}
+
 fn eval_clause(
     clause: &Clause,
     base_db: &FactDatabase,
@@ -558,7 +674,37 @@ fn eval_clause(
         return Ok(Vec::new());
     }
 
-    for (lit_idx, atom) in pos_atoms {
+    // Fast fail if any positive atom has zero candidate rows.
+    for &(lit_idx, ref atom) in &pos_atoms {
+        let (base_source, derived_source) = match delta_override {
+            Some((target_idx, delta_map)) if target_idx == lit_idx => {
+                (None, delta_map.get(atom.predicate))
+            }
+            _ => (
+                ctx.base_db.relation(atom.predicate),
+                ctx.derived.get(atom.predicate),
+            ),
+        };
+        let count = base_source.map_or(0, FactRelation::len)
+            + derived_source.map_or(0, BTreeSet::len);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+    }
+
+    let mut remaining_atoms = pos_atoms;
+    while !remaining_atoms.is_empty() {
+        let any_bound = bound_vars.iter().any(|&b| b);
+        let best_pos = select_next_atom(
+            &remaining_atoms,
+            &bound_vars,
+            any_bound,
+            &filters,
+            &filter_applied,
+            delta_override,
+            &ctx,
+        );
+        let (lit_idx, atom) = remaining_atoms.swap_remove(best_pos);
         let (base_source, derived_source): (Option<&FactRelation>, Option<&BTreeSet<Vec<FactValue>>>) =
             match delta_override {
                 Some((target_idx, delta_map)) if target_idx == lit_idx => {
@@ -631,42 +777,129 @@ fn eval_clause(
             let const_col0 = const_cols
                 .iter()
                 .find_map(|&(c, v)| (c == 0).then_some(v));
+            let col0_new_slot = new_var_cols
+                .iter()
+                .find_map(|&(c, slot)| (c == 0).then_some(slot));
             let mut scratch = base_env.clone();
-
-            let mut visit_tuple = |tuple: &[FactValue]| -> Result<(), DatalogError> {
-                if tuple.len() != arity {
-                    return Ok(());
-                }
-                if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
-                    return Ok(());
-                }
-                if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
-                    return Ok(());
-                }
-                for &(col, slot) in &new_var_cols {
-                    scratch[slot] = Some(tuple[col]);
-                }
-                if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
-                    return Ok(());
-                }
-                next_envs.push(scratch.clone());
-                Ok(())
-            };
 
             if let Some(base_rows) = base_source {
                 if let Some(col0_val) = const_col0 {
                     for tuple in base_rows.range_by_col0(col0_val) {
-                        visit_tuple(tuple)?;
+                        if tuple.len() != arity
+                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                            || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                        {
+                            continue;
+                        }
+                        for &(col, slot) in &new_var_cols {
+                            scratch[slot] = Some(tuple[col]);
+                        }
+                        if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
+                            continue;
+                        }
+                        next_envs.push(scratch.clone());
+                    }
+                } else if let Some(slot0) = col0_new_slot {
+                    // Partition inline filters into those that depend only on col-0 (plus prior
+                    // bound vars) vs the rest. When col-0 filters exist, jump over entire sorted
+                    // col-0 runs in O(log run_len) whenever a distinct col-0 value is rejected.
+                    let mut bound_plus_col0 = bound_vars.clone();
+                    bound_plus_col0[slot0] = true;
+                    let mut col0_filter_indices = Vec::new();
+                    let mut rest_filter_indices = Vec::new();
+                    for &idx in &inline_filter_indices {
+                        if filter_is_ready(&filters[idx], &bound_plus_col0) {
+                            col0_filter_indices.push(idx);
+                        } else {
+                            rest_filter_indices.push(idx);
+                        }
+                    }
+                    if !col0_filter_indices.is_empty() {
+                        let mut col0_runner =
+                            InlineFilterRunner::new(&col0_filter_indices, &filters);
+                        let mut rest_runner =
+                            InlineFilterRunner::new(&rest_filter_indices, &filters);
+                        base_rows.for_each_col0_run(|col0_val, run_iter| -> Result<(), DatalogError> {
+                            scratch[slot0] = Some(col0_val);
+                            if !col0_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
+                                return Ok(());
+                            }
+                            for tuple in run_iter {
+                                if tuple.len() != arity
+                                    || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                    || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                                {
+                                    continue;
+                                }
+                                for &(col, slot) in &new_var_cols {
+                                    if col != 0 {
+                                        scratch[slot] = Some(tuple[col]);
+                                    }
+                                }
+                                if !rest_runner.matches(
+                                    &filters,
+                                    &scratch,
+                                    ctx.cache,
+                                    ctx.interner,
+                                )? {
+                                    continue;
+                                }
+                                next_envs.push(scratch.clone());
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        for tuple in base_rows {
+                            if tuple.len() != arity
+                                || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                            {
+                                continue;
+                            }
+                            for &(col, slot) in &new_var_cols {
+                                scratch[slot] = Some(tuple[col]);
+                            }
+                            if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)?
+                            {
+                                continue;
+                            }
+                            next_envs.push(scratch.clone());
+                        }
                     }
                 } else {
                     for tuple in base_rows {
-                        visit_tuple(tuple)?;
+                        if tuple.len() != arity
+                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                            || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                        {
+                            continue;
+                        }
+                        for &(col, slot) in &new_var_cols {
+                            scratch[slot] = Some(tuple[col]);
+                        }
+                        if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
+                            continue;
+                        }
+                        next_envs.push(scratch.clone());
                     }
                 }
             }
             if let Some(derived_rows) = derived_source {
                 for tuple in derived_rows {
-                    visit_tuple(tuple.as_slice())?;
+                    let tuple = tuple.as_slice();
+                    if tuple.len() != arity
+                        || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                        || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                    {
+                        continue;
+                    }
+                    for &(col, slot) in &new_var_cols {
+                        scratch[slot] = Some(tuple[col]);
+                    }
+                    if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
+                        continue;
+                    }
+                    next_envs.push(scratch.clone());
                 }
             }
         } else if !join_cols.is_empty() {
@@ -817,6 +1050,65 @@ fn eval_clause(
                                     }
                                 }
                             }
+                        } else if single_col0_join {
+                            base_rows.for_each_col0_run(|col0_val, run_iter| -> Result<(), DatalogError> {
+                                let Some(env_indices) = env_index.get(&JoinKey::One(col0_val))
+                                else {
+                                    return Ok(());
+                                };
+                                if env_indices.len() == 1 {
+                                    scratch.copy_from_slice(&envs[env_indices[0]]);
+                                    for tuple in run_iter {
+                                        if tuple.len() != arity
+                                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                            || dup_new_cols
+                                                .iter()
+                                                .any(|&(c, p)| tuple[c] != tuple[p])
+                                        {
+                                            continue;
+                                        }
+                                        for &(col, slot) in &new_var_cols {
+                                            scratch[slot] = Some(tuple[col]);
+                                        }
+                                        if !inline_runner.matches(
+                                            &filters,
+                                            &scratch,
+                                            ctx.cache,
+                                            ctx.interner,
+                                        )? {
+                                            continue;
+                                        }
+                                        next_envs.push(scratch.clone());
+                                    }
+                                } else {
+                                    for tuple in run_iter {
+                                        if tuple.len() != arity
+                                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                            || dup_new_cols
+                                                .iter()
+                                                .any(|&(c, p)| tuple[c] != tuple[p])
+                                        {
+                                            continue;
+                                        }
+                                        for &env_idx in env_indices {
+                                            scratch.copy_from_slice(&envs[env_idx]);
+                                            for &(col, slot) in &new_var_cols {
+                                                scratch[slot] = Some(tuple[col]);
+                                            }
+                                            if !inline_runner.matches(
+                                                &filters,
+                                                &scratch,
+                                                ctx.cache,
+                                                ctx.interner,
+                                            )? {
+                                                continue;
+                                            }
+                                            next_envs.push(scratch.clone());
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            })?;
                         } else {
                             for tuple in base_rows {
                                 if tuple.len() != arity
