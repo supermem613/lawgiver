@@ -667,7 +667,9 @@ fn collect_files_prunes_excluded_dir_subtrees_without_over_pruning() {
     assert!(!dir_prune_set.is_match("src"));
     assert!(!dir_prune_set.is_match("src/keep"));
 
-    let collected = crate::collect_files(&dir, &[], &exclude_set, &dir_prune_set).expect("collect");
+    let collected = crate::collect_files_with_walk(&dir, &[], &exclude_set, &dir_prune_set)
+        .expect("collect")
+        .files;
     let rels: Vec<&str> = collected.iter().map(|c| c.rel_path.as_str()).collect();
     assert_eq!(rels, vec!["src/keep/app.ts"]);
 
@@ -724,6 +726,139 @@ fn workspace_snapshot_invalidates_on_rapid_edit_and_file_add() {
         .expect("third extract");
     assert_eq!(third.files_scanned, 2);
     assert!(third.db.interner.get("gamma").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn cached_git_status_validates_and_invalidates_soundly() {
+    let dir = std::env::temp_dir().join(format!(
+        "lawgiver_git_snap_test_{}",
+        std::process::id()
+    ));
+    let cache_dir = std::env::temp_dir().join(format!(
+        "lawgiver_git_snap_cache_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(dir.join("src")).expect("create src");
+    std::fs::create_dir_all(dir.join(".lawgiver").join("laws")).expect("create .lawgiver/laws");
+    std::fs::write(dir.join("src").join("a.ts"), "export const a = 1;\n").expect("write a.ts");
+    std::fs::write(dir.join(".lawgiver").join("laws").join("a.dl"), "// law\n")
+        .expect("write a.dl");
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let exclude = crate::build_globset(&[]).expect("exclude");
+    let prune = crate::build_dir_prune_globset(&[]).expect("prune");
+    let walk = crate::collect_files_with_walk(&dir, &[], &exclude, &prune).expect("walk");
+    assert!(walk.skipped_dirs.iter().any(|d| d == ".lawgiver"));
+
+    let cached = crate::git_index::build_cached_git_status(&dir, &walk, false, b"", None)
+        .expect("build cached git status");
+    assert!(
+        cached.unignored_extra_roots.iter().any(|r| r == ".lawgiver"),
+        "non-gitignored .lawgiver must be tracked in unignored_extra_roots"
+    );
+    assert!(crate::git_index::validate_cached_git_status(
+        &dir,
+        &cached,
+        &walk,
+        false,
+        u64::MAX
+    ));
+    // Demanding unified diff when cached status did not include it must miss.
+    assert!(!crate::git_index::validate_cached_git_status(
+        &dir,
+        &cached,
+        &walk,
+        true,
+        u64::MAX
+    ));
+
+    // Adding an untracked file inside skipped-but-unignored `.lawgiver` must invalidate.
+    let new_law = dir.join(".lawgiver").join("laws").join("b.dl");
+    std::fs::write(&new_law, "// new\n").expect("write b.dl");
+    assert!(!crate::git_index::validate_cached_git_status(
+        &dir,
+        &cached,
+        &walk,
+        false,
+        u64::MAX
+    ));
+    std::fs::remove_file(&new_law).expect("remove b.dl");
+    assert!(crate::git_index::validate_cached_git_status(
+        &dir,
+        &cached,
+        &walk,
+        false,
+        u64::MAX
+    ));
+
+    // Modifying `.git/index` via `git add` must invalidate even if candidate_files look unchanged.
+    std::fs::write(dir.join("src").join("a.ts"), "export const a = 2;\n").expect("edit a.ts");
+    run_git(&["add", "src/a.ts"]);
+    assert!(!crate::git_index::validate_cached_git_status(
+        &dir,
+        &cached,
+        &walk,
+        false,
+        u64::MAX
+    ));
+
+    // Full extract_paths roundtrip with git_changed_file demand must reflect live git state.
+    let registry = ExtractorRegistry::with_builtins();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(&cache_dir, &dir);
+    let mut demanded = std::collections::BTreeSet::new();
+    demanded.insert(lawgiver_core::facts::REL_GIT_CHANGED_FILE.to_owned());
+    let opts = ExtractOptions {
+        law_demands: Some(vec![LawDemand {
+            relations: demanded,
+            lang: None,
+        }]),
+        ..ExtractOptions::default()
+    };
+    let out1 = registry
+        .extract_paths(&dir, &[], Some(&cache), &opts)
+        .expect("extract staged change");
+    assert!(
+        out1.db
+            .relation(lawgiver_core::facts::REL_GIT_CHANGED_FILE)
+            .map_or(0, |r| r.len())
+            >= 1,
+        "staged edit to src/a.ts must produce git_changed_file"
+    );
+
+    run_git(&["commit", "-q", "-m", "update a"]);
+    let out2 = registry
+        .extract_paths(&dir, &[], Some(&cache), &opts)
+        .expect("extract clean after commit");
+    assert_eq!(
+        out2.db
+            .relation(lawgiver_core::facts::REL_GIT_CHANGED_FILE)
+            .map_or(0, |r| r.len()),
+        0,
+        "committing staged edit must clear git_changed_file"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cache_dir);

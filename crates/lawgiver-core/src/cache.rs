@@ -11,7 +11,7 @@ use crate::CoreError;
 pub const BACKLINK_FILE: &str = "repo.json";
 pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
 const CACHE_KEY_PREFIX: &[u8] = b"lawgiver-cache-v1\0";
-const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"LGWS\x03\x00\x00\x00";
+const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"LGWS\x04\x00\x00\x00";
 const _: () = assert!(CACHE_SCHEMA_VERSION == 1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +23,23 @@ pub struct SnapshotFileStat {
     pub mtime_nanos: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedGitStatus {
+    pub includes_unified_diff: bool,
+    pub git_meta_manifest: Vec<SnapshotFileStat>,
+    pub tracked_extra_manifest: Vec<SnapshotFileStat>,
+    pub skipped_dirs: Vec<String>,
+    pub skipped_files: Vec<String>,
+    pub ignored_symlinks: Vec<String>,
+    pub unignored_extra_roots: Vec<String>,
+    /// Gitignored subdirectories discovered beneath `unignored_extra_roots` (for example
+    /// `resources/decisions-runtime` or `native/webview2-host/bin`), pruned on live re-walks.
+    pub ignored_extra_dirs: Vec<String>,
+    pub unignored_extra_files: Vec<SnapshotFileStat>,
+    pub porcelain_nul: Vec<u8>,
+    pub unified_diff: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceSnapshotHeader {
     pub written_at_secs: u64,
@@ -32,6 +49,7 @@ pub struct WorkspaceSnapshotHeader {
     pub languages_seen: Vec<String>,
     pub file_manifest: Vec<SnapshotFileStat>,
     pub extra_manifest: Vec<SnapshotFileStat>,
+    pub git_status: Option<CachedGitStatus>,
     pub interner_symbol_count: usize,
     pub interner_offset: usize,
     pub interner_len: usize,
@@ -77,7 +95,38 @@ pub fn encode_workspace_snapshot(
     extra_manifest: &[SnapshotFileStat],
     db: &FactDatabase,
 ) -> Vec<u8> {
-    let (written_at_secs, written_at_nanos) = written_at
+    encode_workspace_snapshot_with_git(
+        WorkspaceSnapshotInput {
+            written_at,
+            files_scanned,
+            files_skipped,
+            languages_seen,
+            file_manifest,
+            extra_manifest,
+            git_status: None,
+        },
+        db,
+    )
+}
+
+pub struct WorkspaceSnapshotInput<'a> {
+    pub written_at: SystemTime,
+    pub files_scanned: usize,
+    pub files_skipped: usize,
+    pub languages_seen: &'a [String],
+    pub file_manifest: &'a [SnapshotFileStat],
+    pub extra_manifest: &'a [SnapshotFileStat],
+    pub git_status: Option<&'a CachedGitStatus>,
+}
+
+/// Encodes a pre-interned, pre-sorted workspace `FactDatabase` snapshot along with its
+/// stat-validation manifests and optional stat-validated `CachedGitStatus`.
+pub fn encode_workspace_snapshot_with_git(
+    input: WorkspaceSnapshotInput<'_>,
+    db: &FactDatabase,
+) -> Vec<u8> {
+    let (written_at_secs, written_at_nanos) = input
+        .written_at
         .duration_since(UNIX_EPOCH)
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
@@ -98,12 +147,13 @@ pub fn encode_workspace_snapshot(
     out.extend_from_slice(WORKSPACE_SNAPSHOT_MAGIC);
     out.extend_from_slice(&written_at_secs.to_le_bytes());
     out.extend_from_slice(&written_at_nanos.to_le_bytes());
-    out.extend_from_slice(&(files_scanned as u64).to_le_bytes());
-    out.extend_from_slice(&(files_skipped as u64).to_le_bytes());
+    out.extend_from_slice(&(input.files_scanned as u64).to_le_bytes());
+    out.extend_from_slice(&(input.files_skipped as u64).to_le_bytes());
 
-    encode_str_slice(&mut out, languages_seen);
-    encode_stat_slice(&mut out, file_manifest);
-    encode_stat_slice(&mut out, extra_manifest);
+    encode_str_slice(&mut out, input.languages_seen);
+    encode_stat_slice(&mut out, input.file_manifest);
+    encode_stat_slice(&mut out, input.extra_manifest);
+    encode_cached_git_status(&mut out, input.git_status);
 
     // Record section lengths and symbol count so the reader can decode the interner and all
     // relations in parallel before assembling the FactDatabase.
@@ -136,6 +186,7 @@ pub fn decode_workspace_snapshot_header(bytes: &[u8]) -> Option<WorkspaceSnapsho
     let languages_seen = decode_str_vec(bytes, &mut pos)?;
     let file_manifest = decode_stat_vec(bytes, &mut pos)?;
     let extra_manifest = decode_stat_vec(bytes, &mut pos)?;
+    let git_status = decode_cached_git_status(bytes, &mut pos)?;
 
     let interner_symbol_count = usize::try_from(snap_read_u64(bytes, &mut pos)?).ok()?;
     let interner_len = usize::try_from(snap_read_u64(bytes, &mut pos)?).ok()?;
@@ -167,11 +218,79 @@ pub fn decode_workspace_snapshot_header(bytes: &[u8]) -> Option<WorkspaceSnapsho
         languages_seen,
         file_manifest,
         extra_manifest,
+        git_status,
         interner_symbol_count,
         interner_offset,
         interner_len,
         relation_spans,
     })
+}
+
+fn encode_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn decode_bytes(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let len = usize::try_from(snap_read_u64(data, pos)?).ok()?;
+    Some(snap_read_slice(data, pos, len)?.to_vec())
+}
+
+fn encode_cached_git_status(out: &mut Vec<u8>, git_status: Option<&CachedGitStatus>) {
+    match git_status {
+        None => out.push(0),
+        Some(gs) => {
+            out.push(1);
+            out.push(u8::from(gs.includes_unified_diff));
+            encode_stat_slice(out, &gs.git_meta_manifest);
+            encode_stat_slice(out, &gs.tracked_extra_manifest);
+            encode_str_slice(out, &gs.skipped_dirs);
+            encode_str_slice(out, &gs.skipped_files);
+            encode_str_slice(out, &gs.ignored_symlinks);
+            encode_str_slice(out, &gs.unignored_extra_roots);
+            encode_str_slice(out, &gs.ignored_extra_dirs);
+            encode_stat_slice(out, &gs.unignored_extra_files);
+            encode_bytes(out, &gs.porcelain_nul);
+            encode_bytes(out, &gs.unified_diff);
+        }
+    }
+}
+
+fn decode_cached_git_status(data: &[u8], pos: &mut usize) -> Option<Option<CachedGitStatus>> {
+    let present = *snap_read_slice(data, pos, 1)?.first()?;
+    match present {
+        0 => Some(None),
+        1 => {
+            let inc_byte = *snap_read_slice(data, pos, 1)?.first()?;
+            if inc_byte > 1 {
+                return None;
+            }
+            let git_meta_manifest = decode_stat_vec(data, pos)?;
+            let tracked_extra_manifest = decode_stat_vec(data, pos)?;
+            let skipped_dirs = decode_str_vec(data, pos)?;
+            let skipped_files = decode_str_vec(data, pos)?;
+            let ignored_symlinks = decode_str_vec(data, pos)?;
+            let unignored_extra_roots = decode_str_vec(data, pos)?;
+            let ignored_extra_dirs = decode_str_vec(data, pos)?;
+            let unignored_extra_files = decode_stat_vec(data, pos)?;
+            let porcelain_nul = decode_bytes(data, pos)?;
+            let unified_diff = decode_bytes(data, pos)?;
+            Some(Some(CachedGitStatus {
+                includes_unified_diff: inc_byte == 1,
+                git_meta_manifest,
+                tracked_extra_manifest,
+                skipped_dirs,
+                skipped_files,
+                ignored_symlinks,
+                unignored_extra_roots,
+                ignored_extra_dirs,
+                unignored_extra_files,
+                porcelain_nul,
+                unified_diff,
+            }))
+        }
+        _ => None,
+    }
 }
 
 fn encode_str(out: &mut Vec<u8>, s: &str) {
