@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -1328,10 +1328,360 @@ impl FactValue {
     }
 }
 
+/// Compact sorted relation storage avoiding per-tuple heap allocations for fixed arities 1..=6.
+///
+/// Tuples are stored lexicographically sorted and deduplicated, giving O(log N) exact membership
+/// checks (`contains`) and O(log N) column-0 range scans (`range_by_col0`) with minimal drop cost.
+#[derive(Debug, Default, Clone)]
+pub struct FactRelation {
+    storage: RelationStorage,
+}
+
+#[derive(Debug, Default, Clone)]
+enum RelationStorage {
+    #[default]
+    Empty,
+    Arity1(Vec<[FactValue; 1]>),
+    Arity2(Vec<[FactValue; 2]>),
+    Arity3(Vec<[FactValue; 3]>),
+    Arity4(Vec<[FactValue; 4]>),
+    Arity5(Vec<[FactValue; 5]>),
+    Arity6(Vec<[FactValue; 6]>),
+    General(Vec<Vec<FactValue>>),
+}
+
+pub enum FactRelationIter<'a> {
+    Empty,
+    Arity1(std::slice::Iter<'a, [FactValue; 1]>),
+    Arity2(std::slice::Iter<'a, [FactValue; 2]>),
+    Arity3(std::slice::Iter<'a, [FactValue; 3]>),
+    Arity4(std::slice::Iter<'a, [FactValue; 4]>),
+    Arity5(std::slice::Iter<'a, [FactValue; 5]>),
+    Arity6(std::slice::Iter<'a, [FactValue; 6]>),
+    General(std::slice::Iter<'a, Vec<FactValue>>),
+}
+
+impl<'a> Iterator for FactRelationIter<'a> {
+    type Item = &'a [FactValue];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Arity1(it) => it.next().map(|a| a.as_slice()),
+            Self::Arity2(it) => it.next().map(|a| a.as_slice()),
+            Self::Arity3(it) => it.next().map(|a| a.as_slice()),
+            Self::Arity4(it) => it.next().map(|a| a.as_slice()),
+            Self::Arity5(it) => it.next().map(|a| a.as_slice()),
+            Self::Arity6(it) => it.next().map(|a| a.as_slice()),
+            Self::General(it) => it.next().map(Vec::as_slice),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::Arity1(it) => it.size_hint(),
+            Self::Arity2(it) => it.size_hint(),
+            Self::Arity3(it) => it.size_hint(),
+            Self::Arity4(it) => it.size_hint(),
+            Self::Arity5(it) => it.size_hint(),
+            Self::Arity6(it) => it.size_hint(),
+            Self::General(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for FactRelationIter<'_> {}
+
+impl<'a> IntoIterator for &'a FactRelation {
+    type Item = &'a [FactValue];
+    type IntoIter = FactRelationIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+macro_rules! range_col0_fixed {
+    ($rows:expr, $col0:expr, $variant:ident) => {{
+        let start = $rows.partition_point(|row| row[0] < $col0);
+        if start >= $rows.len() || $rows[start][0] != $col0 {
+            FactRelationIter::Empty
+        } else {
+            let end = start + $rows[start..].partition_point(|row| row[0] == $col0);
+            FactRelationIter::$variant($rows[start..end].iter())
+        }
+    }};
+}
+
+impl FactRelation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.storage {
+            RelationStorage::Empty => 0,
+            RelationStorage::Arity1(v) => v.len(),
+            RelationStorage::Arity2(v) => v.len(),
+            RelationStorage::Arity3(v) => v.len(),
+            RelationStorage::Arity4(v) => v.len(),
+            RelationStorage::Arity5(v) => v.len(),
+            RelationStorage::Arity6(v) => v.len(),
+            RelationStorage::General(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn iter(&self) -> FactRelationIter<'_> {
+        match &self.storage {
+            RelationStorage::Empty => FactRelationIter::Empty,
+            RelationStorage::Arity1(v) => FactRelationIter::Arity1(v.iter()),
+            RelationStorage::Arity2(v) => FactRelationIter::Arity2(v.iter()),
+            RelationStorage::Arity3(v) => FactRelationIter::Arity3(v.iter()),
+            RelationStorage::Arity4(v) => FactRelationIter::Arity4(v.iter()),
+            RelationStorage::Arity5(v) => FactRelationIter::Arity5(v.iter()),
+            RelationStorage::Arity6(v) => FactRelationIter::Arity6(v.iter()),
+            RelationStorage::General(v) => FactRelationIter::General(v.iter()),
+        }
+    }
+
+    /// Returns an iterator over the contiguous sorted slice of tuples whose column 0 equals `col0`.
+    #[inline]
+    pub fn range_by_col0(&self, col0: FactValue) -> FactRelationIter<'_> {
+        match &self.storage {
+            RelationStorage::Empty => FactRelationIter::Empty,
+            RelationStorage::Arity1(v) => range_col0_fixed!(v, col0, Arity1),
+            RelationStorage::Arity2(v) => range_col0_fixed!(v, col0, Arity2),
+            RelationStorage::Arity3(v) => range_col0_fixed!(v, col0, Arity3),
+            RelationStorage::Arity4(v) => range_col0_fixed!(v, col0, Arity4),
+            RelationStorage::Arity5(v) => range_col0_fixed!(v, col0, Arity5),
+            RelationStorage::Arity6(v) => range_col0_fixed!(v, col0, Arity6),
+            RelationStorage::General(v) => {
+                let start = v.partition_point(|row| row.first().is_none_or(|&c| c < col0));
+                let end = start
+                    + v[start..].partition_point(|row| row.first().is_some_and(|&c| c == col0));
+                if start == end {
+                    FactRelationIter::Empty
+                } else {
+                    FactRelationIter::General(v[start..end].iter())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, tuple: &[FactValue]) -> bool {
+        match (&self.storage, tuple.len()) {
+            (RelationStorage::Empty, _) => false,
+            (RelationStorage::Arity1(v), 1) => v.binary_search(&[tuple[0]]).is_ok(),
+            (RelationStorage::Arity2(v), 2) => v.binary_search(&[tuple[0], tuple[1]]).is_ok(),
+            (RelationStorage::Arity3(v), 3) => {
+                v.binary_search(&[tuple[0], tuple[1], tuple[2]]).is_ok()
+            }
+            (RelationStorage::Arity4(v), 4) => v
+                .binary_search(&[tuple[0], tuple[1], tuple[2], tuple[3]])
+                .is_ok(),
+            (RelationStorage::Arity5(v), 5) => v
+                .binary_search(&[tuple[0], tuple[1], tuple[2], tuple[3], tuple[4]])
+                .is_ok(),
+            (RelationStorage::Arity6(v), 6) => v
+                .binary_search(&[tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5]])
+                .is_ok(),
+            (RelationStorage::General(v), _) => {
+                v.binary_search_by(|row| row.as_slice().cmp(tuple)).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    fn promote_to_general(&mut self) {
+        let prev = std::mem::take(&mut self.storage);
+        let rows: Vec<Vec<FactValue>> = match prev {
+            RelationStorage::Empty => Vec::new(),
+            RelationStorage::Arity1(v) => v.into_iter().map(|a| a.to_vec()).collect(),
+            RelationStorage::Arity2(v) => v.into_iter().map(|a| a.to_vec()).collect(),
+            RelationStorage::Arity3(v) => v.into_iter().map(|a| a.to_vec()).collect(),
+            RelationStorage::Arity4(v) => v.into_iter().map(|a| a.to_vec()).collect(),
+            RelationStorage::Arity5(v) => v.into_iter().map(|a| a.to_vec()).collect(),
+            RelationStorage::Arity6(v) => v.into_iter().map(|a| a.to_vec()).collect(),
+            RelationStorage::General(v) => v,
+        };
+        self.storage = RelationStorage::General(rows);
+    }
+
+    /// Appends a tuple without maintaining sort order. Call `sort_and_dedup` after bulk loading.
+    pub fn push_unsorted(&mut self, tuple: &[FactValue]) {
+        if matches!(self.storage, RelationStorage::Empty) {
+            self.storage = match tuple.len() {
+                1 => RelationStorage::Arity1(vec![[tuple[0]]]),
+                2 => RelationStorage::Arity2(vec![[tuple[0], tuple[1]]]),
+                3 => RelationStorage::Arity3(vec![[tuple[0], tuple[1], tuple[2]]]),
+                4 => RelationStorage::Arity4(vec![[tuple[0], tuple[1], tuple[2], tuple[3]]]),
+                5 => {
+                    RelationStorage::Arity5(vec![[tuple[0], tuple[1], tuple[2], tuple[3], tuple[4]]])
+                }
+                6 => RelationStorage::Arity6(vec![[
+                    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5],
+                ]]),
+                _ => RelationStorage::General(vec![tuple.to_vec()]),
+            };
+            return;
+        }
+        match (&mut self.storage, tuple.len()) {
+            (RelationStorage::Arity1(v), 1) => v.push([tuple[0]]),
+            (RelationStorage::Arity2(v), 2) => v.push([tuple[0], tuple[1]]),
+            (RelationStorage::Arity3(v), 3) => v.push([tuple[0], tuple[1], tuple[2]]),
+            (RelationStorage::Arity4(v), 4) => v.push([tuple[0], tuple[1], tuple[2], tuple[3]]),
+            (RelationStorage::Arity5(v), 5) => {
+                v.push([tuple[0], tuple[1], tuple[2], tuple[3], tuple[4]])
+            }
+            (RelationStorage::Arity6(v), 6) => {
+                v.push([tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5]])
+            }
+            (RelationStorage::General(v), _) => v.push(tuple.to_vec()),
+            _ => {
+                self.promote_to_general();
+                if let RelationStorage::General(v) = &mut self.storage {
+                    v.push(tuple.to_vec());
+                }
+            }
+        }
+    }
+
+    /// Sorts and deduplicates tuples in place after bulk loading.
+    pub fn sort_and_dedup(&mut self) {
+        match &mut self.storage {
+            RelationStorage::Empty => {}
+            RelationStorage::Arity1(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+            RelationStorage::Arity2(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+            RelationStorage::Arity3(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+            RelationStorage::Arity4(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+            RelationStorage::Arity5(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+            RelationStorage::Arity6(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+            RelationStorage::General(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+        }
+    }
+
+    /// Inserts a tuple while preserving sorted deduplicated order.
+    pub fn insert_sorted(&mut self, tuple: &[FactValue]) -> bool {
+        if matches!(self.storage, RelationStorage::Empty) {
+            self.push_unsorted(tuple);
+            return true;
+        }
+        match (&mut self.storage, tuple.len()) {
+            (RelationStorage::Arity1(v), 1) => {
+                let row = [tuple[0]];
+                match v.binary_search(&row) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, row);
+                        true
+                    }
+                }
+            }
+            (RelationStorage::Arity2(v), 2) => {
+                let row = [tuple[0], tuple[1]];
+                match v.binary_search(&row) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, row);
+                        true
+                    }
+                }
+            }
+            (RelationStorage::Arity3(v), 3) => {
+                let row = [tuple[0], tuple[1], tuple[2]];
+                match v.binary_search(&row) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, row);
+                        true
+                    }
+                }
+            }
+            (RelationStorage::Arity4(v), 4) => {
+                let row = [tuple[0], tuple[1], tuple[2], tuple[3]];
+                match v.binary_search(&row) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, row);
+                        true
+                    }
+                }
+            }
+            (RelationStorage::Arity5(v), 5) => {
+                let row = [tuple[0], tuple[1], tuple[2], tuple[3], tuple[4]];
+                match v.binary_search(&row) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, row);
+                        true
+                    }
+                }
+            }
+            (RelationStorage::Arity6(v), 6) => {
+                let row = [tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5]];
+                match v.binary_search(&row) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, row);
+                        true
+                    }
+                }
+            }
+            (RelationStorage::General(v), _) => {
+                match v.binary_search_by(|row| row.as_slice().cmp(tuple)) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, tuple.to_vec());
+                        true
+                    }
+                }
+            }
+            _ => {
+                self.promote_to_general();
+                self.sort_and_dedup();
+                self.insert_sorted(tuple)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct FactDatabase {
     pub interner: StringInterner,
-    relations: BTreeMap<String, BTreeSet<Vec<FactValue>>>,
+    relations: BTreeMap<String, FactRelation>,
 }
 
 impl FactDatabase {
@@ -1339,6 +1689,7 @@ impl FactDatabase {
         Self::default()
     }
 
+    #[inline]
     pub fn intern_raw(&mut self, value: &RawValue) -> FactValue {
         match value {
             RawValue::Str(s) => FactValue::Sym(self.interner.intern(s)),
@@ -1347,28 +1698,93 @@ impl FactDatabase {
         }
     }
 
-    pub fn insert_raw(&mut self, fact: &RawFact) -> bool {
-        let tuple: Vec<FactValue> = fact.args.iter().map(|v| self.intern_raw(v)).collect();
-        self.relations
-            .entry(fact.relation.clone())
-            .or_default()
-            .insert(tuple)
+    fn intern_raw_into<'a>(&mut self, args: &[RawValue], scratch: &'a mut Vec<FactValue>) -> &'a [FactValue] {
+        scratch.clear();
+        for v in args {
+            let fv = match v {
+                RawValue::Str(s) => FactValue::Sym(self.interner.intern(s)),
+                RawValue::Int(n) => FactValue::Int(*n),
+                RawValue::Bool(b) => FactValue::Bool(*b),
+            };
+            scratch.push(fv);
+        }
+        scratch.as_slice()
     }
 
-    pub fn insert_file_facts(&mut self, file_facts: &FileFacts) {
-        for fact in &file_facts.facts {
-            self.insert_raw(fact);
+    pub fn insert_raw(&mut self, fact: &RawFact) -> bool {
+        let mut scratch = Vec::with_capacity(fact.args.len());
+        self.intern_raw_into(&fact.args, &mut scratch);
+        if let Some(rel) = self.relations.get_mut(fact.relation.as_str()) {
+            rel.insert_sorted(&scratch)
+        } else {
+            let mut rel = FactRelation::new();
+            let inserted = rel.insert_sorted(&scratch);
+            self.relations.insert(fact.relation.clone(), rel);
+            inserted
         }
     }
 
-    pub fn insert_tuple(&mut self, relation: &str, tuple: Vec<FactValue>) -> bool {
-        self.relations
-            .entry(relation.to_owned())
-            .or_default()
-            .insert(tuple)
+    /// Appends a raw fact without sorting. Call `finalize` (or sort `relations_mut`) before querying.
+    pub fn push_raw_unsorted(&mut self, fact: &RawFact, scratch: &mut Vec<FactValue>) {
+        self.intern_raw_into(&fact.args, scratch);
+        if let Some(rel) = self.relations.get_mut(fact.relation.as_str()) {
+            rel.push_unsorted(scratch);
+        } else {
+            let mut rel = FactRelation::new();
+            rel.push_unsorted(scratch);
+            self.relations.insert(fact.relation.clone(), rel);
+        }
     }
 
-    pub fn relation(&self, name: &str) -> Option<&BTreeSet<Vec<FactValue>>> {
+    /// Appends all facts from a `FileFacts` bundle without sorting (for bulk load paths).
+    pub fn push_file_facts_unsorted(&mut self, file_facts: &FileFacts, scratch: &mut Vec<FactValue>) {
+        for fact in &file_facts.facts {
+            self.push_raw_unsorted(fact, scratch);
+        }
+    }
+
+    pub fn insert_file_facts(&mut self, file_facts: &FileFacts) {
+        let mut scratch = Vec::with_capacity(8);
+        self.push_file_facts_unsorted(file_facts, &mut scratch);
+        self.finalize();
+    }
+
+    pub fn insert_tuple(&mut self, relation: &str, tuple: Vec<FactValue>) -> bool {
+        if let Some(rel) = self.relations.get_mut(relation) {
+            rel.insert_sorted(&tuple)
+        } else {
+            let mut rel = FactRelation::new();
+            let inserted = rel.insert_sorted(&tuple);
+            self.relations.insert(relation.to_owned(), rel);
+            inserted
+        }
+    }
+
+    /// Bulk-inserts a batch of tuples into one relation and sorts/deduplicates it once.
+    pub fn insert_tuples_bulk(&mut self, relation: &str, tuples: Vec<Vec<FactValue>>) {
+        if tuples.is_empty() {
+            return;
+        }
+        let rel = self.relations.entry(relation.to_owned()).or_default();
+        for tuple in &tuples {
+            rel.push_unsorted(tuple);
+        }
+        rel.sort_and_dedup();
+    }
+
+    /// Sorts and deduplicates all relations after bulk `push_*_unsorted` calls.
+    pub fn finalize(&mut self) {
+        for rel in self.relations.values_mut() {
+            rel.sort_and_dedup();
+        }
+    }
+
+    /// Mutable access to all relations so callers with Rayon can finalize relations in parallel.
+    pub fn relations_mut(&mut self) -> Vec<&mut FactRelation> {
+        self.relations.values_mut().collect()
+    }
+
+    pub fn relation(&self, name: &str) -> Option<&FactRelation> {
         self.relations.get(name)
     }
 
@@ -1377,12 +1793,14 @@ impl FactDatabase {
     }
 
     pub fn total_facts(&self) -> usize {
-        self.relations.values().map(BTreeSet::len).sum()
+        self.relations.values().map(FactRelation::len).sum()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]

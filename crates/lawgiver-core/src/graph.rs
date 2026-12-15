@@ -139,15 +139,9 @@ pub fn compute_import_sccs_with_aliases(db: &mut FactDatabase, aliases: &[PathAl
         }
     }
 
-    for tuple in resolved_facts {
-        db.insert_tuple(REL_IMPORT_RESOLVED, tuple);
-    }
-    for tuple in scc_facts {
-        db.insert_tuple(REL_SCC, tuple);
-    }
-    for tuple in cycle_facts {
-        db.insert_tuple(REL_IMPORT_CYCLE, tuple);
-    }
+    db.insert_tuples_bulk(REL_IMPORT_RESOLVED, resolved_facts);
+    db.insert_tuples_bulk(REL_SCC, scc_facts);
+    db.insert_tuples_bulk(REL_IMPORT_CYCLE, cycle_facts);
 }
 
 /// Returns true when `a` and `b` are Rust files in an enclosing parent-module / descendant-module

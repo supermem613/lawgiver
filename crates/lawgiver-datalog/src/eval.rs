@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use lawgiver_core::facts::{FactDatabase, FactValue};
+use lawgiver_core::facts::{FactDatabase, FactRelation, FactValue};
 use regex::Regex;
 
 use crate::ast::{Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
@@ -238,7 +238,7 @@ pub fn evaluate_law_with_cache(
     }
 
     let mut violations = Vec::new();
-    let lang_filter: Option<(FactValue, &BTreeSet<Vec<FactValue>>)> =
+    let lang_filter: Option<(FactValue, &FactRelation)> =
         law.lang.as_deref().and_then(|req| {
             let file_rows = base_db.relation("file")?;
             let sym = base_db.interner.get(req);
@@ -256,8 +256,7 @@ pub fn evaluate_law_with_cache(
                 continue;
             }
             if let Some((lang_val, file_rows)) = lang_filter {
-                let key = vec![tuple[0], lang_val];
-                if !file_rows.contains(&key) {
+                if !file_rows.contains(&[tuple[0], lang_val]) {
                     continue;
                 }
             }
@@ -560,23 +559,18 @@ fn eval_clause(
     }
 
     for (lit_idx, atom) in pos_atoms {
-        let candidate_sets: Vec<&BTreeSet<Vec<FactValue>>> = match delta_override {
-            Some((target_idx, delta_map)) if target_idx == lit_idx => {
-                delta_map.get(atom.predicate).into_iter().collect()
-            }
-            _ => {
-                let mut sets = Vec::with_capacity(2);
-                if let Some(base_rows) = base_db.relation(atom.predicate) {
-                    sets.push(base_rows);
+        let (base_source, derived_source): (Option<&FactRelation>, Option<&BTreeSet<Vec<FactValue>>>) =
+            match delta_override {
+                Some((target_idx, delta_map)) if target_idx == lit_idx => {
+                    (None, delta_map.get(atom.predicate))
                 }
-                if let Some(derived_rows) = derived.get(atom.predicate) {
-                    sets.push(derived_rows);
-                }
-                sets
-            }
-        };
+                _ => (
+                    ctx.base_db.relation(atom.predicate),
+                    ctx.derived.get(atom.predicate),
+                ),
+            };
 
-        if candidate_sets.is_empty() {
+        if base_source.is_none() && derived_source.is_none() {
             return Ok(Vec::new());
         }
 
@@ -623,7 +617,8 @@ fn eval_clause(
         }
 
         let mut next_envs: Vec<SlotEnv> = Vec::new();
-        let total_candidates: usize = candidate_sets.iter().map(|s| s.len()).sum();
+        let total_candidates: usize = base_source.map_or(0, FactRelation::len)
+            + derived_source.map_or(0, BTreeSet::len);
 
         if envs.len() == 1 {
             // Fold bound join columns into constant checks for a single-env scan (including the
@@ -632,48 +627,75 @@ fn eval_clause(
             for &(col, slot) in &join_cols {
                 const_cols.push((col, base_env[slot].expect("bound join var")));
             }
+            let const_col0 = const_cols
+                .iter()
+                .find_map(|&(c, v)| (c == 0).then_some(v));
             let mut scratch = base_env.clone();
             let mut regex_compiled = false;
-            for set in &candidate_sets {
-                for tuple in *set {
-                    if tuple.len() != arity {
-                        continue;
-                    }
-                    if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
-                        continue;
-                    }
-                    if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
-                        continue;
-                    }
-                    for &(col, slot) in &new_var_cols {
-                        scratch[slot] = Some(tuple[col]);
-                    }
-                    if !inline_filter_indices.is_empty() {
-                        if !regex_compiled {
-                            precompile_inline_regexes(
-                                &inline_filter_indices,
-                                &filters,
-                                &scratch,
-                                ctx.cache,
-                                ctx.interner,
-                            )?;
-                            regex_compiled = true;
-                        }
-                        if !eval_inline_filters(
+
+            let mut visit_tuple = |tuple: &[FactValue]| -> Result<(), DatalogError> {
+                if tuple.len() != arity {
+                    return Ok(());
+                }
+                if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
+                    return Ok(());
+                }
+                if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
+                    return Ok(());
+                }
+                for &(col, slot) in &new_var_cols {
+                    scratch[slot] = Some(tuple[col]);
+                }
+                if !inline_filter_indices.is_empty() {
+                    if !regex_compiled {
+                        precompile_inline_regexes(
                             &inline_filter_indices,
                             &filters,
                             &scratch,
                             ctx.cache,
                             ctx.interner,
-                        )? {
-                            continue;
-                        }
+                        )?;
+                        regex_compiled = true;
                     }
-                    next_envs.push(scratch.clone());
+                    if !eval_inline_filters(
+                        &inline_filter_indices,
+                        &filters,
+                        &scratch,
+                        ctx.cache,
+                        ctx.interner,
+                    )? {
+                        return Ok(());
+                    }
+                }
+                next_envs.push(scratch.clone());
+                Ok(())
+            };
+
+            if let Some(base_rows) = base_source {
+                if let Some(col0_val) = const_col0 {
+                    for tuple in base_rows.range_by_col0(col0_val) {
+                        visit_tuple(tuple)?;
+                    }
+                } else {
+                    for tuple in base_rows {
+                        visit_tuple(tuple)?;
+                    }
+                }
+            }
+            if let Some(derived_rows) = derived_source {
+                for tuple in derived_rows {
+                    visit_tuple(tuple.as_slice())?;
                 }
             }
         } else if !join_cols.is_empty() {
             let mut regex_compiled = false;
+            let const_col0 = const_cols
+                .iter()
+                .find_map(|&(c, v)| (c == 0).then_some(v));
+            let join_col0_slot = join_cols
+                .iter()
+                .find_map(|&(c, slot)| (c == 0).then_some(slot));
+
             if envs.len() <= total_candidates {
                 // Build hash index on the smaller `envs` side so scanning a large base relation
                 // allocates nothing for non-matching tuples.
@@ -684,67 +706,124 @@ fn eval_clause(
                     env_index.entry(key).or_default().push(env_idx);
                 }
                 let mut scratch = vec![None; num_vars];
-                for set in &candidate_sets {
-                    for tuple in *set {
-                        if tuple.len() != arity {
-                            continue;
-                        }
-                        if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
-                            continue;
-                        }
-                        if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
-                            continue;
-                        }
-                        let key = JoinKey::from_tuple(&join_cols, tuple);
-                        if let Some(env_indices) = env_index.get(&key) {
-                            for &env_idx in env_indices {
-                                scratch.copy_from_slice(&envs[env_idx]);
-                                for &(col, slot) in &new_var_cols {
-                                    scratch[slot] = Some(tuple[col]);
-                                }
-                                if !inline_filter_indices.is_empty() {
-                                    if !regex_compiled {
-                                        precompile_inline_regexes(
-                                            &inline_filter_indices,
-                                            &filters,
-                                            &scratch,
-                                            ctx.cache,
-                                            ctx.interner,
-                                        )?;
-                                        regex_compiled = true;
-                                    }
-                                    if !eval_inline_filters(
+
+                let mut probe_tuple = |tuple: &[FactValue]| -> Result<(), DatalogError> {
+                    if tuple.len() != arity {
+                        return Ok(());
+                    }
+                    if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
+                        return Ok(());
+                    }
+                    if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
+                        return Ok(());
+                    }
+                    let key = JoinKey::from_tuple(&join_cols, tuple);
+                    if let Some(env_indices) = env_index.get(&key) {
+                        for &env_idx in env_indices {
+                            scratch.copy_from_slice(&envs[env_idx]);
+                            for &(col, slot) in &new_var_cols {
+                                scratch[slot] = Some(tuple[col]);
+                            }
+                            if !inline_filter_indices.is_empty() {
+                                if !regex_compiled {
+                                    precompile_inline_regexes(
                                         &inline_filter_indices,
                                         &filters,
                                         &scratch,
                                         ctx.cache,
                                         ctx.interner,
-                                    )? {
-                                        continue;
-                                    }
+                                    )?;
+                                    regex_compiled = true;
                                 }
-                                next_envs.push(scratch.clone());
+                                if !eval_inline_filters(
+                                    &inline_filter_indices,
+                                    &filters,
+                                    &scratch,
+                                    ctx.cache,
+                                    ctx.interner,
+                                )? {
+                                    continue;
+                                }
+                            }
+                            next_envs.push(scratch.clone());
+                        }
+                    }
+                    Ok(())
+                };
+
+                if let Some(base_rows) = base_source {
+                    if let Some(col0_val) = const_col0 {
+                        for tuple in base_rows.range_by_col0(col0_val) {
+                            probe_tuple(tuple)?;
+                        }
+                    } else if let Some(col0_slot) = join_col0_slot {
+                        // Collect distinct col-0 values from `envs`; when selective, probe
+                        // sorted col-0 ranges in O(K log N) instead of full-scanning the base table.
+                        let mut distinct_col0: Vec<FactValue> = Vec::new();
+                        for env in &envs {
+                            distinct_col0.push(env[col0_slot].expect("bound col0 join var"));
+                        }
+                        distinct_col0.sort_unstable();
+                        distinct_col0.dedup();
+                        if distinct_col0.len().saturating_mul(16) < base_rows.len() {
+                            for col0_val in distinct_col0 {
+                                for tuple in base_rows.range_by_col0(col0_val) {
+                                    probe_tuple(tuple)?;
+                                }
+                            }
+                        } else {
+                            for tuple in base_rows {
+                                probe_tuple(tuple)?;
                             }
                         }
+                    } else {
+                        for tuple in base_rows {
+                            probe_tuple(tuple)?;
+                        }
+                    }
+                }
+                if let Some(derived_rows) = derived_source {
+                    for tuple in derived_rows {
+                        probe_tuple(tuple.as_slice())?;
                     }
                 }
             } else {
                 // Candidate relation is smaller than `envs`; index the candidate relation.
                 let mut rel_index: HashMap<JoinKey, Vec<&[FactValue]>> =
                     HashMap::with_capacity(total_candidates);
-                for set in &candidate_sets {
-                    for tuple in *set {
-                        if tuple.len() != arity {
-                            continue;
+                if let Some(base_rows) = base_source {
+                    if let Some(col0_val) = const_col0 {
+                        for tuple in base_rows.range_by_col0(col0_val) {
+                            if tuple.len() == arity
+                                && !const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                && !dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                            {
+                                let key = JoinKey::from_tuple(&join_cols, tuple);
+                                rel_index.entry(key).or_default().push(tuple);
+                            }
                         }
-                        if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
-                            continue;
+                    } else {
+                        for tuple in base_rows {
+                            if tuple.len() == arity
+                                && !const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                && !dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                            {
+                                let key = JoinKey::from_tuple(&join_cols, tuple);
+                                rel_index.entry(key).or_default().push(tuple);
+                            }
                         }
-                        if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
-                            continue;
+                    }
+                }
+                if let Some(derived_rows) = derived_source {
+                    for tuple in derived_rows {
+                        let slice = tuple.as_slice();
+                        if slice.len() == arity
+                            && !const_cols.iter().any(|&(c, v)| slice[c] != v)
+                            && !dup_new_cols.iter().any(|&(c, p)| slice[c] != slice[p])
+                        {
+                            let key = JoinKey::from_tuple(&join_cols, slice);
+                            rel_index.entry(key).or_default().push(slice);
                         }
-                        let key = JoinKey::from_tuple(&join_cols, tuple);
-                        rel_index.entry(key).or_default().push(tuple.as_slice());
                     }
                 }
                 let mut scratch = vec![None; num_vars];
@@ -785,45 +864,63 @@ fn eval_clause(
         } else {
             // Cartesian product (no shared join columns with previous atoms).
             let mut regex_compiled = false;
+            let const_col0 = const_cols
+                .iter()
+                .find_map(|&(c, v)| (c == 0).then_some(v));
             let mut scratch = vec![None; num_vars];
             for env in &envs {
-                for set in &candidate_sets {
-                    for tuple in *set {
-                        if tuple.len() != arity {
-                            continue;
-                        }
-                        if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
-                            continue;
-                        }
-                        if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
-                            continue;
-                        }
-                        scratch.copy_from_slice(env);
-                        for &(col, slot) in &new_var_cols {
-                            scratch[slot] = Some(tuple[col]);
-                        }
-                        if !inline_filter_indices.is_empty() {
-                            if !regex_compiled {
-                                precompile_inline_regexes(
-                                    &inline_filter_indices,
-                                    &filters,
-                                    &scratch,
-                                    ctx.cache,
-                                    ctx.interner,
-                                )?;
-                                regex_compiled = true;
-                            }
-                            if !eval_inline_filters(
+                let mut visit_tuple = |tuple: &[FactValue]| -> Result<(), DatalogError> {
+                    if tuple.len() != arity {
+                        return Ok(());
+                    }
+                    if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
+                        return Ok(());
+                    }
+                    if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
+                        return Ok(());
+                    }
+                    scratch.copy_from_slice(env);
+                    for &(col, slot) in &new_var_cols {
+                        scratch[slot] = Some(tuple[col]);
+                    }
+                    if !inline_filter_indices.is_empty() {
+                        if !regex_compiled {
+                            precompile_inline_regexes(
                                 &inline_filter_indices,
                                 &filters,
                                 &scratch,
                                 ctx.cache,
                                 ctx.interner,
-                            )? {
-                                continue;
-                            }
+                            )?;
+                            regex_compiled = true;
                         }
-                        next_envs.push(scratch.clone());
+                        if !eval_inline_filters(
+                            &inline_filter_indices,
+                            &filters,
+                            &scratch,
+                            ctx.cache,
+                            ctx.interner,
+                        )? {
+                            return Ok(());
+                        }
+                    }
+                    next_envs.push(scratch.clone());
+                    Ok(())
+                };
+                if let Some(base_rows) = base_source {
+                    if let Some(col0_val) = const_col0 {
+                        for tuple in base_rows.range_by_col0(col0_val) {
+                            visit_tuple(tuple)?;
+                        }
+                    } else {
+                        for tuple in base_rows {
+                            visit_tuple(tuple)?;
+                        }
+                    }
+                }
+                if let Some(derived_rows) = derived_source {
+                    for tuple in derived_rows {
+                        visit_tuple(tuple.as_slice())?;
                     }
                 }
             }
@@ -1236,22 +1333,39 @@ fn apply_neg_batch(
 
     if check_cols.is_empty() {
         // Every non-wildcard term is constant; either a matching tuple exists (reject all) or not.
-        let exists = base_rows.into_iter().chain(derived_rows).any(|set| {
-            set.iter().any(|tuple| {
+        let base_exists = base_rows.is_some_and(|rows| {
+            rows.iter().any(|tuple| {
                 tuple.len() == arity && const_cols.iter().all(|&(c, v)| tuple[c] == v)
             })
         });
-        if exists {
+        let derived_exists = !base_exists
+            && derived_rows.is_some_and(|rows| {
+                rows.iter().any(|tuple| {
+                    tuple.len() == arity && const_cols.iter().all(|&(c, v)| tuple[c] == v)
+                })
+            });
+        if base_exists || derived_exists {
             envs.clear();
         }
         return;
     }
 
-    let total_rel_rows: usize = base_rows.map_or(0, BTreeSet::len)
+    let total_rel_rows: usize = base_rows.map_or(0, FactRelation::len)
         + derived_rows.map_or(0, BTreeSet::len);
     let mut blocked: HashSet<JoinKey> = HashSet::with_capacity(total_rel_rows.min(envs.len() * 4 + 16));
-    for set in base_rows.into_iter().chain(derived_rows) {
-        for tuple in set {
+    if let Some(rows) = base_rows {
+        for tuple in rows {
+            if tuple.len() != arity {
+                continue;
+            }
+            if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
+                continue;
+            }
+            blocked.insert(JoinKey::from_neg_tuple(&check_cols, tuple));
+        }
+    }
+    if let Some(rows) = derived_rows {
+        for tuple in rows {
             if tuple.len() != arity {
                 continue;
             }
@@ -1281,35 +1395,42 @@ fn eval_neg_existential(
     let derived_rows = derived.get(atom.predicate);
     let arity = atom.terms.len();
     let mut local_bindings: Vec<Option<FactValue>> = vec![None; num_vars];
-    for set in base_rows.into_iter().chain(derived_rows) {
-        for tuple in set {
-            if tuple.len() != arity {
-                continue;
-            }
-            local_bindings.copy_from_slice(env);
-            let mut matched = true;
-            for (&term, &fact_val) in atom.terms.iter().zip(tuple.iter()) {
-                match term {
-                    CompiledTerm::Wildcard => {}
-                    CompiledTerm::Ground(expected) => {
-                        if expected != fact_val {
-                            matched = false;
-                            break;
-                        }
+    let mut matches_tuple = |tuple: &[FactValue]| -> bool {
+        if tuple.len() != arity {
+            return false;
+        }
+        local_bindings.copy_from_slice(env);
+        for (&term, &fact_val) in atom.terms.iter().zip(tuple.iter()) {
+            match term {
+                CompiledTerm::Wildcard => {}
+                CompiledTerm::Ground(expected) => {
+                    if expected != fact_val {
+                        return false;
                     }
-                    CompiledTerm::Var(slot) => {
-                        if let Some(existing) = local_bindings[slot] {
-                            if existing != fact_val {
-                                matched = false;
-                                break;
-                            }
-                        } else {
-                            local_bindings[slot] = Some(fact_val);
+                }
+                CompiledTerm::Var(slot) => {
+                    if let Some(existing) = local_bindings[slot] {
+                        if existing != fact_val {
+                            return false;
                         }
+                    } else {
+                        local_bindings[slot] = Some(fact_val);
                     }
                 }
             }
-            if matched {
+        }
+        true
+    };
+    if let Some(rows) = base_rows {
+        for tuple in rows {
+            if matches_tuple(tuple) {
+                return false;
+            }
+        }
+    }
+    if let Some(rows) = derived_rows {
+        for tuple in rows {
+            if matches_tuple(tuple.as_slice()) {
                 return false;
             }
         }

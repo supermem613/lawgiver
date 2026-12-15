@@ -10,7 +10,7 @@ pub mod treesitter;
 pub mod ts;
 pub mod yaml_facts;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,9 +22,9 @@ use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{
     ColumnSpec, FactDatabase, FactValue, FileFacts, RawFact, RawValue, RelationDomain,
     RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID, ENGINE_RELATIONS,
-    RELATION_CATALOG, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT, REL_GIT_BASE_DATA_VALUE,
+    RELATION_CATALOG, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT, REL_FILE, REL_GIT_BASE_DATA_VALUE,
     REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED,
-    REL_REPO_FILE, REL_SCC,
+    REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
 };
 use lawgiver_core::graph::{
     compute_dir_entry_counts, compute_import_sccs_with_aliases, PathAliasRule,
@@ -364,6 +364,38 @@ impl ExtractorRegistry {
         let exclude_set = build_globset(&options.exclude_globs)?;
         let candidate_files = collect_files(repo_root, targets, &exclude_set)?;
 
+        let need_scc = match &options.law_demands {
+            None => true,
+            Some(demands) => demands.iter().any(|d| {
+                d.relations.is_empty()
+                    || d.relations.contains(REL_IMPORT_RESOLVED)
+                    || d.relations.contains(REL_IMPORT_CYCLE)
+                    || d.relations.contains(REL_SCC)
+            }),
+        };
+
+        // Determine the exact set of base relations needed by active laws + graph derivation so
+        // undemanded AST/data facts are dropped in parallel before interning into FactDatabase.
+        let demanded_relations: Option<HashSet<&str>> = match &options.law_demands {
+            None => None,
+            Some(demands) if demands.iter().any(|d| d.relations.is_empty()) => None,
+            Some(demands) => {
+                let mut set: HashSet<&str> = HashSet::new();
+                set.insert(REL_FILE);
+                if need_scc {
+                    set.insert(REL_IMPORT);
+                    set.insert(REL_IMPORT_TYPE);
+                    set.insert(REL_REPO_FILE);
+                }
+                for demand in demands {
+                    for rel in &demand.relations {
+                        set.insert(rel.as_str());
+                    }
+                }
+                Some(set)
+            }
+        };
+
         let hits = AtomicUsize::new(0);
         let misses = AtomicUsize::new(0);
         let writes = AtomicUsize::new(0);
@@ -397,22 +429,28 @@ impl ExtractorRegistry {
                 }
 
                 let bytes = fs::read(abs_path)?;
-                let Ok(source) = String::from_utf8(bytes) else {
-                    skipped.fetch_add(1, Ordering::Relaxed);
-                    return Ok(None);
-                };
-                let content_hash = hash_bytes(source.as_bytes());
+                let content_hash = hash_bytes(&bytes);
 
                 if options.use_cache {
                     if let Some(cache) = cache {
-                        if let Some(cached) =
+                        if let Some(mut cached) =
                             cache.get(&content_hash, extractor.id(), extractor.version(), rel_path)
                         {
                             hits.fetch_add(1, Ordering::Relaxed);
+                            if let Some(ref allowed) = demanded_relations {
+                                cached
+                                    .facts
+                                    .retain(|fact| allowed.contains(fact.relation.as_str()));
+                            }
                             return Ok(Some(cached));
                         }
                     }
                 }
+
+                let Ok(source) = String::from_utf8(bytes) else {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                };
 
                 misses.fetch_add(1, Ordering::Relaxed);
                 let input = ExtractInput {
@@ -422,7 +460,7 @@ impl ExtractorRegistry {
                     content_hash: &content_hash,
                 };
                 let facts = extractor.extract(&input)?;
-                let file_facts = FileFacts {
+                let mut file_facts = FileFacts {
                     path: rel_path.clone(),
                     language: extractor.language().to_owned(),
                     extractor_id: extractor.id().to_owned(),
@@ -437,6 +475,11 @@ impl ExtractorRegistry {
                         }
                     }
                 }
+                if let Some(ref allowed) = demanded_relations {
+                    file_facts
+                        .facts
+                        .retain(|fact| allowed.contains(fact.relation.as_str()));
+                }
                 Ok(Some(file_facts))
             })
             .collect();
@@ -445,22 +488,19 @@ impl ExtractorRegistry {
         let mut db = FactDatabase::new();
         let mut files_scanned = 0usize;
         let mut lang_set = std::collections::BTreeSet::new();
+        let mut scratch = Vec::with_capacity(8);
 
-        for item in extracted.into_iter().flatten() {
+        for item in extracted.iter().flatten() {
             files_scanned += 1;
             lang_set.insert(item.language.clone());
-            db.insert_file_facts(&item);
+            db.push_file_facts_unsorted(item, &mut scratch);
         }
-
-        let need_scc = match &options.law_demands {
-            None => true,
-            Some(demands) => demands.iter().any(|d| {
-                d.relations.is_empty()
-                    || d.relations.contains(REL_IMPORT_RESOLVED)
-                    || d.relations.contains(REL_IMPORT_CYCLE)
-                    || d.relations.contains(REL_SCC)
-            }),
-        };
+        // Free deserialized FileFacts across all worker threads instead of serially on one thread.
+        extracted.into_par_iter().for_each(drop);
+        // Sort and deduplicate each relation in parallel across cores.
+        db.relations_mut()
+            .into_par_iter()
+            .for_each(lawgiver_core::facts::FactRelation::sort_and_dedup);
 
         let need_dir_entry_count = match &options.law_demands {
             None => true,
@@ -487,9 +527,15 @@ impl ExtractorRegistry {
                 &owned_all_files
             };
             if need_repo_file {
-                for (_, rel_path) in workspace_files {
-                    db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(rel_path)]));
-                }
+                let repo_tuples: Vec<Vec<lawgiver_core::facts::FactValue>> = workspace_files
+                    .iter()
+                    .map(|(_, rel_path)| {
+                        vec![lawgiver_core::facts::FactValue::Sym(
+                            db.interner.intern(rel_path),
+                        )]
+                    })
+                    .collect();
+                db.insert_tuples_bulk(REL_REPO_FILE, repo_tuples);
             }
             if need_dir_entry_count {
                 let files_with_lang: Vec<(String, String)> = workspace_files
