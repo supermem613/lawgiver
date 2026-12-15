@@ -404,6 +404,7 @@ fn law_demands_skip_unrequested_languages_and_route_dot_h_to_c_and_cpp() {
                 law_demands: Some(vec![LawDemand {
                     lang: Some("rust".into()),
                     relations: BTreeSet::from(["def".into()]),
+                    ..LawDemand::default()
                 }]),
                 ..ExtractOptions::default()
             },
@@ -423,6 +424,7 @@ fn law_demands_skip_unrequested_languages_and_route_dot_h_to_c_and_cpp() {
                 law_demands: Some(vec![LawDemand {
                     lang: Some("c".into()),
                     relations: BTreeSet::from(["def".into()]),
+                    ..LawDemand::default()
                 }]),
                 ..ExtractOptions::default()
             },
@@ -441,6 +443,7 @@ fn law_demands_skip_unrequested_languages_and_route_dot_h_to_c_and_cpp() {
                 law_demands: Some(vec![LawDemand {
                     lang: Some("cpp".into()),
                     relations: BTreeSet::from(["def".into()]),
+                    ..LawDemand::default()
                 }]),
                 ..ExtractOptions::default()
             },
@@ -500,6 +503,7 @@ fn extracts_tsconfig_aliases_and_import_resolved_in_workspace() {
                 law_demands: Some(vec![LawDemand {
                     lang: None,
                     relations: BTreeSet::from(["import_resolved".into()]),
+                    ..LawDemand::default()
                 }]),
                 ..ExtractOptions::default()
             },
@@ -583,6 +587,7 @@ fn extracts_git_base_data_value_for_changed_jsonc_config() {
                         "data_value".into(),
                         "git_base_data_value".into(),
                     ]),
+                    ..LawDemand::default()
                 }]),
                 ..ExtractOptions::default()
             },
@@ -834,6 +839,7 @@ fn cached_git_status_validates_and_invalidates_soundly() {
         law_demands: Some(vec![LawDemand {
             relations: demanded,
             lang: None,
+            ..LawDemand::default()
         }]),
         ..ExtractOptions::default()
     };
@@ -862,4 +868,89 @@ fn cached_git_status_validates_and_invalidates_soundly() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn relation_path_filters_prune_unmatched_files_and_relations() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lawgiver_rel_filter_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(dir.join("other.json"), r#"{"big":[1,2,3]}"#).unwrap();
+    std::fs::write(dir.join("src/a.ts"), "foo('hello');\n").unwrap();
+    std::fs::write(dir.join("tests/a.test.ts"), "bar('world');\n").unwrap();
+
+    let registry = ExtractorRegistry::with_builtins();
+    let json_filter = crate::RelationPathFilter {
+        fingerprint: "exact:package.json".into(),
+        matcher: Arc::new(|p: &str| p == "package.json"),
+    };
+    let ts_src_filter = crate::RelationPathFilter {
+        fingerprint: "sw:src/".into(),
+        matcher: Arc::new(|p: &str| p.starts_with("src/")),
+    };
+    let opts = ExtractOptions {
+        use_cache: false,
+        law_demands: Some(vec![
+            LawDemand {
+                lang: Some("json".into()),
+                relations: BTreeSet::from(["data_scalar".into(), "file".into()]),
+                relation_filters: BTreeMap::from([("data_scalar".into(), json_filter)]),
+            },
+            LawDemand {
+                lang: Some("ts".into()),
+                relations: BTreeSet::from(["call".into(), "string_lit".into()]),
+                relation_filters: BTreeMap::from([("string_lit".into(), ts_src_filter)]),
+            },
+        ]),
+        ..ExtractOptions::default()
+    };
+
+    let out = registry
+        .extract_paths(&dir, &[], None, &opts)
+        .expect("extract with relation filters");
+
+    // Unfiltered `file` still sees other.json (via FileFactOnly without parsing data_scalar).
+    let file_rel = out.db.relation("file").expect("file relation");
+    let file_paths: Vec<String> = file_rel
+        .iter()
+        .map(|row| row[0].display(&out.db.interner))
+        .collect();
+    assert!(file_paths.iter().any(|p| p == "package.json"));
+    assert!(file_paths.iter().any(|p| p == "other.json"));
+
+    // Filtered `data_scalar` only extracts package.json, never other.json.
+    let scalar_rel = out.db.relation("data_scalar").expect("data_scalar");
+    let scalar_paths: Vec<String> = scalar_rel
+        .iter()
+        .map(|row| row[0].display(&out.db.interner))
+        .collect();
+    assert!(scalar_paths.iter().all(|p| p == "package.json"));
+    assert!(!scalar_paths.is_empty());
+
+    // Filtered `string_lit` keeps src/a.ts and prunes tests/a.test.ts while `call` keeps both.
+    let lit_rel = out.db.relation("string_lit").expect("string_lit");
+    let lit_paths: Vec<String> = lit_rel
+        .iter()
+        .map(|row| row[0].display(&out.db.interner))
+        .collect();
+    assert!(lit_paths.iter().all(|p| p == "src/a.ts"));
+    assert!(!lit_paths.is_empty());
+
+    let call_rel = out.db.relation("call").expect("call");
+    let call_paths: Vec<String> = call_rel
+        .iter()
+        .map(|row| row[0].display(&out.db.interner))
+        .collect();
+    assert!(call_paths.iter().any(|p| p == "src/a.ts"));
+    assert!(call_paths.iter().any(|p| p == "tests/a.test.ts"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

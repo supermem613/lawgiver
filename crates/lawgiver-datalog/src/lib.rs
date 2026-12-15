@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod canonical;
+pub mod demand;
 pub mod eval;
 pub mod parser;
 

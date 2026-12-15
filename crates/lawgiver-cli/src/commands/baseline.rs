@@ -8,7 +8,7 @@ use lawgiver_core::cache::FlatCache;
 use lawgiver_core::finding::{Finding, Severity};
 use lawgiver_core::schema::BASELINE_SCHEMA_VERSION;
 use lawgiver_datalog::eval::evaluate_law;
-use lawgiver_extract::{ExtractOptions, LawDemand};
+use lawgiver_extract::ExtractOptions;
 use lawgiver_laws::loader::{load_workspace_laws, LoadOptions};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -207,15 +207,7 @@ pub fn run<W: Write>(
     let mut exclude_globs = workspace.config.exclude.clone();
     exclude_globs.extend(opts.excludes.iter().cloned());
     let targets: Vec<PathBuf> = opts.paths.iter().map(|p| resolve_path(cwd, p)).collect();
-    let law_demands: Vec<LawDemand> = workspace
-        .law_set
-        .laws
-        .iter()
-        .map(|loaded| LawDemand {
-            lang: loaded.program.lang.clone(),
-            relations: loaded.program.edb_relations(),
-        })
-        .collect();
+    let law_demands = crate::commands::enforce::build_law_demands(&workspace.law_set.laws);
     let extract_opts = ExtractOptions {
         exclude_globs,
         use_cache: !opts.no_cache,

@@ -1251,6 +1251,15 @@ pub fn relation_spec(name: &str) -> Option<&'static RelationSpec> {
     RELATION_CATALOG.iter().find(|spec| spec.name == name)
 }
 
+/// Returns true when `name` is a known non-hook relation whose column 0 is a workspace-relative
+/// `File` path, making column-0 static path-filter pushdown sound.
+pub fn relation_has_file_col0(name: &str) -> bool {
+    relation_spec(name).is_some_and(|spec| {
+        spec.domain != RelationDomain::Hook
+            && spec.columns.first().is_some_and(|c| c.name == "File")
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RawValue {
     Bool(bool),

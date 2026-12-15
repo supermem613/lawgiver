@@ -228,10 +228,29 @@ pub fn build_capability_matrix(extractors: &[ExtractorInfo]) -> CapabilityMatrix
     }
 }
 
-#[derive(Debug, Clone)]
+/// Static column-0 (`File`) path filter supplied by the caller for one relation.
+#[derive(Clone)]
+pub struct RelationPathFilter {
+    /// Canonical deterministic fingerprint hashed into `workspace_snapshot_key`.
+    pub fingerprint: String,
+    /// Returns true if `rel_path` may satisfy at least one rule referencing this relation.
+    pub matcher: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for RelationPathFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelationPathFilter")
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct LawDemand {
     pub lang: Option<String>,
     pub relations: BTreeSet<String>,
+    /// Optional per-relation static path filters. Absent relations are unconstrained.
+    pub relation_filters: BTreeMap<String, RelationPathFilter>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,36 +283,98 @@ impl Default for ExtractOptions {
     }
 }
 
-fn extractor_needed_for_path(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractorPathNeed {
+    Skip,
+    FileFactOnly,
+    Full,
+}
+
+#[inline]
+fn demand_needs_relation(demand: &LawDemand, rel: &str, rel_path: &str) -> bool {
+    if demand.relations.is_empty() {
+        return true;
+    }
+    if !demand.relations.contains(rel) {
+        return false;
+    }
+    demand
+        .relation_filters
+        .get(rel)
+        .is_none_or(|filter| (filter.matcher)(rel_path))
+}
+
+fn extractor_path_need(
     extractor: &dyn Extractor,
     rel_path: &str,
     demands: &[LawDemand],
-) -> bool {
+) -> ExtractorPathNeed {
     let langs = extractor.languages_for_path(rel_path);
     let emits = extractor.emits();
-    demands.iter().any(|demand| {
+    let mut need_file_only = false;
+    for demand in demands {
         let lang_ok = match demand.lang.as_deref() {
             None => true,
             Some(req) => langs.contains(&req),
         };
         if !lang_ok {
-            return false;
+            continue;
         }
         if emits.is_empty() || demand.relations.is_empty() {
-            return true;
+            return ExtractorPathNeed::Full;
         }
-        demand.relations.iter().any(|rel| {
-            if emits.iter().any(|e| e == rel) {
-                return true;
-            }
+        for rel in &demand.relations {
             if (rel == REL_IMPORT_RESOLVED || rel == REL_IMPORT_CYCLE || rel == REL_SCC)
                 && emits.iter().any(|e| e == REL_IMPORT)
             {
-                return true;
+                return ExtractorPathNeed::Full;
             }
-            false
-        })
-    })
+            if !emits.iter().any(|e| e == rel) {
+                continue;
+            }
+            if demand
+                .relation_filters
+                .get(rel)
+                .is_some_and(|filter| !(filter.matcher)(rel_path))
+            {
+                continue;
+            }
+            if rel == REL_FILE {
+                need_file_only = true;
+            } else {
+                return ExtractorPathNeed::Full;
+            }
+        }
+    }
+    if need_file_only {
+        ExtractorPathNeed::FileFactOnly
+    } else {
+        ExtractorPathNeed::Skip
+    }
+}
+
+#[inline]
+fn fact_needed_for_path(
+    rel: &str,
+    rel_path: &str,
+    demands: Option<&[LawDemand]>,
+    demanded_relations: Option<&HashSet<&str>>,
+    need_scc: bool,
+) -> bool {
+    if let Some(allowed) = demanded_relations {
+        if !allowed.contains(rel) {
+            return false;
+        }
+    }
+    if rel == REL_FILE || (need_scc && (rel == REL_IMPORT || rel == REL_IMPORT_TYPE)) {
+        return true;
+    }
+    match demands {
+        None => true,
+        Some(list) => list
+            .iter()
+            .any(|demand| demand_needs_relation(demand, rel, rel_path)),
+    }
 }
 
 pub struct ExtractOutput {
@@ -699,16 +780,44 @@ impl ExtractorRegistry {
                         return Ok((stat, None));
                     };
 
-                    if let Some(demands) = &options.law_demands {
-                        if !extractor_needed_for_path(extractor.as_ref(), rel_path, demands) {
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                            return Ok((stat, None));
+                    let path_need = match &options.law_demands {
+                        Some(demands) => {
+                            extractor_path_need(extractor.as_ref(), rel_path, demands)
                         }
+                        None => ExtractorPathNeed::Full,
+                    };
+                    if path_need == ExtractorPathNeed::Skip {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok((stat, None));
                     }
 
                     if candidate.stat.len > options.max_file_bytes {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok((stat, None));
+                    }
+
+                    if path_need == ExtractorPathNeed::FileFactOnly {
+                        let facts = extractor
+                            .languages_for_path(rel_path)
+                            .iter()
+                            .map(|lang| {
+                                RawFact::new(
+                                    REL_FILE,
+                                    vec![RawValue::str(rel_path.clone()), RawValue::str(*lang)],
+                                )
+                            })
+                            .collect();
+                        return Ok((
+                            stat,
+                            Some(FileFacts {
+                                path: rel_path.clone(),
+                                language: extractor.language().to_owned(),
+                                extractor_id: extractor.id().to_owned(),
+                                extractor_version: extractor.version().to_owned(),
+                                content_hash: String::new(),
+                                facts,
+                            }),
+                        ));
                     }
 
                     let bytes = fs::read(abs_path)?;
@@ -723,10 +832,18 @@ impl ExtractorRegistry {
                                 rel_path,
                             ) {
                                 hits.fetch_add(1, Ordering::Relaxed);
-                                if let Some(ref allowed) = demanded_relations {
-                                    cached
-                                        .facts
-                                        .retain(|fact| allowed.contains(fact.relation.as_str()));
+                                if demanded_relations.is_some() || options.law_demands.is_some() {
+                                    let demands_slice = options.law_demands.as_deref();
+                                    let allowed_ref = demanded_relations.as_ref();
+                                    cached.facts.retain(|fact| {
+                                        fact_needed_for_path(
+                                            fact.relation.as_str(),
+                                            rel_path,
+                                            demands_slice,
+                                            allowed_ref,
+                                            need_scc,
+                                        )
+                                    });
                                 }
                                 return Ok((stat, Some(cached)));
                             }
@@ -761,10 +878,18 @@ impl ExtractorRegistry {
                             }
                         }
                     }
-                    if let Some(ref allowed) = demanded_relations {
-                        file_facts
-                            .facts
-                            .retain(|fact| allowed.contains(fact.relation.as_str()));
+                    if demanded_relations.is_some() || options.law_demands.is_some() {
+                        let demands_slice = options.law_demands.as_deref();
+                        let allowed_ref = demanded_relations.as_ref();
+                        file_facts.facts.retain(|fact| {
+                            fact_needed_for_path(
+                                fact.relation.as_str(),
+                                rel_path,
+                                demands_slice,
+                                allowed_ref,
+                                need_scc,
+                            )
+                        });
                     }
                     Ok((stat, Some(file_facts)))
                 })
@@ -953,19 +1078,25 @@ impl ExtractorRegistry {
                 hasher.update(&[0]);
             }
             Some(demands) => {
-                hasher.update(&[1]);
-                let mut canonical: Vec<(Option<&str>, Vec<&str>)> = demands
+                type CanonicalDemand<'a> = (Option<&'a str>, Vec<&'a str>, Vec<(&'a str, &'a str)>);
+                hasher.update(&[2]);
+                let mut canonical: Vec<CanonicalDemand<'_>> = demands
                     .iter()
                     .map(|d| {
                         let mut rels: Vec<&str> = d.relations.iter().map(String::as_str).collect();
                         rels.sort_unstable();
-                        (d.lang.as_deref(), rels)
+                        let filters: Vec<(&str, &str)> = d
+                            .relation_filters
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.fingerprint.as_str()))
+                            .collect();
+                        (d.lang.as_deref(), rels, filters)
                     })
                     .collect();
                 canonical.sort();
                 canonical.dedup();
                 hasher.update(&(canonical.len() as u64).to_le_bytes());
-                for (lang, rels) in canonical {
+                for (lang, rels, filters) in canonical {
                     if let Some(l) = lang {
                         hasher.update(&[1]);
                         hasher.update(l.as_bytes());
@@ -976,6 +1107,13 @@ impl ExtractorRegistry {
                     hasher.update(&(rels.len() as u64).to_le_bytes());
                     for r in rels {
                         hasher.update(r.as_bytes());
+                        hasher.update(b"\0");
+                    }
+                    hasher.update(&(filters.len() as u64).to_le_bytes());
+                    for (rel, fp) in filters {
+                        hasher.update(rel.as_bytes());
+                        hasher.update(b"\0");
+                        hasher.update(fp.as_bytes());
                         hasher.update(b"\0");
                     }
                 }
