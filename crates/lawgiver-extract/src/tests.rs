@@ -673,3 +673,58 @@ fn collect_files_prunes_excluded_dir_subtrees_without_over_pruning() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_snapshot_invalidates_on_rapid_edit_and_file_add() {
+    let dir = std::env::temp_dir().join(format!(
+        "lawgiver_ws_snap_{}",
+        std::process::id()
+    ));
+    let cache_dir = std::env::temp_dir().join(format!(
+        "lawgiver_ws_snap_cache_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(dir.join("src")).expect("create src");
+    std::fs::write(dir.join("src").join("a.ts"), "export function alpha() { return 1; }\n")
+        .expect("write a.ts");
+
+    let registry = ExtractorRegistry::with_builtins();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(&cache_dir, &dir);
+    let opts = ExtractOptions::default();
+
+    let first = registry
+        .extract_paths(&dir, &[], Some(&cache), &opts)
+        .expect("first extract");
+    assert_eq!(first.files_scanned, 1);
+    assert!(first.db.interner.get("alpha").is_some());
+
+    // Rapid same-second edit must never return stale snapshot facts.
+    std::fs::write(dir.join("src").join("a.ts"), "export function beta() { return 2; }\n")
+        .expect("overwrite a.ts");
+    let second = registry
+        .extract_paths(&dir, &[], Some(&cache), &opts)
+        .expect("second extract");
+    assert_eq!(second.files_scanned, 1);
+    assert!(
+        second.db.interner.get("beta").is_some(),
+        "rapid edit must invalidate snapshot and expose new symbol"
+    );
+    assert!(
+        second.db.interner.get("alpha").is_none(),
+        "stale symbol from overwritten file must not leak"
+    );
+
+    // Adding a new file must also invalidate the snapshot.
+    std::fs::write(dir.join("src").join("b.ts"), "export function gamma() { return 3; }\n")
+        .expect("write b.ts");
+    let third = registry
+        .extract_paths(&dir, &[], Some(&cache), &opts)
+        .expect("third extract");
+    assert_eq!(third.files_scanned, 2);
+    assert!(third.db.interner.get("gamma").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

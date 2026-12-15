@@ -1504,6 +1504,187 @@ impl FactRelation {
         }
     }
 
+    /// Encodes this already-sorted relation into a compact binary stream.
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        match &self.storage {
+            RelationStorage::Empty => {
+                out.push(0);
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            RelationStorage::Arity1(v) => encode_fixed_rows(1, v, out),
+            RelationStorage::Arity2(v) => encode_fixed_rows(2, v, out),
+            RelationStorage::Arity3(v) => encode_fixed_rows(3, v, out),
+            RelationStorage::Arity4(v) => encode_fixed_rows(4, v, out),
+            RelationStorage::Arity5(v) => encode_fixed_rows(5, v, out),
+            RelationStorage::Arity6(v) => encode_fixed_rows(6, v, out),
+            RelationStorage::General(v) => {
+                out.push(0);
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                for row in v {
+                    out.extend_from_slice(&(row.len() as u32).to_le_bytes());
+                    for &val in row {
+                        encode_fact_value(val, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decodes a `FactRelation` written by `encode_binary`, verifying every `SymbolId` is in
+    /// range (`< interner_len`) and that the stream is consumed exactly.
+    pub fn decode_binary(data: &[u8], interner_len: usize) -> Option<Self> {
+        let mut pos = 0usize;
+        let tag = *read_fact_slice(data, &mut pos, 1)?.first()?;
+        let row_count = read_fact_u32(data, &mut pos)? as usize;
+        let storage = match tag {
+            0 => {
+                if row_count == 0 {
+                    RelationStorage::Empty
+                } else {
+                    let mut rows = Vec::with_capacity(row_count);
+                    for _ in 0..row_count {
+                        let cols = read_fact_u32(data, &mut pos)? as usize;
+                        let mut row = Vec::with_capacity(cols);
+                        for _ in 0..cols {
+                            row.push(decode_fact_value(data, &mut pos, interner_len)?);
+                        }
+                        rows.push(row);
+                    }
+                    RelationStorage::General(rows)
+                }
+            }
+            1 => RelationStorage::Arity1(decode_fixed_rows::<1>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            2 => RelationStorage::Arity2(decode_fixed_rows::<2>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            3 => RelationStorage::Arity3(decode_fixed_rows::<3>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            4 => RelationStorage::Arity4(decode_fixed_rows::<4>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            5 => RelationStorage::Arity5(decode_fixed_rows::<5>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            6 => RelationStorage::Arity6(decode_fixed_rows::<6>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            _ => return None,
+        };
+        if pos != data.len() {
+            return None;
+        }
+        Some(Self { storage })
+    }
+}
+
+#[inline]
+fn encode_fact_value(val: FactValue, out: &mut Vec<u8>) {
+    match val {
+        FactValue::Sym(sym) => {
+            out.push(0);
+            out.extend_from_slice(&sym.0.to_le_bytes());
+        }
+        FactValue::Int(i) => {
+            if let Ok(u) = u32::try_from(i) {
+                out.push(1);
+                out.extend_from_slice(&u.to_le_bytes());
+            } else {
+                out.push(2);
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+        }
+        FactValue::Bool(false) => out.push(3),
+        FactValue::Bool(true) => out.push(4),
+    }
+}
+
+#[inline]
+fn encode_fixed_rows<const N: usize>(arity: u8, rows: &[[FactValue; N]], out: &mut Vec<u8>) {
+    out.push(arity);
+    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    out.reserve(rows.len() * N * 5);
+    for row in rows {
+        for &val in row {
+            encode_fact_value(val, out);
+        }
+    }
+}
+
+#[inline]
+fn read_fact_slice<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = data.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+#[inline]
+fn read_fact_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
+    let bytes: [u8; 4] = read_fact_slice(data, pos, 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+fn decode_fact_value(data: &[u8], pos: &mut usize, interner_len: usize) -> Option<FactValue> {
+    let tag = *read_fact_slice(data, pos, 1)?.first()?;
+    match tag {
+        0 => {
+            let id = read_fact_u32(data, pos)?;
+            if (id as usize) >= interner_len {
+                return None;
+            }
+            Some(FactValue::Sym(SymbolId(id)))
+        }
+        1 => Some(FactValue::Int(i64::from(read_fact_u32(data, pos)?))),
+        2 => {
+            let bytes: [u8; 8] = read_fact_slice(data, pos, 8)?.try_into().ok()?;
+            Some(FactValue::Int(i64::from_le_bytes(bytes)))
+        }
+        3 => Some(FactValue::Bool(false)),
+        4 => Some(FactValue::Bool(true)),
+        _ => None,
+    }
+}
+
+fn decode_fixed_rows<const N: usize>(
+    data: &[u8],
+    pos: &mut usize,
+    row_count: usize,
+    interner_len: usize,
+) -> Option<Vec<[FactValue; N]>> {
+    let mut rows = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        let mut row = [FactValue::Bool(false); N];
+        for slot in &mut row {
+            *slot = decode_fact_value(data, pos, interner_len)?;
+        }
+        rows.push(row);
+    }
+    Some(rows)
+}
+
+impl FactRelation {
     fn promote_to_general(&mut self) {
         let prev = std::mem::take(&mut self.storage);
         let rows: Vec<Vec<FactValue>> = match prev {
@@ -1782,6 +1963,17 @@ impl FactDatabase {
     /// Mutable access to all relations so callers with Rayon can finalize relations in parallel.
     pub fn relations_mut(&mut self) -> Vec<&mut FactRelation> {
         self.relations.values_mut().collect()
+    }
+
+    pub fn relations(&self) -> &BTreeMap<String, FactRelation> {
+        &self.relations
+    }
+
+    pub fn from_parts(interner: StringInterner, relations: BTreeMap<String, FactRelation>) -> Self {
+        Self {
+            interner,
+            relations,
+        }
     }
 
     pub fn relation(&self, name: &str) -> Option<&FactRelation> {

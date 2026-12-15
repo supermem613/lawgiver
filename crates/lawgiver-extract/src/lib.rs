@@ -10,25 +10,31 @@ pub mod treesitter;
 pub mod ts;
 pub mod yaml_facts;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use lawgiver_core::cache::{CacheStats, FlatCache};
+use lawgiver_core::cache::{
+    decode_workspace_snapshot_header, encode_workspace_snapshot, stat_snapshot_path, CacheStats,
+    FlatCache, SnapshotFileStat,
+};
 use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{
-    ColumnSpec, FactDatabase, FactValue, FileFacts, RawFact, RawValue, RelationDomain,
-    RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID, ENGINE_RELATIONS,
-    RELATION_CATALOG, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT, REL_FILE, REL_GIT_BASE_DATA_VALUE,
-    REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED,
-    REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
+    ColumnSpec, FactDatabase, FactRelation, FactValue, FileFacts, RawFact, RawValue,
+    RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
+    ENGINE_RELATIONS, RELATION_CATALOG, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT, REL_FILE,
+    REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT,
+    REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
 };
 use lawgiver_core::graph::{
     compute_dir_entry_counts, compute_import_sccs_with_aliases, PathAliasRule,
 };
+use lawgiver_core::intern::StringInterner;
+use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
 use lawgiver_core::{hash_bytes, normalize_rel_path, CoreError};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -397,112 +403,6 @@ impl ExtractorRegistry {
             }
         };
 
-        let hits = AtomicUsize::new(0);
-        let misses = AtomicUsize::new(0);
-        let writes = AtomicUsize::new(0);
-        let skipped = AtomicUsize::new(0);
-
-        let per_file: Result<Vec<Option<FileFacts>>, CoreError> = candidate_files
-            .par_iter()
-            .map(|(abs_path, rel_path)| {
-                let Some(extractor) = self.find_for_path(rel_path) else {
-                    skipped.fetch_add(1, Ordering::Relaxed);
-                    return Ok(None);
-                };
-
-                if let Some(demands) = &options.law_demands {
-                    if !extractor_needed_for_path(extractor.as_ref(), rel_path, demands) {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(None);
-                    }
-                }
-
-                let meta = match fs::metadata(abs_path) {
-                    Ok(m) => m,
-                    Err(_) => {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(None);
-                    }
-                };
-                if !meta.is_file() || meta.len() > options.max_file_bytes {
-                    skipped.fetch_add(1, Ordering::Relaxed);
-                    return Ok(None);
-                }
-
-                let bytes = fs::read(abs_path)?;
-                let content_hash = hash_bytes(&bytes);
-
-                if options.use_cache {
-                    if let Some(cache) = cache {
-                        if let Some(mut cached) =
-                            cache.get(&content_hash, extractor.id(), extractor.version(), rel_path)
-                        {
-                            hits.fetch_add(1, Ordering::Relaxed);
-                            if let Some(ref allowed) = demanded_relations {
-                                cached
-                                    .facts
-                                    .retain(|fact| allowed.contains(fact.relation.as_str()));
-                            }
-                            return Ok(Some(cached));
-                        }
-                    }
-                }
-
-                let Ok(source) = String::from_utf8(bytes) else {
-                    skipped.fetch_add(1, Ordering::Relaxed);
-                    return Ok(None);
-                };
-
-                misses.fetch_add(1, Ordering::Relaxed);
-                let input = ExtractInput {
-                    rel_path,
-                    abs_path,
-                    source: &source,
-                    content_hash: &content_hash,
-                };
-                let facts = extractor.extract(&input)?;
-                let mut file_facts = FileFacts {
-                    path: rel_path.clone(),
-                    language: extractor.language().to_owned(),
-                    extractor_id: extractor.id().to_owned(),
-                    extractor_version: extractor.version().to_owned(),
-                    content_hash,
-                    facts,
-                };
-                if options.use_cache {
-                    if let Some(cache) = cache {
-                        if cache.put(&file_facts).is_ok() {
-                            writes.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-                if let Some(ref allowed) = demanded_relations {
-                    file_facts
-                        .facts
-                        .retain(|fact| allowed.contains(fact.relation.as_str()));
-                }
-                Ok(Some(file_facts))
-            })
-            .collect();
-
-        let extracted = per_file?;
-        let mut db = FactDatabase::new();
-        let mut files_scanned = 0usize;
-        let mut lang_set = std::collections::BTreeSet::new();
-        let mut scratch = Vec::with_capacity(8);
-
-        for item in extracted.iter().flatten() {
-            files_scanned += 1;
-            lang_set.insert(item.language.clone());
-            db.push_file_facts_unsorted(item, &mut scratch);
-        }
-        // Free deserialized FileFacts across all worker threads instead of serially on one thread.
-        extracted.into_par_iter().for_each(drop);
-        // Sort and deduplicate each relation in parallel across cores.
-        db.relations_mut()
-            .into_par_iter()
-            .for_each(lawgiver_core::facts::FactRelation::sort_and_dedup);
-
         let need_dir_entry_count = match &options.law_demands {
             None => true,
             Some(demands) => demands
@@ -519,6 +419,204 @@ impl ExtractorRegistry {
                     .iter()
                     .any(|d| d.relations.is_empty() || d.relations.contains(REL_REPO_FILE)),
             };
+
+        let need_base_data = match &options.law_demands {
+            None => options.git_base_ref.is_some(),
+            Some(demands) => demands
+                .iter()
+                .any(|d| d.relations.is_empty() || d.relations.contains(REL_GIT_BASE_DATA_VALUE)),
+        };
+
+        let need_git_diff = need_base_data
+            || options.git_base_ref.is_some()
+            || !options.changed_files.is_empty()
+            || match &options.law_demands {
+                None => false,
+                Some(demands) => demands.iter().any(|d| {
+                    d.relations.contains(REL_GIT_CHANGED_FILE)
+                        || d.relations.contains(REL_GIT_CHANGED_LINE)
+                }),
+            };
+
+        // Fast path: when scanning the whole workspace with caching enabled, try loading a
+        // stat-validated, pre-interned and pre-sorted FactDatabase snapshot before touching
+        // per-file source reads, blake3 hashing, or postcard caches.
+        let snapshot_key = if options.use_cache && targets.is_empty() && cache.is_some() {
+            Some(self.workspace_snapshot_key(
+                options,
+                need_scc,
+                need_repo_file,
+                need_dir_entry_count,
+            ))
+        } else {
+            None
+        };
+
+        if let (Some(cache), Some(ref snap_key)) = (cache, &snapshot_key) {
+            if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
+                try_load_workspace_snapshot(cache, snap_key, repo_root, &candidate_files)
+            {
+                if need_git_diff {
+                    extract_git_diff_facts_with_options(
+                        repo_root,
+                        options.git_base_ref.as_deref(),
+                        &options.changed_files,
+                        &mut db,
+                    )?;
+                }
+                if need_base_data {
+                    self.extract_git_base_data_facts(
+                        repo_root,
+                        options.git_base_ref.as_deref(),
+                        &mut db,
+                    )?;
+                }
+                return Ok(ExtractOutput {
+                    db,
+                    files_scanned,
+                    files_skipped,
+                    cache_stats: CacheStats {
+                        hits: files_scanned,
+                        misses: 0,
+                        writes: 0,
+                    },
+                    languages_seen,
+                });
+            }
+        }
+
+        let snapshot_started = SystemTime::now();
+        let hits = AtomicUsize::new(0);
+        let misses = AtomicUsize::new(0);
+        let writes = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
+
+        type PerFileExtract = (Option<SnapshotFileStat>, Option<FileFacts>);
+        let per_file: Result<Vec<PerFileExtract>, CoreError> =
+            candidate_files
+                .par_iter()
+                .map(|(abs_path, rel_path)| {
+                    let record_stat = snapshot_key.is_some();
+                    let meta = match fs::metadata(abs_path) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            let stat = record_stat.then(|| SnapshotFileStat {
+                                rel_path: rel_path.clone(),
+                                exists: false,
+                                len: 0,
+                                mtime_secs: 0,
+                                mtime_nanos: 0,
+                            });
+                            return Ok((stat, None));
+                        }
+                    };
+                    let stat = record_stat.then(|| stat_from_metadata(&meta, rel_path.clone()));
+
+                    let Some(extractor) = self.find_for_path(rel_path) else {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok((stat, None));
+                    };
+
+                    if let Some(demands) = &options.law_demands {
+                        if !extractor_needed_for_path(extractor.as_ref(), rel_path, demands) {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            return Ok((stat, None));
+                        }
+                    }
+
+                    if !meta.is_file() || meta.len() > options.max_file_bytes {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok((stat, None));
+                    }
+
+                    let bytes = fs::read(abs_path)?;
+                    let content_hash = hash_bytes(&bytes);
+
+                    if options.use_cache {
+                        if let Some(cache) = cache {
+                            if let Some(mut cached) = cache.get(
+                                &content_hash,
+                                extractor.id(),
+                                extractor.version(),
+                                rel_path,
+                            ) {
+                                hits.fetch_add(1, Ordering::Relaxed);
+                                if let Some(ref allowed) = demanded_relations {
+                                    cached
+                                        .facts
+                                        .retain(|fact| allowed.contains(fact.relation.as_str()));
+                                }
+                                return Ok((stat, Some(cached)));
+                            }
+                        }
+                    }
+
+                    let Ok(source) = String::from_utf8(bytes) else {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok((stat, None));
+                    };
+
+                    misses.fetch_add(1, Ordering::Relaxed);
+                    let input = ExtractInput {
+                        rel_path,
+                        abs_path,
+                        source: &source,
+                        content_hash: &content_hash,
+                    };
+                    let facts = extractor.extract(&input)?;
+                    let mut file_facts = FileFacts {
+                        path: rel_path.clone(),
+                        language: extractor.language().to_owned(),
+                        extractor_id: extractor.id().to_owned(),
+                        extractor_version: extractor.version().to_owned(),
+                        content_hash,
+                        facts,
+                    };
+                    if options.use_cache {
+                        if let Some(cache) = cache {
+                            if cache.put(&file_facts).is_ok() {
+                                writes.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if let Some(ref allowed) = demanded_relations {
+                        file_facts
+                            .facts
+                            .retain(|fact| allowed.contains(fact.relation.as_str()));
+                    }
+                    Ok((stat, Some(file_facts)))
+                })
+                .collect();
+
+        let extracted = per_file?;
+        let mut db = FactDatabase::new();
+        let mut files_scanned = 0usize;
+        let mut lang_set = std::collections::BTreeSet::new();
+        let mut scratch = Vec::with_capacity(8);
+        let mut file_manifest: Vec<SnapshotFileStat> = if snapshot_key.is_some() {
+            Vec::with_capacity(extracted.len())
+        } else {
+            Vec::new()
+        };
+
+        for (stat, item) in &extracted {
+            if let Some(s) = stat {
+                file_manifest.push(s.clone());
+            }
+            if let Some(item) = item {
+                files_scanned += 1;
+                lang_set.insert(item.language.clone());
+                db.push_file_facts_unsorted(item, &mut scratch);
+            }
+        }
+        // Free deserialized FileFacts across all worker threads instead of serially on one thread.
+        extracted.into_par_iter().for_each(drop);
+        // Sort and deduplicate each relation in parallel across cores.
+        db.relations_mut()
+            .into_par_iter()
+            .for_each(FactRelation::sort_and_dedup);
+
         if need_repo_file || need_dir_entry_count {
             let owned_all_files;
             let workspace_files: &[(PathBuf, String)] = if targets.is_empty() {
@@ -528,13 +626,9 @@ impl ExtractorRegistry {
                 &owned_all_files
             };
             if need_repo_file {
-                let repo_tuples: Vec<Vec<lawgiver_core::facts::FactValue>> = workspace_files
+                let repo_tuples: Vec<Vec<FactValue>> = workspace_files
                     .iter()
-                    .map(|(_, rel_path)| {
-                        vec![lawgiver_core::facts::FactValue::Sym(
-                            db.interner.intern(rel_path),
-                        )]
-                    })
+                    .map(|(_, rel_path)| vec![FactValue::Sym(db.interner.intern(rel_path))])
                     .collect();
                 db.insert_tuples_bulk(REL_REPO_FILE, repo_tuples);
             }
@@ -554,28 +648,36 @@ impl ExtractorRegistry {
             }
         }
 
+        let mut extra_manifest: Vec<SnapshotFileStat> = Vec::new();
         if need_scc {
-            let aliases = load_tsconfig_aliases_from_disk(repo_root);
+            let (aliases, visited_tsconfigs) = load_tsconfig_aliases_from_disk(repo_root);
+            if snapshot_key.is_some() {
+                extra_manifest = visited_tsconfigs
+                    .into_iter()
+                    .map(|rel| stat_snapshot_path(&repo_root.join(&rel), rel))
+                    .collect();
+            }
             compute_import_sccs_with_aliases(&mut db, &aliases);
         }
 
-        let need_base_data = match &options.law_demands {
-            None => options.git_base_ref.is_some(),
-            Some(demands) => demands
-                .iter()
-                .any(|d| d.relations.is_empty() || d.relations.contains(REL_GIT_BASE_DATA_VALUE)),
-        };
+        let files_skipped = skipped.load(Ordering::Relaxed);
+        let languages_seen: Vec<String> = lang_set.into_iter().collect();
 
-        let need_git_diff = need_base_data
-            || options.git_base_ref.is_some()
-            || !options.changed_files.is_empty()
-            || match &options.law_demands {
-                None => false,
-                Some(demands) => demands.iter().any(|d| {
-                    d.relations.contains(REL_GIT_CHANGED_FILE)
-                        || d.relations.contains(REL_GIT_CHANGED_LINE)
-                }),
-            };
+        // Save the clean workspace snapshot BEFORE adding live git-diff / git-base-data facts so
+        // git state is always computed freshly on every run.
+        if let (Some(cache), Some(ref snap_key)) = (cache, &snapshot_key) {
+            let encoded = encode_workspace_snapshot(
+                snapshot_started,
+                files_scanned,
+                files_skipped,
+                &languages_seen,
+                &file_manifest,
+                &extra_manifest,
+                &db,
+            );
+            let _ = cache.write_snapshot_bytes(snap_key, &encoded);
+        }
+
         if need_git_diff {
             extract_git_diff_facts_with_options(
                 repo_root,
@@ -591,14 +693,91 @@ impl ExtractorRegistry {
         Ok(ExtractOutput {
             db,
             files_scanned,
-            files_skipped: skipped.load(Ordering::Relaxed),
+            files_skipped,
             cache_stats: CacheStats {
                 hits: hits.load(Ordering::Relaxed),
                 misses: misses.load(Ordering::Relaxed),
                 writes: writes.load(Ordering::Relaxed),
             },
-            languages_seen: lang_set.into_iter().collect(),
+            languages_seen,
         })
+    }
+
+    fn workspace_snapshot_key(
+        &self,
+        options: &ExtractOptions,
+        need_scc: bool,
+        need_repo_file: bool,
+        need_dir_entry_count: bool,
+    ) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"lawgiver-workspace-snapshot-v1\0");
+        hasher.update(&CACHE_SCHEMA_VERSION.to_le_bytes());
+        hasher.update(&(options.max_file_bytes).to_le_bytes());
+        hasher.update(&[
+            u8::from(need_scc),
+            u8::from(need_repo_file),
+            u8::from(need_dir_entry_count),
+        ]);
+
+        let mut ext_sigs: Vec<(&str, &str)> = self
+            .extractors
+            .iter()
+            .map(|(ext, _)| (ext.id(), ext.version()))
+            .collect();
+        ext_sigs.sort_unstable();
+        hasher.update(&(ext_sigs.len() as u64).to_le_bytes());
+        for (id, ver) in ext_sigs {
+            hasher.update(id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(ver.as_bytes());
+            hasher.update(b"\0");
+        }
+
+        let mut excludes = options.exclude_globs.clone();
+        excludes.sort();
+        excludes.dedup();
+        hasher.update(&(excludes.len() as u64).to_le_bytes());
+        for pat in &excludes {
+            hasher.update(pat.as_bytes());
+            hasher.update(b"\0");
+        }
+
+        match &options.law_demands {
+            None => {
+                hasher.update(&[0]);
+            }
+            Some(demands) => {
+                hasher.update(&[1]);
+                let mut canonical: Vec<(Option<&str>, Vec<&str>)> = demands
+                    .iter()
+                    .map(|d| {
+                        let mut rels: Vec<&str> = d.relations.iter().map(String::as_str).collect();
+                        rels.sort_unstable();
+                        (d.lang.as_deref(), rels)
+                    })
+                    .collect();
+                canonical.sort();
+                canonical.dedup();
+                hasher.update(&(canonical.len() as u64).to_le_bytes());
+                for (lang, rels) in canonical {
+                    if let Some(l) = lang {
+                        hasher.update(&[1]);
+                        hasher.update(l.as_bytes());
+                    } else {
+                        hasher.update(&[0]);
+                    }
+                    hasher.update(b"\0");
+                    hasher.update(&(rels.len() as u64).to_le_bytes());
+                    for r in rels {
+                        hasher.update(r.as_bytes());
+                        hasher.update(b"\0");
+                    }
+                }
+            }
+        }
+
+        hasher.finalize().to_hex().to_string()
     }
 
     /// Extracts facts from in-memory `(rel_path, source)` fixtures for law unit tests (`lawgiver test`).
@@ -757,11 +936,112 @@ impl ExtractorRegistry {
     }
 }
 
-fn load_tsconfig_aliases_from_disk(repo_root: &Path) -> Vec<PathAliasRule> {
+fn stat_from_metadata(meta: &fs::Metadata, rel_path: String) -> SnapshotFileStat {
+    if !meta.is_file() {
+        return SnapshotFileStat {
+            rel_path,
+            exists: false,
+            len: 0,
+            mtime_secs: 0,
+            mtime_nanos: 0,
+        };
+    }
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    SnapshotFileStat {
+        rel_path,
+        exists: true,
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+    }
+}
+
+fn snapshot_entry_matches(
+    abs_path: &Path,
+    expected: &SnapshotFileStat,
+    safe_mtime_cutoff_secs: u64,
+) -> bool {
+    let actual = stat_snapshot_path(abs_path, String::new());
+    if actual.exists != expected.exists {
+        return false;
+    }
+    if !actual.exists {
+        return true;
+    }
+    // Reject files modified within the racily-clean window around snapshot creation so rapid
+    // back-to-back edits always fall back to content-addressed BLAKE3 hashing.
+    actual.len == expected.len
+        && actual.mtime_secs == expected.mtime_secs
+        && actual.mtime_nanos == expected.mtime_nanos
+        && actual.mtime_secs < safe_mtime_cutoff_secs
+}
+
+fn try_load_workspace_snapshot(
+    cache: &FlatCache,
+    snap_key: &str,
+    repo_root: &Path,
+    candidate_files: &[(PathBuf, String)],
+) -> Option<(FactDatabase, usize, usize, Vec<String>)> {
+    let bytes = cache.read_snapshot_bytes(snap_key)?;
+    let header = decode_workspace_snapshot_header(&bytes)?;
+    if header.file_manifest.len() != candidate_files.len() {
+        return None;
+    }
+    // Strictly require mtime < written_at - 1s to defeat coarse filesystem timestamp races.
+    let safe_cutoff = header.written_at_secs.saturating_sub(1);
+
+    let files_valid = candidate_files
+        .par_iter()
+        .zip(header.file_manifest.par_iter())
+        .all(|((abs_path, rel_path), expected)| {
+            rel_path == &expected.rel_path && snapshot_entry_matches(abs_path, expected, safe_cutoff)
+        });
+    if !files_valid {
+        return None;
+    }
+
+    let extras_valid = header.extra_manifest.iter().all(|expected| {
+        let abs = repo_root.join(&expected.rel_path);
+        snapshot_entry_matches(&abs, expected, safe_cutoff)
+    });
+    if !extras_valid {
+        return None;
+    }
+
+    let interner_end = header.interner_offset.checked_add(header.interner_len)?;
+    let interner = StringInterner::decode_binary(bytes.get(header.interner_offset..interner_end)?)?;
+    let interner_len = interner.len();
+
+    let decoded_relations: Option<Vec<(String, FactRelation)>> = header
+        .relation_spans
+        .par_iter()
+        .map(|(name, off, len)| {
+            let end = off.checked_add(*len)?;
+            let rel = FactRelation::decode_binary(bytes.get(*off..end)?, interner_len)?;
+            Some((name.clone(), rel))
+        })
+        .collect();
+    let relations: BTreeMap<String, FactRelation> = decoded_relations?.into_iter().collect();
+
+    Some((
+        FactDatabase::from_parts(interner, relations),
+        header.files_scanned,
+        header.files_skipped,
+        header.languages_seen,
+    ))
+}
+
+fn load_tsconfig_aliases_from_disk(repo_root: &Path) -> (Vec<PathAliasRule>, Vec<String>) {
     let mut rules = Vec::new();
     let mut visited = BTreeSet::new();
     load_tsconfig_chain(repo_root, Path::new("tsconfig.json"), 0, &mut visited, &mut rules);
-    rules
+    let visited_rels = visited.into_iter().map(|p| normalize_rel_path(&p)).collect();
+    (rules, visited_rels)
 }
 
 fn load_tsconfig_chain(

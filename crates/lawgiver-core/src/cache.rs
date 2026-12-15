@@ -4,14 +4,249 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::facts::FileFacts;
+use crate::facts::{FactDatabase, FileFacts};
 use crate::schema::{legacy_default_schema_version, validate_schema_version, CACHE_SCHEMA_VERSION};
 use crate::CoreError;
 
 pub const BACKLINK_FILE: &str = "repo.json";
 pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
 const CACHE_KEY_PREFIX: &[u8] = b"lawgiver-cache-v1\0";
+const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"LGWS\x01\x00\x00\x00";
 const _: () = assert!(CACHE_SCHEMA_VERSION == 1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotFileStat {
+    pub rel_path: String,
+    pub exists: bool,
+    pub len: u64,
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceSnapshotHeader {
+    pub written_at_secs: u64,
+    pub written_at_nanos: u32,
+    pub files_scanned: usize,
+    pub files_skipped: usize,
+    pub languages_seen: Vec<String>,
+    pub file_manifest: Vec<SnapshotFileStat>,
+    pub extra_manifest: Vec<SnapshotFileStat>,
+    pub interner_offset: usize,
+    pub interner_len: usize,
+    pub relation_spans: Vec<(String, usize, usize)>,
+}
+
+/// Captures `(exists, len, mtime_secs, mtime_nanos)` for a path on disk.
+pub fn stat_snapshot_path(abs_path: &Path, rel_path: String) -> SnapshotFileStat {
+    match fs::metadata(abs_path) {
+        Ok(meta) if meta.is_file() => {
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            SnapshotFileStat {
+                rel_path,
+                exists: true,
+                len: meta.len(),
+                mtime_secs,
+                mtime_nanos,
+            }
+        }
+        _ => SnapshotFileStat {
+            rel_path,
+            exists: false,
+            len: 0,
+            mtime_secs: 0,
+            mtime_nanos: 0,
+        },
+    }
+}
+
+/// Encodes a pre-interned, pre-sorted workspace `FactDatabase` snapshot along with its
+/// stat-validation manifest.
+pub fn encode_workspace_snapshot(
+    written_at: SystemTime,
+    files_scanned: usize,
+    files_skipped: usize,
+    languages_seen: &[String],
+    file_manifest: &[SnapshotFileStat],
+    extra_manifest: &[SnapshotFileStat],
+    db: &FactDatabase,
+) -> Vec<u8> {
+    let (written_at_secs, written_at_nanos) = written_at
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+
+    let mut interner_bytes = Vec::new();
+    db.interner.encode_binary(&mut interner_bytes);
+
+    let mut rel_blobs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(db.relations().len());
+    for (name, rel) in db.relations() {
+        let mut blob = Vec::new();
+        rel.encode_binary(&mut blob);
+        rel_blobs.push((name.as_str(), blob));
+    }
+
+    let payload_total: usize = interner_bytes.len()
+        + rel_blobs.iter().map(|(_, b)| b.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(payload_total + 4096);
+    out.extend_from_slice(WORKSPACE_SNAPSHOT_MAGIC);
+    out.extend_from_slice(&written_at_secs.to_le_bytes());
+    out.extend_from_slice(&written_at_nanos.to_le_bytes());
+    out.extend_from_slice(&(files_scanned as u64).to_le_bytes());
+    out.extend_from_slice(&(files_skipped as u64).to_le_bytes());
+
+    encode_str_slice(&mut out, languages_seen);
+    encode_stat_slice(&mut out, file_manifest);
+    encode_stat_slice(&mut out, extra_manifest);
+
+    // Record section lengths so the reader computes exact byte slices before decoding.
+    out.extend_from_slice(&(interner_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(rel_blobs.len() as u32).to_le_bytes());
+    for (name, blob) in &rel_blobs {
+        encode_str(&mut out, name);
+        out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    }
+
+    out.extend_from_slice(&interner_bytes);
+    for (_, blob) in &rel_blobs {
+        out.extend_from_slice(blob);
+    }
+    out
+}
+
+/// Parses only the header, file manifests, and payload byte offsets of a workspace snapshot so
+/// callers can validate mtimes before spending time decoding the `FactDatabase`.
+pub fn decode_workspace_snapshot_header(bytes: &[u8]) -> Option<WorkspaceSnapshotHeader> {
+    if bytes.get(..8) != Some(WORKSPACE_SNAPSHOT_MAGIC.as_slice()) {
+        return None;
+    }
+    let mut pos = 8usize;
+    let written_at_secs = snap_read_u64(bytes, &mut pos)?;
+    let written_at_nanos = snap_read_u32(bytes, &mut pos)?;
+    let files_scanned = usize::try_from(snap_read_u64(bytes, &mut pos)?).ok()?;
+    let files_skipped = usize::try_from(snap_read_u64(bytes, &mut pos)?).ok()?;
+    let languages_seen = decode_str_vec(bytes, &mut pos)?;
+    let file_manifest = decode_stat_vec(bytes, &mut pos)?;
+    let extra_manifest = decode_stat_vec(bytes, &mut pos)?;
+
+    let interner_len = usize::try_from(snap_read_u64(bytes, &mut pos)?).ok()?;
+    let rel_count = snap_read_u32(bytes, &mut pos)? as usize;
+    let mut rel_sizes: Vec<(String, usize)> = Vec::with_capacity(rel_count);
+    for _ in 0..rel_count {
+        let name = decode_str(bytes, &mut pos)?;
+        let len = usize::try_from(snap_read_u64(bytes, &mut pos)?).ok()?;
+        rel_sizes.push((name, len));
+    }
+
+    let interner_offset = pos;
+    pos = pos.checked_add(interner_len)?;
+    let mut relation_spans = Vec::with_capacity(rel_count);
+    for (name, len) in rel_sizes {
+        let offset = pos;
+        pos = pos.checked_add(len)?;
+        relation_spans.push((name, offset, len));
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+
+    Some(WorkspaceSnapshotHeader {
+        written_at_secs,
+        written_at_nanos,
+        files_scanned,
+        files_skipped,
+        languages_seen,
+        file_manifest,
+        extra_manifest,
+        interner_offset,
+        interner_len,
+        relation_spans,
+    })
+}
+
+fn encode_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn encode_str_slice(out: &mut Vec<u8>, items: &[String]) {
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for item in items {
+        encode_str(out, item);
+    }
+}
+
+fn encode_stat_slice(out: &mut Vec<u8>, items: &[SnapshotFileStat]) {
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for item in items {
+        encode_str(out, &item.rel_path);
+        out.push(u8::from(item.exists));
+        out.extend_from_slice(&item.len.to_le_bytes());
+        out.extend_from_slice(&item.mtime_secs.to_le_bytes());
+        out.extend_from_slice(&item.mtime_nanos.to_le_bytes());
+    }
+}
+
+fn snap_read_slice<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = data.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+fn snap_read_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
+    let bytes: [u8; 4] = snap_read_slice(data, pos, 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn snap_read_u64(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let bytes: [u8; 8] = snap_read_slice(data, pos, 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn decode_str(data: &[u8], pos: &mut usize) -> Option<String> {
+    let len = snap_read_u32(data, pos)? as usize;
+    let slice = snap_read_slice(data, pos, len)?;
+    std::str::from_utf8(slice).ok().map(str::to_owned)
+}
+
+fn decode_str_vec(data: &[u8], pos: &mut usize) -> Option<Vec<String>> {
+    let count = snap_read_u32(data, pos)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(decode_str(data, pos)?);
+    }
+    Some(out)
+}
+
+fn decode_stat_vec(data: &[u8], pos: &mut usize) -> Option<Vec<SnapshotFileStat>> {
+    let count = snap_read_u32(data, pos)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let rel_path = decode_str(data, pos)?;
+        let exists_byte = *snap_read_slice(data, pos, 1)?.first()?;
+        if exists_byte > 1 {
+            return None;
+        }
+        let len = snap_read_u64(data, pos)?;
+        let mtime_secs = snap_read_u64(data, pos)?;
+        let mtime_nanos = snap_read_u32(data, pos)?;
+        out.push(SnapshotFileStat {
+            rel_path,
+            exists: exists_byte == 1,
+            len,
+            mtime_secs,
+            mtime_nanos,
+        });
+    }
+    Some(out)
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheStats {
@@ -235,6 +470,49 @@ impl FlatCache {
             .join(tmp_name.replace(['(', ')'], "_"));
         fs::write(&tmp_path, encoded)?;
         // Windows rename fails if the destination exists; remove destination and retry once.
+        if fs::rename(&tmp_path, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if let Err(err) = fs::rename(&tmp_path, &path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CoreError::Io(err));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads raw bytes of a sharded workspace snapshot stored under `<key[..2]>/<key>.bin`.
+    pub fn read_snapshot_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        if self.incompatible_bucket || key.len() < 2 {
+            return None;
+        }
+        let path = self.entry_path(key);
+        fs::read(path).ok()
+    }
+
+    /// Atomically writes raw bytes of a sharded workspace snapshot under `<key[..2]>/<key>.bin`.
+    /// Because it uses the same `<2-hex>/<64-hex>.bin` naming as per-file entries, `clear()`,
+    /// `status()`, and `clean_root()` manage snapshot lifetime automatically.
+    pub fn write_snapshot_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), CoreError> {
+        if self.incompatible_bucket {
+            return Err(CoreError::CacheCodec(
+                "refusing to write into cache bucket with incompatible repo.json schema version"
+                    .into(),
+            ));
+        }
+        let path = self.entry_path(key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_name = format!(
+            ".{key}.{}.{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let tmp_path = path
+            .parent()
+            .unwrap_or(&self.root)
+            .join(tmp_name.replace(['(', ')'], "_"));
+        fs::write(&tmp_path, bytes)?;
         if fs::rename(&tmp_path, &path).is_err() {
             let _ = fs::remove_file(&path);
             if let Err(err) = fs::rename(&tmp_path, &path) {
@@ -876,5 +1154,83 @@ mod tests {
                 .expect("parse upgraded");
         assert_eq!(upgraded_val["schemaVersion"], CACHE_SCHEMA_VERSION);
         upgraded_cache.put(&sample).expect("put on upgraded bucket");
+    }
+
+    #[test]
+    fn workspace_snapshot_round_trips_and_rejects_corruption() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = FlatCache::new(tmp.path());
+
+        let mut db = FactDatabase::new();
+        db.insert_raw(&RawFact::new(
+            "file",
+            vec![RawValue::str("src/a.ts"), RawValue::str("ts")],
+        ));
+        db.insert_raw(&RawFact::new(
+            "call",
+            vec![
+                RawValue::str("src/a.ts"),
+                RawValue::int(42),
+                RawValue::int(7),
+                RawValue::str("readFileSync"),
+            ],
+        ));
+        db.insert_raw(&RawFact::new(
+            "flag_test",
+            vec![
+                RawValue::str("src/a.ts"),
+                RawValue::int(-17),
+                RawValue::bool(true),
+                RawValue::bool(false),
+            ],
+        ));
+
+        let manifest = vec![SnapshotFileStat {
+            rel_path: "src/a.ts".into(),
+            exists: true,
+            len: 123,
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 456,
+        }];
+        let encoded = encode_workspace_snapshot(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_100),
+            1,
+            2,
+            &["ts".into()],
+            &manifest,
+            &[],
+            &db,
+        );
+
+        let key = blake3::hash(b"snap-test").to_hex().to_string();
+        cache.write_snapshot_bytes(&key, &encoded).expect("write snap");
+        let raw = cache.read_snapshot_bytes(&key).expect("read snap");
+        let header = decode_workspace_snapshot_header(&raw).expect("decode header");
+        assert_eq!(header.files_scanned, 1);
+        assert_eq!(header.files_skipped, 2);
+        assert_eq!(header.languages_seen, vec!["ts".to_owned()]);
+        assert_eq!(header.file_manifest, manifest);
+
+        let interner = crate::intern::StringInterner::decode_binary(
+            &raw[header.interner_offset..header.interner_offset + header.interner_len],
+        )
+        .expect("decode interner");
+        assert_eq!(interner.len(), db.interner.len());
+
+        for (name, off, len) in &header.relation_spans {
+            let rel = crate::facts::FactRelation::decode_binary(&raw[*off..*off + *len], interner.len())
+                .expect("decode relation");
+            let orig = db.relation(name).expect("orig relation");
+            assert_eq!(rel.len(), orig.len());
+            let a: Vec<Vec<_>> = rel.iter().map(|r| r.to_vec()).collect();
+            let b: Vec<Vec<_>> = orig.iter().map(|r| r.to_vec()).collect();
+            assert_eq!(a, b);
+        }
+
+        // Truncated or corrupted snapshot bytes must fail closed with None.
+        assert!(decode_workspace_snapshot_header(&raw[..raw.len() - 1]).is_none());
+        let mut bad_magic = raw.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(decode_workspace_snapshot_header(&bad_magic).is_none());
     }
 }

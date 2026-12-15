@@ -130,6 +130,128 @@ impl StringInterner {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Appends a compact binary representation of the arena and open-addressed hash table.
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        let buf_bytes = self.buf.as_bytes();
+        out.extend_from_slice(&(buf_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(buf_bytes);
+
+        let use_u32_offsets = buf_bytes.len() <= u32::MAX as usize;
+        out.push(u8::from(!use_u32_offsets));
+        out.extend_from_slice(&(self.offsets.len() as u64).to_le_bytes());
+        if use_u32_offsets {
+            out.reserve(self.offsets.len() * 4);
+            for &off in &self.offsets {
+                out.extend_from_slice(&(off as u32).to_le_bytes());
+            }
+        } else {
+            out.reserve(self.offsets.len() * 8);
+            for &off in &self.offsets {
+                out.extend_from_slice(&(off as u64).to_le_bytes());
+            }
+        }
+
+        out.extend_from_slice(&(self.table.len() as u64).to_le_bytes());
+        out.reserve(self.table.len() * 4);
+        for &slot in &self.table {
+            out.extend_from_slice(&slot.to_le_bytes());
+        }
+    }
+
+    /// Decodes a `StringInterner` written by `encode_binary`, validating all arena and hash-table
+    /// invariants so corrupted bytes safely return `None`.
+    pub fn decode_binary(data: &[u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let buf_len = usize::try_from(read_u64_le(data, &mut pos)?).ok()?;
+        let buf_slice = read_slice(data, &mut pos, buf_len)?;
+        let buf = String::from_utf8(buf_slice.to_vec()).ok()?;
+
+        let wide_offsets = *read_slice(data, &mut pos, 1)?.first()?;
+        if wide_offsets > 1 {
+            return None;
+        }
+        let offsets_len = usize::try_from(read_u64_le(data, &mut pos)?).ok()?;
+        if offsets_len == 0 {
+            return None;
+        }
+        let mut offsets = Vec::with_capacity(offsets_len);
+        let mut prev = 0usize;
+        if wide_offsets == 0 {
+            let raw = read_slice(data, &mut pos, offsets_len.checked_mul(4)?)?;
+            for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+                let off = u32::from_le_bytes(*chunk) as usize;
+                if (idx == 0 && off != 0)
+                    || off < prev
+                    || off > buf.len()
+                    || !buf.is_char_boundary(off)
+                {
+                    return None;
+                }
+                prev = off;
+                offsets.push(off);
+            }
+        } else {
+            let raw = read_slice(data, &mut pos, offsets_len.checked_mul(8)?)?;
+            for (idx, chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
+                let off = usize::try_from(u64::from_le_bytes(*chunk)).ok()?;
+                if (idx == 0 && off != 0)
+                    || off < prev
+                    || off > buf.len()
+                    || !buf.is_char_boundary(off)
+                {
+                    return None;
+                }
+                prev = off;
+                offsets.push(off);
+            }
+        }
+        if prev != buf.len() {
+            return None;
+        }
+
+        let num_strings = offsets_len - 1;
+        let table_len = usize::try_from(read_u64_le(data, &mut pos)?).ok()?;
+        if table_len == 0 {
+            if num_strings != 0 {
+                return None;
+            }
+        } else if !table_len.is_power_of_two() {
+            return None;
+        }
+        let raw_table = read_slice(data, &mut pos, table_len.checked_mul(4)?)?;
+        let mut table = Vec::with_capacity(table_len);
+        for chunk in raw_table.as_chunks::<4>().0 {
+            let slot = u32::from_le_bytes(*chunk);
+            if slot != 0 && ((slot - 1) as usize) >= num_strings {
+                return None;
+            }
+            table.push(slot);
+        }
+        if pos != data.len() {
+            return None;
+        }
+
+        Some(Self {
+            buf,
+            offsets,
+            table,
+        })
+    }
+}
+
+#[inline]
+fn read_slice<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = data.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+#[inline]
+fn read_u64_le(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let bytes: [u8; 8] = read_slice(data, pos, 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
 }
 
 #[cfg(test)]
