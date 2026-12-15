@@ -362,7 +362,8 @@ impl ExtractorRegistry {
         options: &ExtractOptions,
     ) -> Result<ExtractOutput, CoreError> {
         let exclude_set = build_globset(&options.exclude_globs)?;
-        let candidate_files = collect_files(repo_root, targets, &exclude_set)?;
+        let dir_prune_set = build_dir_prune_globset(&options.exclude_globs)?;
+        let candidate_files = collect_files(repo_root, targets, &exclude_set, &dir_prune_set)?;
 
         let need_scc = match &options.law_demands {
             None => true,
@@ -523,7 +524,7 @@ impl ExtractorRegistry {
             let workspace_files: &[(PathBuf, String)] = if targets.is_empty() {
                 &candidate_files
             } else {
-                owned_all_files = collect_files(repo_root, &[], &exclude_set)?;
+                owned_all_files = collect_files(repo_root, &[], &exclude_set, &dir_prune_set)?;
                 &owned_all_files
             };
             if need_repo_file {
@@ -881,6 +882,35 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet, CoreError> {
     builder.build().map_err(|err| CoreError::Extract {
         path: "<excludes>".into(),
         message: format!("failed to build exclude globset: {err}"),
+    })
+}
+
+/// Builds a directory-pruning globset for exclude patterns ending in `/**`.
+/// Matching directories cannot contain any non-excluded files, so `WalkDir` can skip the entire
+/// subtree without descending into thousands of ignored entries.
+fn build_dir_prune_globset(patterns: &[String]) -> Result<GlobSet, CoreError> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let normalized = pat.replace('\\', "/");
+        let trimmed = normalized.strip_prefix("./").unwrap_or(&normalized);
+        if trimmed.starts_with('!') {
+            continue;
+        }
+        let Some(dir_pat) = trimmed.strip_suffix("/**") else {
+            continue;
+        };
+        if dir_pat.is_empty() {
+            continue;
+        }
+        let glob = Glob::new(dir_pat).map_err(|err| CoreError::Extract {
+            path: pat.clone(),
+            message: format!("invalid exclude directory glob: {err}"),
+        })?;
+        builder.add(glob);
+    }
+    builder.build().map_err(|err| CoreError::Extract {
+        path: "<exclude-dirs>".into(),
+        message: format!("failed to build exclude directory globset: {err}"),
     })
 }
 
@@ -1276,6 +1306,7 @@ fn collect_files(
     repo_root: &Path,
     targets: &[PathBuf],
     exclude_set: &GlobSet,
+    dir_prune_set: &GlobSet,
 ) -> Result<Vec<(PathBuf, String)>, CoreError> {
     let roots: Vec<PathBuf> = if targets.is_empty() {
         vec![repo_root.to_path_buf()]
@@ -1319,7 +1350,16 @@ fn collect_files(
                 }
                 if e.file_type().is_dir() {
                     let name = e.file_name().to_string_lossy();
-                    return !DEFAULT_IGNORED_DIRS.iter().any(|ignored| *ignored == name);
+                    if DEFAULT_IGNORED_DIRS.iter().any(|ignored| *ignored == name) {
+                        return false;
+                    }
+                    if !dir_prune_set.is_empty() {
+                        let rel = make_rel_path(repo_root, e.path());
+                        if dir_prune_set.is_match(&rel) {
+                            return false;
+                        }
+                    }
+                    return true;
                 }
                 true
             })

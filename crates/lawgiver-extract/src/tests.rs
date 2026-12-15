@@ -623,3 +623,53 @@ fn extracts_git_base_data_value_for_changed_jsonc_config() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn collect_files_prunes_excluded_dir_subtrees_without_over_pruning() {
+    let dir = std::env::temp_dir().join(format!(
+        "lawgiver_dir_prune_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src").join("keep")).expect("src/keep");
+    std::fs::create_dir_all(dir.join("release").join("nested")).expect("release/nested");
+    std::fs::create_dir_all(dir.join("extensions").join("vs").join("dist"))
+        .expect("extensions/vs/dist");
+
+    std::fs::write(dir.join("src").join("keep").join("app.ts"), "export const x = 1;")
+        .expect("write app.ts");
+    std::fs::write(
+        dir.join("src").join("keep").join("generated.ts"),
+        "export const g = 1;",
+    )
+    .expect("write generated.ts");
+    std::fs::write(
+        dir.join("release").join("nested").join("bundle.js"),
+        "console.log(1);",
+    )
+    .expect("write bundle.js");
+    std::fs::write(
+        dir.join("extensions").join("vs").join("dist").join("out.js"),
+        "console.log(2);",
+    )
+    .expect("write out.js");
+
+    let excludes = vec![
+        "release/**".to_owned(),
+        "extensions/**/dist/**".to_owned(),
+        "src/*/generated.ts".to_owned(),
+    ];
+    let exclude_set = crate::build_globset(&excludes).expect("exclude_set");
+    let dir_prune_set = crate::build_dir_prune_globset(&excludes).expect("dir_prune_set");
+
+    assert!(dir_prune_set.is_match("release"));
+    assert!(dir_prune_set.is_match("extensions/vs/dist"));
+    assert!(!dir_prune_set.is_match("src"));
+    assert!(!dir_prune_set.is_match("src/keep"));
+
+    let collected = crate::collect_files(&dir, &[], &exclude_set, &dir_prune_set).expect("collect");
+    let rels: Vec<&str> = collected.iter().map(|(_, rel)| rel.as_str()).collect();
+    assert_eq!(rels, vec!["src/keep/app.ts"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
