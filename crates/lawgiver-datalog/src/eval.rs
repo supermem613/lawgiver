@@ -96,7 +96,7 @@ pub fn evaluate_law_with_cache(
     cache: &mut EvalCache,
 ) -> Result<Vec<RawViolation>, DatalogError> {
     let strata = stratify(&law.clauses)?;
-    let mut derived: BTreeMap<String, BTreeSet<Vec<FactValue>>> = BTreeMap::new();
+    let mut derived: RelationMap = BTreeMap::new();
     let mut interner = LocalInterner::new(&base_db.interner);
 
     // Seed ground unit clauses first.
@@ -119,19 +119,44 @@ pub fn evaluate_law_with_cache(
         }
     }
 
-    // Evaluate each stratum to fixpoint using semi-naive delta tracking.
-    for stratum_preds in strata {
+    // Evaluate each SCC stratum in bottom-up topological order.
+    for stratum in strata {
         let stratum_clauses: Vec<&Clause> = law
             .clauses
             .iter()
-            .filter(|c| !c.body.is_empty() && stratum_preds.contains(&c.head.predicate))
+            .filter(|c| !c.body.is_empty() && stratum.preds.contains(&c.head.predicate))
             .collect();
         if stratum_clauses.is_empty() {
             continue;
         }
 
-        let mut delta: BTreeMap<String, BTreeSet<Vec<FactValue>>> = BTreeMap::new();
-        for pred in &stratum_preds {
+        if !stratum.recursive {
+            for clause in &stratum_clauses {
+                let produced = eval_clause(
+                    clause,
+                    base_db,
+                    &derived,
+                    None,
+                    cache,
+                    &mut interner,
+                    &law.id,
+                )?;
+                if produced.is_empty() {
+                    continue;
+                }
+                let base_rel = base_db.relation(&clause.head.predicate);
+                let target = derived.entry(clause.head.predicate.clone()).or_default();
+                for tuple in produced {
+                    if base_rel.is_none_or(|rows| !rows.contains(&tuple)) {
+                        target.insert(tuple);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut delta: RelationMap = BTreeMap::new();
+        for pred in &stratum.preds {
             if let Some(seed) = derived.get(pred) {
                 delta.insert(pred.clone(), seed.clone());
             }
@@ -139,10 +164,10 @@ pub fn evaluate_law_with_cache(
 
         let mut first_round = true;
         loop {
-            let mut next_delta: BTreeMap<String, BTreeSet<Vec<FactValue>>> = BTreeMap::new();
+            let mut next_delta: RelationMap = BTreeMap::new();
             for clause in &stratum_clauses {
                 let is_recursive = clause.body.iter().any(|lit| match lit {
-                    Literal::Pos(atom) => stratum_preds.contains(&atom.predicate),
+                    Literal::Pos(atom) => stratum.preds.contains(&atom.predicate),
                     _ => false,
                 });
 
@@ -184,13 +209,11 @@ pub fn evaluate_law_with_cache(
                     all_new
                 };
 
+                let base_rel = base_db.relation(&clause.head.predicate);
+                let derived_rel = derived.get(&clause.head.predicate);
                 for tuple in produced {
-                    let exists_in_base = base_db
-                        .relation(&clause.head.predicate)
-                        .is_some_and(|rows| rows.contains(&tuple));
-                    let exists_in_derived = derived
-                        .get(&clause.head.predicate)
-                        .is_some_and(|rows| rows.contains(&tuple));
+                    let exists_in_base = base_rel.is_some_and(|rows| rows.contains(&tuple));
+                    let exists_in_derived = derived_rel.is_some_and(|rows| rows.contains(&tuple));
                     if !exists_in_base && !exists_in_derived {
                         next_delta
                             .entry(clause.head.predicate.clone())
@@ -269,6 +292,194 @@ fn ground_term_to_val(term: &Term, interner: &mut LocalInterner<'_>) -> Option<F
 }
 
 type RelationMap = BTreeMap<String, BTreeSet<Vec<FactValue>>>;
+type SlotEnv = Vec<Option<FactValue>>;
+
+struct EvalCtx<'a, 'b> {
+    base_db: &'a FactDatabase,
+    derived: &'a RelationMap,
+    cache: &'a mut EvalCache,
+    interner: &'a mut LocalInterner<'b>,
+}
+
+#[derive(Clone, Copy)]
+enum CompiledTerm {
+    Var(usize),
+    Wildcard,
+    Ground(FactValue),
+}
+
+struct CompiledAtom<'a> {
+    predicate: &'a str,
+    terms: Vec<CompiledTerm>,
+}
+
+enum CompiledFilter<'a> {
+    Neg(CompiledAtom<'a>),
+    Compare {
+        op: CompareOp,
+        left: CompiledTerm,
+        right: CompiledTerm,
+    },
+    StringPred {
+        negated: bool,
+        op: StringPredOp,
+        left: CompiledTerm,
+        right: CompiledTerm,
+    },
+    Concat {
+        parts: Vec<CompiledTerm>,
+        out: CompiledTerm,
+    },
+    ResolvePath {
+        base: CompiledTerm,
+        rel: CompiledTerm,
+        out: CompiledTerm,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum JoinKey {
+    One(FactValue),
+    Two(FactValue, FactValue),
+    Many(Vec<FactValue>),
+}
+
+impl JoinKey {
+    #[inline]
+    fn from_tuple(cols: &[(usize, usize)], tuple: &[FactValue]) -> Self {
+        match cols {
+            [(c0, _)] => Self::One(tuple[*c0]),
+            [(c0, _), (c1, _)] => Self::Two(tuple[*c0], tuple[*c1]),
+            _ => Self::Many(cols.iter().map(|(c, _)| tuple[*c]).collect()),
+        }
+    }
+
+    #[inline]
+    fn from_env(cols: &[(usize, usize)], env: &[Option<FactValue>]) -> Self {
+        match cols {
+            [(_, v0)] => Self::One(env[*v0].expect("bound join var")),
+            [(_, v0), (_, v1)] => Self::Two(
+                env[*v0].expect("bound join var"),
+                env[*v1].expect("bound join var"),
+            ),
+            _ => Self::Many(
+                cols.iter()
+                    .map(|(_, v)| env[*v].expect("bound join var"))
+                    .collect(),
+            ),
+        }
+    }
+
+    #[inline]
+    fn from_neg_tuple(cols: &[(usize, CompiledTerm)], tuple: &[FactValue]) -> Self {
+        match cols {
+            [(c0, _)] => Self::One(tuple[*c0]),
+            [(c0, _), (c1, _)] => Self::Two(tuple[*c0], tuple[*c1]),
+            _ => Self::Many(cols.iter().map(|(c, _)| tuple[*c]).collect()),
+        }
+    }
+
+    #[inline]
+    fn from_neg_env(cols: &[(usize, CompiledTerm)], env: &[Option<FactValue>]) -> Option<Self> {
+        match cols {
+            [(_, t0)] => Some(Self::One(resolve_compiled_term(*t0, env)?)),
+            [(_, t0), (_, t1)] => Some(Self::Two(
+                resolve_compiled_term(*t0, env)?,
+                resolve_compiled_term(*t1, env)?,
+            )),
+            _ => {
+                let mut key = Vec::with_capacity(cols.len());
+                for (_, term) in cols {
+                    key.push(resolve_compiled_term(*term, env)?);
+                }
+                Some(Self::Many(key))
+            }
+        }
+    }
+}
+
+struct VarTable<'a> {
+    by_name: HashMap<&'a str, usize>,
+    names: Vec<&'a str>,
+}
+
+impl<'a> VarTable<'a> {
+    fn new() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            names: Vec::new(),
+        }
+    }
+
+    fn slot(&mut self, name: &'a str) -> usize {
+        if let Some(&id) = self.by_name.get(name) {
+            return id;
+        }
+        let id = self.names.len();
+        self.names.push(name);
+        self.by_name.insert(name, id);
+        id
+    }
+
+    fn compile_term(&mut self, term: &'a Term, interner: &mut LocalInterner<'_>) -> CompiledTerm {
+        match term {
+            Term::Var(name) => CompiledTerm::Var(self.slot(name.as_str())),
+            Term::Wildcard => CompiledTerm::Wildcard,
+            Term::Str(s) => CompiledTerm::Ground(FactValue::Sym(interner.intern(s))),
+            Term::Int(n) => CompiledTerm::Ground(FactValue::Int(*n)),
+            Term::Bool(b) => CompiledTerm::Ground(FactValue::Bool(*b)),
+        }
+    }
+
+    fn compile_atom(&mut self, atom: &'a Atom, interner: &mut LocalInterner<'_>) -> CompiledAtom<'a> {
+        CompiledAtom {
+            predicate: atom.predicate.as_str(),
+            terms: atom
+                .terms
+                .iter()
+                .map(|t| self.compile_term(t, interner))
+                .collect(),
+        }
+    }
+}
+
+#[inline]
+fn resolve_compiled_term(term: CompiledTerm, env: &[Option<FactValue>]) -> Option<FactValue> {
+    match term {
+        CompiledTerm::Var(slot) => env[slot],
+        CompiledTerm::Wildcard => None,
+        CompiledTerm::Ground(val) => Some(val),
+    }
+}
+
+#[inline]
+fn term_is_bound(term: CompiledTerm, bound: &[bool]) -> bool {
+    match term {
+        CompiledTerm::Var(slot) => bound[slot],
+        CompiledTerm::Wildcard | CompiledTerm::Ground(_) => true,
+    }
+}
+
+fn filter_is_ready(filter: &CompiledFilter<'_>, bound: &[bool]) -> bool {
+    match filter {
+        CompiledFilter::Compare { left, right, .. }
+        | CompiledFilter::StringPred { left, right, .. } => {
+            term_is_bound(*left, bound) && term_is_bound(*right, bound)
+        }
+        CompiledFilter::Neg(atom) => atom.terms.iter().all(|t| term_is_bound(*t, bound)),
+        CompiledFilter::Concat { parts, .. } => parts.iter().all(|p| term_is_bound(*p, bound)),
+        CompiledFilter::ResolvePath { base, rel, .. } => {
+            term_is_bound(*base, bound) && term_is_bound(*rel, bound)
+        }
+    }
+}
+
+fn is_inlineable_filter(filter: &CompiledFilter<'_>) -> bool {
+    matches!(
+        filter,
+        CompiledFilter::Compare { .. } | CompiledFilter::StringPred { .. }
+    )
+}
 
 fn eval_clause(
     clause: &Clause,
@@ -279,45 +490,86 @@ fn eval_clause(
     interner: &mut LocalInterner<'_>,
     law_id: &str,
 ) -> Result<Vec<Vec<FactValue>>, DatalogError> {
-    let mut pos_atoms: Vec<(usize, &Atom)> = Vec::new();
-    let mut filters: Vec<&Literal> = Vec::new();
+    let mut vars = VarTable::new();
+    let head_terms: Vec<CompiledTerm> = clause
+        .head
+        .terms
+        .iter()
+        .map(|t| vars.compile_term(t, interner))
+        .collect();
+
+    let mut pos_atoms: Vec<(usize, CompiledAtom<'_>)> = Vec::new();
+    let mut filters: Vec<CompiledFilter<'_>> = Vec::new();
 
     for (idx, lit) in clause.body.iter().enumerate() {
         match lit {
-            Literal::Pos(atom) => pos_atoms.push((idx, atom)),
-            other => filters.push(other),
+            Literal::Pos(atom) => pos_atoms.push((idx, vars.compile_atom(atom, interner))),
+            Literal::Neg(atom) => filters.push(CompiledFilter::Neg(vars.compile_atom(atom, interner))),
+            Literal::Compare { op, left, right } => filters.push(CompiledFilter::Compare {
+                op: *op,
+                left: vars.compile_term(left, interner),
+                right: vars.compile_term(right, interner),
+            }),
+            Literal::StringPred {
+                negated,
+                op,
+                left,
+                right,
+            } => filters.push(CompiledFilter::StringPred {
+                negated: *negated,
+                op: *op,
+                left: vars.compile_term(left, interner),
+                right: vars.compile_term(right, interner),
+            }),
+            Literal::Concat { parts, out } => filters.push(CompiledFilter::Concat {
+                parts: parts
+                    .iter()
+                    .map(|p| vars.compile_term(p, interner))
+                    .collect(),
+                out: vars.compile_term(out, interner),
+            }),
+            Literal::ResolvePath { base, rel, out } => filters.push(CompiledFilter::ResolvePath {
+                base: vars.compile_term(base, interner),
+                rel: vars.compile_term(rel, interner),
+                out: vars.compile_term(out, interner),
+            }),
         }
     }
 
-    let mut envs: Vec<HashMap<String, FactValue>> = vec![HashMap::new()];
+    let num_vars = vars.names.len();
+    let mut bound_vars = vec![false; num_vars];
+    let mut envs: Vec<SlotEnv> = vec![vec![None; num_vars]];
     let mut filter_applied = vec![false; filters.len()];
-
-    // Evaluate ground filters first if any exist.
-    apply_ready_filters(
-        &mut envs,
-        &filters,
-        &mut filter_applied,
+    let mut ctx = EvalCtx {
         base_db,
         derived,
         cache,
         interner,
+    };
+
+    // Evaluate ground filters first if any exist.
+    apply_ready_filters(
+        &mut envs,
+        &mut bound_vars,
+        &filters,
+        &mut filter_applied,
+        &mut ctx,
     )?;
     if envs.is_empty() {
         return Ok(Vec::new());
     }
 
     for (lit_idx, atom) in pos_atoms {
-        let mut next_envs = Vec::new();
         let candidate_sets: Vec<&BTreeSet<Vec<FactValue>>> = match delta_override {
             Some((target_idx, delta_map)) if target_idx == lit_idx => {
-                delta_map.get(&atom.predicate).into_iter().collect()
+                delta_map.get(atom.predicate).into_iter().collect()
             }
             _ => {
-                let mut sets = Vec::new();
-                if let Some(base_rows) = base_db.relation(&atom.predicate) {
+                let mut sets = Vec::with_capacity(2);
+                if let Some(base_rows) = base_db.relation(atom.predicate) {
                     sets.push(base_rows);
                 }
-                if let Some(derived_rows) = derived.get(&atom.predicate) {
+                if let Some(derived_rows) = derived.get(atom.predicate) {
                     sets.push(derived_rows);
                 }
                 sets
@@ -328,151 +580,340 @@ fn eval_clause(
             return Ok(Vec::new());
         }
 
-        // Pre-resolve constant positions and identify already-bound join columns for O(1) hash join.
+        let arity = atom.terms.len();
         let mut const_cols: Vec<(usize, FactValue)> = Vec::new();
-        let mut join_cols: Vec<(usize, String)> = Vec::new();
-        let sample_env = &envs[0];
+        let mut join_cols: Vec<(usize, usize)> = Vec::new();
+        let mut new_var_cols: Vec<(usize, usize)> = Vec::new();
+        let mut dup_new_cols: Vec<(usize, usize)> = Vec::new();
+        let mut first_new_col: Vec<Option<usize>> = vec![None; num_vars];
+
         for (col, term) in atom.terms.iter().enumerate() {
-            match term {
-                Term::Wildcard => {}
-                Term::Var(name) => {
-                    if sample_env.contains_key(name) {
-                        join_cols.push((col, name.clone()));
-                    }
-                }
-                other => {
-                    if let Some(val) = ground_term_to_val(other, interner) {
-                        const_cols.push((col, val));
+            match *term {
+                CompiledTerm::Wildcard => {}
+                CompiledTerm::Ground(val) => const_cols.push((col, val)),
+                CompiledTerm::Var(slot) => {
+                    if bound_vars[slot] {
+                        join_cols.push((col, slot));
+                    } else if let Some(prev_col) = first_new_col[slot] {
+                        dup_new_cols.push((col, prev_col));
                     } else {
-                        return Ok(Vec::new());
+                        first_new_col[slot] = Some(col);
+                        new_var_cols.push((col, slot));
                     }
                 }
             }
         }
 
-        if !join_cols.is_empty() && envs.len() > 1 {
-            // Hash-indexed equi-join: O(|R| + |envs|) instead of O(|R| * |envs|).
-            let mut index: HashMap<Vec<FactValue>, Vec<&Vec<FactValue>>> = HashMap::new();
+        let mut post_bound = bound_vars.clone();
+        for &(_, slot) in &new_var_cols {
+            post_bound[slot] = true;
+        }
+
+        // Fuse cheap ready filters (`Compare` / `StringPred`) into the scan so non-matching
+        // tuples never allocate an environment.
+        let mut inline_filter_indices: Vec<usize> = Vec::new();
+        for (idx, filter) in filters.iter().enumerate() {
+            if !filter_applied[idx]
+                && is_inlineable_filter(filter)
+                && filter_is_ready(filter, &post_bound)
+            {
+                inline_filter_indices.push(idx);
+                filter_applied[idx] = true;
+            }
+        }
+
+        let mut next_envs: Vec<SlotEnv> = Vec::new();
+        let total_candidates: usize = candidate_sets.iter().map(|s| s.len()).sum();
+
+        if envs.len() == 1 {
+            // Fold bound join columns into constant checks for a single-env scan (including the
+            // first positive atom).
+            let base_env = &envs[0];
+            for &(col, slot) in &join_cols {
+                const_cols.push((col, base_env[slot].expect("bound join var")));
+            }
+            let mut scratch = base_env.clone();
+            let mut regex_compiled = false;
             for set in &candidate_sets {
                 for tuple in *set {
-                    if tuple.len() != atom.terms.len() {
+                    if tuple.len() != arity {
                         continue;
                     }
-                    if const_cols.iter().any(|(c, v)| tuple[*c] != *v) {
+                    if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
                         continue;
                     }
-                    let key: Vec<FactValue> = join_cols.iter().map(|(c, _)| tuple[*c]).collect();
-                    index.entry(key).or_default().push(tuple);
+                    if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
+                        continue;
+                    }
+                    for &(col, slot) in &new_var_cols {
+                        scratch[slot] = Some(tuple[col]);
+                    }
+                    if !inline_filter_indices.is_empty() {
+                        if !regex_compiled {
+                            precompile_inline_regexes(
+                                &inline_filter_indices,
+                                &filters,
+                                &scratch,
+                                ctx.cache,
+                                ctx.interner,
+                            )?;
+                            regex_compiled = true;
+                        }
+                        if !eval_inline_filters(
+                            &inline_filter_indices,
+                            &filters,
+                            &scratch,
+                            ctx.cache,
+                            ctx.interner,
+                        )? {
+                            continue;
+                        }
+                    }
+                    next_envs.push(scratch.clone());
                 }
             }
-
-            for env in &envs {
-                let key: Vec<FactValue> = join_cols.iter().map(|(_, name)| env[name]).collect();
-                if let Some(matching) = index.get(&key) {
-                    for tuple in matching {
-                        if let Some(bound) = unify_atom(atom, tuple, env, interner) {
-                            next_envs.push(bound);
+        } else if !join_cols.is_empty() {
+            let mut regex_compiled = false;
+            if envs.len() <= total_candidates {
+                // Build hash index on the smaller `envs` side so scanning a large base relation
+                // allocates nothing for non-matching tuples.
+                let mut env_index: HashMap<JoinKey, Vec<usize>> =
+                    HashMap::with_capacity(envs.len());
+                for (env_idx, env) in envs.iter().enumerate() {
+                    let key = JoinKey::from_env(&join_cols, env);
+                    env_index.entry(key).or_default().push(env_idx);
+                }
+                let mut scratch = vec![None; num_vars];
+                for set in &candidate_sets {
+                    for tuple in *set {
+                        if tuple.len() != arity {
+                            continue;
+                        }
+                        if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
+                            continue;
+                        }
+                        if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
+                            continue;
+                        }
+                        let key = JoinKey::from_tuple(&join_cols, tuple);
+                        if let Some(env_indices) = env_index.get(&key) {
+                            for &env_idx in env_indices {
+                                scratch.copy_from_slice(&envs[env_idx]);
+                                for &(col, slot) in &new_var_cols {
+                                    scratch[slot] = Some(tuple[col]);
+                                }
+                                if !inline_filter_indices.is_empty() {
+                                    if !regex_compiled {
+                                        precompile_inline_regexes(
+                                            &inline_filter_indices,
+                                            &filters,
+                                            &scratch,
+                                            ctx.cache,
+                                            ctx.interner,
+                                        )?;
+                                        regex_compiled = true;
+                                    }
+                                    if !eval_inline_filters(
+                                        &inline_filter_indices,
+                                        &filters,
+                                        &scratch,
+                                        ctx.cache,
+                                        ctx.interner,
+                                    )? {
+                                        continue;
+                                    }
+                                }
+                                next_envs.push(scratch.clone());
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Candidate relation is smaller than `envs`; index the candidate relation.
+                let mut rel_index: HashMap<JoinKey, Vec<&[FactValue]>> =
+                    HashMap::with_capacity(total_candidates);
+                for set in &candidate_sets {
+                    for tuple in *set {
+                        if tuple.len() != arity {
+                            continue;
+                        }
+                        if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
+                            continue;
+                        }
+                        if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
+                            continue;
+                        }
+                        let key = JoinKey::from_tuple(&join_cols, tuple);
+                        rel_index.entry(key).or_default().push(tuple.as_slice());
+                    }
+                }
+                let mut scratch = vec![None; num_vars];
+                for env in &envs {
+                    let key = JoinKey::from_env(&join_cols, env);
+                    if let Some(matching) = rel_index.get(&key) {
+                        for tuple in matching {
+                            scratch.copy_from_slice(env);
+                            for &(col, slot) in &new_var_cols {
+                                scratch[slot] = Some(tuple[col]);
+                            }
+                            if !inline_filter_indices.is_empty() {
+                                if !regex_compiled {
+                                    precompile_inline_regexes(
+                                        &inline_filter_indices,
+                                        &filters,
+                                        &scratch,
+                                        ctx.cache,
+                                        ctx.interner,
+                                    )?;
+                                    regex_compiled = true;
+                                }
+                                if !eval_inline_filters(
+                                    &inline_filter_indices,
+                                    &filters,
+                                    &scratch,
+                                    ctx.cache,
+                                    ctx.interner,
+                                )? {
+                                    continue;
+                                }
+                            }
+                            next_envs.push(scratch.clone());
                         }
                     }
                 }
             }
         } else {
+            // Cartesian product (no shared join columns with previous atoms).
+            let mut regex_compiled = false;
+            let mut scratch = vec![None; num_vars];
             for env in &envs {
                 for set in &candidate_sets {
                     for tuple in *set {
-                        if tuple.len() != atom.terms.len() {
+                        if tuple.len() != arity {
                             continue;
                         }
-                        if const_cols.iter().any(|(c, v)| tuple[*c] != *v) {
+                        if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
                             continue;
                         }
-                        if let Some(bound) = unify_atom(atom, tuple, env, interner) {
-                            next_envs.push(bound);
+                        if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
+                            continue;
                         }
+                        scratch.copy_from_slice(env);
+                        for &(col, slot) in &new_var_cols {
+                            scratch[slot] = Some(tuple[col]);
+                        }
+                        if !inline_filter_indices.is_empty() {
+                            if !regex_compiled {
+                                precompile_inline_regexes(
+                                    &inline_filter_indices,
+                                    &filters,
+                                    &scratch,
+                                    ctx.cache,
+                                    ctx.interner,
+                                )?;
+                                regex_compiled = true;
+                            }
+                            if !eval_inline_filters(
+                                &inline_filter_indices,
+                                &filters,
+                                &scratch,
+                                ctx.cache,
+                                ctx.interner,
+                            )? {
+                                continue;
+                            }
+                        }
+                        next_envs.push(scratch.clone());
                     }
                 }
             }
         }
 
+        bound_vars = post_bound;
         envs = next_envs;
         if envs.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Push down any filter whose variables are now all bound.
+        // Push down any remaining filter (including Neg, Concat, ResolvePath) whose variables
+        // are now all bound.
         apply_ready_filters(
             &mut envs,
+            &mut bound_vars,
             &filters,
             &mut filter_applied,
-            base_db,
-            derived,
-            cache,
-            interner,
+            &mut ctx,
         )?;
         if envs.is_empty() {
             return Ok(Vec::new());
         }
     }
 
-    // Apply any remaining filters (for example negated atoms).
-    let mut surviving = Vec::new();
-    'env_loop: for mut env in envs {
-        for (idx, lit) in filters.iter().enumerate() {
-            if filter_applied[idx] {
-                continue;
-            }
-            if let Literal::Concat { parts, out } = lit {
-                if !parts.iter().all(|p| term_vars_bound(p, &env)) {
-                    let var = parts
-                        .iter()
-                        .find_map(|p| match p {
-                            Term::Var(v) if !env.contains_key(v) => Some(v.clone()),
+    // Apply any remaining filters (e.g., negated atoms containing unbound existential variables,
+    // or invalid Concat/ResolvePath referencing unbound inputs).
+    let has_remaining = filter_applied.iter().any(|&a| !a);
+    let surviving = if !has_remaining {
+        envs
+    } else {
+        let mut kept = Vec::with_capacity(envs.len());
+        'env_loop: for mut env in envs {
+            for (idx, filter) in filters.iter().enumerate() {
+                if filter_applied[idx] {
+                    continue;
+                }
+                match filter {
+                    CompiledFilter::Concat { parts, out } => {
+                        if let Some(slot) = parts.iter().find_map(|p| match *p {
+                            CompiledTerm::Var(slot) if env[slot].is_none() => Some(slot),
                             _ => None,
-                        })
-                        .unwrap_or_else(|| "<concat>".into());
-                    return Err(DatalogError::UnsafeVariable {
-                        law_id: law_id.to_owned(),
-                        var,
-                    });
-                }
-                if !eval_concat(parts, out, &mut env, interner) {
-                    continue 'env_loop;
-                }
-                continue;
-            }
-            if let Literal::ResolvePath { base, rel, out } = lit {
-                if !term_vars_bound(base, &env) || !term_vars_bound(rel, &env) {
-                    let var = [base, rel]
-                        .into_iter()
-                        .find_map(|p| match p {
-                            Term::Var(v) if !env.contains_key(v) => Some(v.clone()),
+                        }) {
+                            return Err(DatalogError::UnsafeVariable {
+                                law_id: law_id.to_owned(),
+                                var: vars.names[slot].to_owned(),
+                            });
+                        }
+                        if !eval_concat(parts, *out, &mut env, ctx.interner) {
+                            continue 'env_loop;
+                        }
+                    }
+                    CompiledFilter::ResolvePath { base, rel, out } => {
+                        if let Some(slot) = [*base, *rel].into_iter().find_map(|p| match p {
+                            CompiledTerm::Var(slot) if env[slot].is_none() => Some(slot),
                             _ => None,
-                        })
-                        .unwrap_or_else(|| "<resolve_path>".into());
-                    return Err(DatalogError::UnsafeVariable {
-                        law_id: law_id.to_owned(),
-                        var,
-                    });
+                        }) {
+                            return Err(DatalogError::UnsafeVariable {
+                                law_id: law_id.to_owned(),
+                                var: vars.names[slot].to_owned(),
+                            });
+                        }
+                        if !eval_resolve_path(*base, *rel, *out, &mut env, ctx.interner) {
+                            continue 'env_loop;
+                        }
+                    }
+                    CompiledFilter::Neg(atom) => {
+                        if !eval_neg_existential(atom, &env, num_vars, ctx.base_db, ctx.derived) {
+                            continue 'env_loop;
+                        }
+                    }
+                    _ => {
+                        if !eval_simple_filter(filter, &env, ctx.cache, ctx.interner)? {
+                            continue 'env_loop;
+                        }
+                    }
                 }
-                if !eval_resolve_path(base, rel, out, &mut env, interner) {
-                    continue 'env_loop;
-                }
-                continue;
             }
-            if !eval_filter(lit, &env, base_db, derived, cache, interner)? {
-                continue 'env_loop;
-            }
+            kept.push(env);
         }
-        surviving.push(env);
-    }
+        kept
+    };
 
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(surviving.len());
     for env in surviving {
-        let mut head_tuple = Vec::with_capacity(clause.head.terms.len());
-        for term in &clause.head.terms {
-            let val = resolve_term(term, &env, interner).ok_or_else(|| {
+        let mut head_tuple = Vec::with_capacity(head_terms.len());
+        for &term in &head_terms {
+            let val = resolve_compiled_term(term, &env).ok_or_else(|| {
                 let var = match term {
-                    Term::Var(v) => v.clone(),
+                    CompiledTerm::Var(slot) => vars.names[slot].to_owned(),
                     _ => "_".into(),
                 };
                 DatalogError::UnsafeVariable {
@@ -488,74 +929,117 @@ fn eval_clause(
     Ok(results)
 }
 
-fn term_vars_bound(term: &Term, env: &HashMap<String, FactValue>) -> bool {
-    match term {
-        Term::Var(v) => env.contains_key(v),
-        _ => true,
+fn precompile_inline_regexes(
+    indices: &[usize],
+    filters: &[CompiledFilter<'_>],
+    env: &[Option<FactValue>],
+    cache: &mut EvalCache,
+    interner: &LocalInterner<'_>,
+) -> Result<(), DatalogError> {
+    for &idx in indices {
+        if let CompiledFilter::StringPred {
+            op: StringPredOp::Matches,
+            right: CompiledTerm::Ground(FactValue::Sym(r_id)),
+            ..
+        } = &filters[idx]
+        {
+            let needle = interner.resolve(*r_id);
+            if !cache.regex_cache.contains_key(needle) {
+                let compiled = Regex::new(needle).map_err(|err| DatalogError::InvalidRegex {
+                    pattern: needle.to_owned(),
+                    message: err.to_string(),
+                })?;
+                cache.regex_cache.insert(needle.to_owned(), compiled);
+            }
+        } else if let CompiledFilter::StringPred {
+            op: StringPredOp::Matches,
+            right,
+            ..
+        } = &filters[idx]
+        {
+            if let Some(FactValue::Sym(r_id)) = resolve_compiled_term(*right, env) {
+                let needle = interner.resolve(r_id);
+                if !cache.regex_cache.contains_key(needle) {
+                    let compiled =
+                        Regex::new(needle).map_err(|err| DatalogError::InvalidRegex {
+                            pattern: needle.to_owned(),
+                            message: err.to_string(),
+                        })?;
+                    cache.regex_cache.insert(needle.to_owned(), compiled);
+                }
+            }
+        }
     }
+    Ok(())
 }
 
-fn filter_is_ready(lit: &Literal, env: &HashMap<String, FactValue>) -> bool {
-    match lit {
-        Literal::Compare { left, right, .. } | Literal::StringPred { left, right, .. } => {
-            term_vars_bound(left, env) && term_vars_bound(right, env)
+#[inline]
+fn eval_inline_filters(
+    indices: &[usize],
+    filters: &[CompiledFilter<'_>],
+    env: &[Option<FactValue>],
+    cache: &mut EvalCache,
+    interner: &LocalInterner<'_>,
+) -> Result<bool, DatalogError> {
+    for &idx in indices {
+        if !eval_simple_filter(&filters[idx], env, cache, interner)? {
+            return Ok(false);
         }
-        Literal::Neg(atom) => atom.terms.iter().all(|t| term_vars_bound(t, env)),
-        Literal::Concat { parts, .. } => parts.iter().all(|p| term_vars_bound(p, env)),
-        Literal::ResolvePath { base, rel, .. } => {
-            term_vars_bound(base, env) && term_vars_bound(rel, env)
-        }
-        Literal::Pos(_) => false,
     }
+    Ok(true)
 }
 
 fn eval_concat(
-    parts: &[Term],
-    out: &Term,
-    env: &mut HashMap<String, FactValue>,
+    parts: &[CompiledTerm],
+    out: CompiledTerm,
+    env: &mut [Option<FactValue>],
     interner: &mut LocalInterner<'_>,
 ) -> bool {
     let mut joined = String::new();
-    for part in parts {
-        let Some(val) = resolve_term(part, env, interner) else {
+    for &part in parts {
+        let Some(val) = resolve_compiled_term(part, env) else {
             return false;
         };
-        joined.push_str(&interner.display(val));
+        match val {
+            FactValue::Sym(id) => joined.push_str(interner.resolve(id)),
+            FactValue::Int(n) => joined.push_str(&n.to_string()),
+            FactValue::Bool(b) => joined.push_str(if b { "true" } else { "false" }),
+        }
     }
     bind_or_match_string_out(&joined, out, env, interner)
 }
 
 fn bind_or_match_string_out(
     value: &str,
-    out: &Term,
-    env: &mut HashMap<String, FactValue>,
+    out: CompiledTerm,
+    env: &mut [Option<FactValue>],
     interner: &mut LocalInterner<'_>,
 ) -> bool {
     let sym = FactValue::Sym(interner.intern(value));
     match out {
-        Term::Wildcard => true,
-        Term::Var(name) => {
-            if let Some(&existing) = env.get(name) {
+        CompiledTerm::Wildcard => true,
+        CompiledTerm::Var(slot) => {
+            if let Some(existing) = env[slot] {
                 existing == sym
             } else {
-                env.insert(name.clone(), sym);
+                env[slot] = Some(sym);
                 true
             }
         }
-        other => ground_term_to_val(other, interner) == Some(sym),
+        CompiledTerm::Ground(expected) => expected == sym,
     }
 }
 
 fn eval_resolve_path(
-    base: &Term,
-    rel: &Term,
-    out: &Term,
-    env: &mut HashMap<String, FactValue>,
+    base: CompiledTerm,
+    rel: CompiledTerm,
+    out: CompiledTerm,
+    env: &mut [Option<FactValue>],
     interner: &mut LocalInterner<'_>,
 ) -> bool {
     let (Some(FactValue::Sym(base_id)), Some(FactValue::Sym(rel_id))) = (
-        resolve_term(base, env, interner),
-        resolve_term(rel, env, interner),
+        resolve_compiled_term(base, env),
+        resolve_compiled_term(rel, env),
     ) else {
         return false;
     };
@@ -607,143 +1091,260 @@ fn apply_rel_segment<'a>(parts: &mut Vec<&'a str>, escaped_up: &mut usize, seg: 
 }
 
 fn apply_ready_filters(
-    envs: &mut Vec<HashMap<String, FactValue>>,
-    filters: &[&Literal],
+    envs: &mut Vec<SlotEnv>,
+    bound_vars: &mut [bool],
+    filters: &[CompiledFilter<'_>],
     applied: &mut [bool],
-    base_db: &FactDatabase,
-    derived: &RelationMap,
-    cache: &mut EvalCache,
-    interner: &mut LocalInterner<'_>,
+    ctx: &mut EvalCtx<'_, '_>,
 ) -> Result<(), DatalogError> {
     loop {
-        let Some(sample) = envs.first() else {
+        if envs.is_empty() {
             return Ok(());
-        };
+        }
         let ready_indices: Vec<usize> = filters
             .iter()
             .enumerate()
-            .filter(|(idx, lit)| !applied[*idx] && filter_is_ready(lit, sample))
+            .filter(|(idx, filter)| !applied[*idx] && filter_is_ready(filter, bound_vars))
             .map(|(idx, _)| idx)
             .collect();
         if ready_indices.is_empty() {
             return Ok(());
         }
+
         let mut bound_any_output = false;
         for &idx in &ready_indices {
             applied[idx] = true;
-            if matches!(
-                filters[idx],
-                Literal::Concat { .. } | Literal::ResolvePath { .. }
-            ) {
-                bound_any_output = true;
+            match &filters[idx] {
+                CompiledFilter::Concat { out, .. } | CompiledFilter::ResolvePath { out, .. } => {
+                    if let CompiledTerm::Var(slot) = *out {
+                        if !bound_vars[slot] {
+                            bound_vars[slot] = true;
+                            bound_any_output = true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
-        let prev = std::mem::take(envs);
-        for mut env in prev {
-            let mut keep = true;
-            for &idx in &ready_indices {
-                if let Literal::Concat { parts, out } = filters[idx] {
-                    if !eval_concat(parts, out, &mut env, interner) {
-                        keep = false;
-                        break;
-                    }
-                } else if let Literal::ResolvePath { base, rel, out } = filters[idx] {
-                    if !eval_resolve_path(base, rel, out, &mut env, interner) {
-                        keep = false;
-                        break;
-                    }
-                } else if !eval_filter(filters[idx], &env, base_db, derived, cache, interner)? {
-                    keep = false;
-                    break;
+        // Apply indexed negations first in batch so we eliminate non-matching rows in O(log N)/O(1)
+        // before running string/concat work.
+        for &idx in &ready_indices {
+            if let CompiledFilter::Neg(atom) = &filters[idx] {
+                apply_neg_batch(envs, atom, ctx.base_db, ctx.derived);
+                if envs.is_empty() {
+                    return Ok(());
                 }
             }
-            if keep {
-                envs.push(env);
+        }
+
+        let non_neg: Vec<usize> = ready_indices
+            .into_iter()
+            .filter(|&idx| !matches!(filters[idx], CompiledFilter::Neg(_)))
+            .collect();
+
+        if !non_neg.is_empty() {
+            let prev = std::mem::take(envs);
+            for mut env in prev {
+                let mut keep = true;
+                for &idx in &non_neg {
+                    match &filters[idx] {
+                        CompiledFilter::Concat { parts, out } => {
+                            if !eval_concat(parts, *out, &mut env, ctx.interner) {
+                                keep = false;
+                                break;
+                            }
+                        }
+                        CompiledFilter::ResolvePath { base, rel, out } => {
+                            if !eval_resolve_path(*base, *rel, *out, &mut env, ctx.interner) {
+                                keep = false;
+                                break;
+                            }
+                        }
+                        other => {
+                            if !eval_simple_filter(other, &env, ctx.cache, ctx.interner)? {
+                                keep = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if keep {
+                    envs.push(env);
+                }
             }
         }
+
         if !bound_any_output {
             return Ok(());
         }
     }
 }
 
-fn unify_atom(
-    atom: &Atom,
-    tuple: &[FactValue],
-    env: &HashMap<String, FactValue>,
-    interner: &mut LocalInterner<'_>,
-) -> Option<HashMap<String, FactValue>> {
-    let mut updated = env.clone();
-    for (term, &fact_val) in atom.terms.iter().zip(tuple.iter()) {
-        match term {
-            Term::Wildcard => {}
-            Term::Var(name) => {
-                if let Some(&existing) = updated.get(name) {
-                    if existing != fact_val {
-                        return None;
-                    }
-                } else {
-                    updated.insert(name.clone(), fact_val);
-                }
-            }
-            other => {
-                let expected = ground_term_to_val(other, interner)?;
-                if expected != fact_val {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(updated)
-}
-
-fn resolve_term(
-    term: &Term,
-    env: &HashMap<String, FactValue>,
-    interner: &mut LocalInterner<'_>,
-) -> Option<FactValue> {
-    match term {
-        Term::Var(name) => env.get(name).copied(),
-        Term::Wildcard => None,
-        other => ground_term_to_val(other, interner),
-    }
-}
-
-fn eval_filter(
-    lit: &Literal,
-    env: &HashMap<String, FactValue>,
+/// Applies a fully-bound negated atom across all current environments using O(log N) exact
+/// set lookups (when no wildcards exist) or a single O(|R| + |envs|) projected hash anti-join
+/// (when wildcards exist).
+fn apply_neg_batch(
+    envs: &mut Vec<SlotEnv>,
+    atom: &CompiledAtom<'_>,
     base_db: &FactDatabase,
-    derived: &BTreeMap<String, BTreeSet<Vec<FactValue>>>,
-    cache: &mut EvalCache,
-    interner: &mut LocalInterner<'_>,
-) -> Result<bool, DatalogError> {
-    match lit {
-        Literal::Pos(_) | Literal::Concat { .. } | Literal::ResolvePath { .. } => Ok(true),
-        Literal::Neg(atom) => {
-            let mut sets = Vec::new();
-            if let Some(base_rows) = base_db.relation(&atom.predicate) {
-                sets.push(base_rows);
+    derived: &RelationMap,
+) {
+    let base_rows = base_db.relation(atom.predicate);
+    let derived_rows = derived.get(atom.predicate);
+    if base_rows.is_none() && derived_rows.is_none() {
+        return;
+    }
+
+    let arity = atom.terms.len();
+    let has_wildcard = atom
+        .terms
+        .iter()
+        .any(|t| matches!(t, CompiledTerm::Wildcard));
+
+    if !has_wildcard {
+        let mut probe = Vec::with_capacity(arity);
+        envs.retain(|env| {
+            probe.clear();
+            for &term in &atom.terms {
+                let Some(val) = resolve_compiled_term(term, env) else {
+                    return true;
+                };
+                probe.push(val);
             }
-            if let Some(derived_rows) = derived.get(&atom.predicate) {
-                sets.push(derived_rows);
+            if base_rows.is_some_and(|rows| rows.contains(&probe)) {
+                return false;
             }
-            for set in sets {
-                for tuple in set {
-                    if tuple.len() == atom.terms.len()
-                        && unify_atom(atom, tuple, env, interner).is_some()
-                    {
-                        return Ok(false);
+            if derived_rows.is_some_and(|rows| rows.contains(&probe)) {
+                return false;
+            }
+            true
+        });
+        return;
+    }
+
+    // Separate constant constraints and variable/ground columns that need runtime probing.
+    let mut const_cols: Vec<(usize, FactValue)> = Vec::new();
+    let mut check_cols: Vec<(usize, CompiledTerm)> = Vec::new();
+    for (col, &term) in atom.terms.iter().enumerate() {
+        match term {
+            CompiledTerm::Wildcard => {}
+            CompiledTerm::Ground(val) => const_cols.push((col, val)),
+            CompiledTerm::Var(_) => check_cols.push((col, term)),
+        }
+    }
+
+    if check_cols.is_empty() {
+        // Every non-wildcard term is constant; either a matching tuple exists (reject all) or not.
+        let exists = base_rows.into_iter().chain(derived_rows).any(|set| {
+            set.iter().any(|tuple| {
+                tuple.len() == arity && const_cols.iter().all(|&(c, v)| tuple[c] == v)
+            })
+        });
+        if exists {
+            envs.clear();
+        }
+        return;
+    }
+
+    let total_rel_rows: usize = base_rows.map_or(0, BTreeSet::len)
+        + derived_rows.map_or(0, BTreeSet::len);
+    let mut blocked: HashSet<JoinKey> = HashSet::with_capacity(total_rel_rows.min(envs.len() * 4 + 16));
+    for set in base_rows.into_iter().chain(derived_rows) {
+        for tuple in set {
+            if tuple.len() != arity {
+                continue;
+            }
+            if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
+                continue;
+            }
+            blocked.insert(JoinKey::from_neg_tuple(&check_cols, tuple));
+        }
+    }
+    if blocked.is_empty() {
+        return;
+    }
+    envs.retain(|env| match JoinKey::from_neg_env(&check_cols, env) {
+        Some(key) => !blocked.contains(&key),
+        None => true,
+    });
+}
+
+fn eval_neg_existential(
+    atom: &CompiledAtom<'_>,
+    env: &[Option<FactValue>],
+    num_vars: usize,
+    base_db: &FactDatabase,
+    derived: &RelationMap,
+) -> bool {
+    let base_rows = base_db.relation(atom.predicate);
+    let derived_rows = derived.get(atom.predicate);
+    let arity = atom.terms.len();
+    let mut local_bindings: Vec<Option<FactValue>> = vec![None; num_vars];
+    for set in base_rows.into_iter().chain(derived_rows) {
+        for tuple in set {
+            if tuple.len() != arity {
+                continue;
+            }
+            local_bindings.copy_from_slice(env);
+            let mut matched = true;
+            for (&term, &fact_val) in atom.terms.iter().zip(tuple.iter()) {
+                match term {
+                    CompiledTerm::Wildcard => {}
+                    CompiledTerm::Ground(expected) => {
+                        if expected != fact_val {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    CompiledTerm::Var(slot) => {
+                        if let Some(existing) = local_bindings[slot] {
+                            if existing != fact_val {
+                                matched = false;
+                                break;
+                            }
+                        } else {
+                            local_bindings[slot] = Some(fact_val);
+                        }
                     }
                 }
             }
-            Ok(true)
+            if matched {
+                return false;
+            }
         }
-        Literal::Compare { op, left, right } => {
-            let Some(l) = resolve_term(left, env, interner) else {
+    }
+    true
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn eval_simple_filter(
+    filter: &CompiledFilter<'_>,
+    env: &[Option<FactValue>],
+    cache: &mut EvalCache,
+    interner: &LocalInterner<'_>,
+) -> Result<bool, DatalogError> {
+    match filter {
+        CompiledFilter::Neg(_)
+        | CompiledFilter::Concat { .. }
+        | CompiledFilter::ResolvePath { .. } => Ok(true),
+        CompiledFilter::Compare { op, left, right } => {
+            let Some(l) = resolve_compiled_term(*left, env) else {
                 return Ok(false);
             };
-            let Some(r) = resolve_term(right, env, interner) else {
+            let Some(r) = resolve_compiled_term(*right, env) else {
                 return Ok(false);
             };
             Ok(match op {
@@ -779,16 +1380,16 @@ fn eval_filter(
                 },
             })
         }
-        Literal::StringPred {
+        CompiledFilter::StringPred {
             negated,
             op,
             left,
             right,
         } => {
-            let Some(l) = resolve_term(left, env, interner) else {
+            let Some(l) = resolve_compiled_term(*left, env) else {
                 return Ok(false);
             };
-            let Some(r) = resolve_term(right, env, interner) else {
+            let Some(r) = resolve_compiled_term(*right, env) else {
                 return Ok(false);
             };
             let (FactValue::Sym(l_id), FactValue::Sym(r_id)) = (l, r) else {
@@ -798,21 +1399,22 @@ fn eval_filter(
             let needle = interner.resolve(r_id);
             let matched = match op {
                 StringPredOp::Contains => haystack.contains(needle),
-                StringPredOp::ContainsCi => haystack
-                    .to_ascii_lowercase()
-                    .contains(&needle.to_ascii_lowercase()),
+                StringPredOp::ContainsCi => contains_ascii_ci(haystack, needle),
                 StringPredOp::StartsWith => haystack.starts_with(needle),
                 StringPredOp::EndsWith => haystack.ends_with(needle),
                 StringPredOp::Matches => {
-                    if !cache.regex_cache.contains_key(needle) {
+                    if let Some(re) = cache.regex_cache.get(needle) {
+                        re.is_match(haystack)
+                    } else {
                         let compiled =
                             Regex::new(needle).map_err(|err| DatalogError::InvalidRegex {
                                 pattern: needle.to_owned(),
                                 message: err.to_string(),
                             })?;
+                        let matched = compiled.is_match(haystack);
                         cache.regex_cache.insert(needle.to_owned(), compiled);
+                        matched
                     }
-                    cache.regex_cache[needle].is_match(haystack)
                 }
                 StringPredOp::GlobMatch => glob_matches(haystack, needle),
                 StringPredOp::AncestorHas => {
@@ -1024,69 +1626,52 @@ fn check_ancestor_has(
     found
 }
 
-/// Computes a stratified evaluation order for derived predicates.
+struct Stratum {
+    preds: HashSet<String>,
+    recursive: bool,
+}
+
+/// Computes a stratified bottom-up SCC evaluation order for derived predicates.
 ///
-/// Fails with `DatalogError::Unstratifiable` if any cycle passes through negation.
-fn stratify(clauses: &[Clause]) -> Result<Vec<HashSet<String>>, DatalogError> {
+/// Fails with `DatalogError::Unstratifiable` if any cycle passes through negation or if a
+/// value-generating literal (`concat`, `resolve_path`) participates in positive recursion.
+fn stratify(clauses: &[Clause]) -> Result<Vec<Stratum>, DatalogError> {
     let mut derived_preds: BTreeSet<String> = BTreeSet::new();
     for clause in clauses {
         derived_preds.insert(clause.head.predicate.clone());
     }
 
-    let mut strata: BTreeMap<String, usize> =
-        derived_preds.iter().map(|p| (p.clone(), 0usize)).collect();
-    let max_stratum = derived_preds.len();
+    let pred_list: Vec<&str> = derived_preds.iter().map(String::as_str).collect();
+    let pred_to_id: HashMap<&str, usize> = pred_list
+        .iter()
+        .enumerate()
+        .map(|(idx, &name)| (name, idx))
+        .collect();
+    let n = pred_list.len();
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for clause in clauses {
-            let head = &clause.head.predicate;
-            for lit in &clause.body {
-                let (dep, is_neg) = match lit {
-                    Literal::Pos(atom) => (&atom.predicate, false),
-                    Literal::Neg(atom) => (&atom.predicate, true),
-                    _ => continue,
-                };
-                if !derived_preds.contains(dep) {
-                    continue;
-                }
-                let dep_stratum = strata[dep];
-                let required = if is_neg { dep_stratum + 1 } else { dep_stratum };
-                if required > max_stratum {
-                    return Err(DatalogError::Unstratifiable {
-                        predicate: head.clone(),
-                    });
-                }
-                if strata[head] < required {
-                    strata.insert(head.clone(), required);
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    let mut grouped: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
-    for (pred, level) in &strata {
-        grouped.entry(*level).or_default().insert(pred.clone());
-    }
-
-    // Disallow value-creating `concat` inside truly recursive clauses so fixpoint evaluation
-    // is guaranteed to terminate on every input. Non-recursive helpers sharing a stratum are fine.
+    // Build directed dependency graph `head -> dep` tagged with whether the dependency is negated.
+    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
     let mut pos_edges: HashMap<&str, HashSet<&str>> = HashMap::new();
     for clause in clauses {
         let head = clause.head.predicate.as_str();
+        let head_id = pred_to_id[head];
         for lit in &clause.body {
-            if let Literal::Pos(atom) = lit {
-                if derived_preds.contains(&atom.predicate) {
-                    pos_edges
-                        .entry(head)
-                        .or_default()
-                        .insert(atom.predicate.as_str());
+            let (dep, is_neg) = match lit {
+                Literal::Pos(atom) => (atom.predicate.as_str(), false),
+                Literal::Neg(atom) => (atom.predicate.as_str(), true),
+                _ => continue,
+            };
+            if let Some(&dep_id) = pred_to_id.get(dep) {
+                adj[head_id].push((dep_id, is_neg));
+                if !is_neg {
+                    pos_edges.entry(head).or_default().insert(dep);
                 }
             }
         }
     }
+
+    // Disallow value-creating `concat`/`resolve_path` inside truly recursive clauses so fixpoint
+    // evaluation is guaranteed to terminate on every input.
     for clause in clauses {
         let has_value_generating = clause
             .body
@@ -1109,7 +1694,83 @@ fn stratify(clauses: &[Clause]) -> Result<Vec<HashSet<String>>, DatalogError> {
         }
     }
 
-    Ok(grouped.into_values().collect())
+    // Tarjan SCC on `head -> dep`: finishes dependency SCCs before dependent SCCs, yielding
+    // exact bottom-up topological evaluation order.
+    struct TarjanState {
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+
+    fn strongconnect(v: usize, adj: &[Vec<(usize, bool)>], st: &mut TarjanState) {
+        st.indices[v] = Some(st.index);
+        st.lowlink[v] = st.index;
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+
+        for &(w, _) in &adj[v] {
+            if st.indices[w].is_none() {
+                strongconnect(w, adj, st);
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].expect("visited index"));
+            }
+        }
+
+        if st.lowlink[v] == st.indices[v].expect("visited index") {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack[w] = false;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            st.sccs.push(comp);
+        }
+    }
+
+    let mut st = TarjanState {
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            strongconnect(v, &adj, &mut st);
+        }
+    }
+
+    let mut strata = Vec::with_capacity(st.sccs.len());
+    for comp in st.sccs {
+        let comp_set: HashSet<usize> = comp.iter().copied().collect();
+        let mut recursive = comp.len() > 1;
+        for &u in &comp {
+            for &(v, is_neg) in &adj[u] {
+                if comp_set.contains(&v) {
+                    if is_neg {
+                        return Err(DatalogError::Unstratifiable {
+                            predicate: pred_list[u].to_owned(),
+                        });
+                    }
+                    if u == v {
+                        recursive = true;
+                    }
+                }
+            }
+        }
+        let preds: HashSet<String> = comp.into_iter().map(|id| pred_list[id].to_owned()).collect();
+        strata.push(Stratum { preds, recursive });
+    }
+
+    Ok(strata)
 }
 
 fn pred_reaches(start: &str, target: &str, edges: &HashMap<&str, HashSet<&str>>) -> bool {
