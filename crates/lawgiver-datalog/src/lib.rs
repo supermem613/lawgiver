@@ -2,6 +2,7 @@ pub mod ast;
 pub mod canonical;
 pub mod demand;
 pub mod eval;
+mod fast_regex;
 pub mod parser;
 
 use thiserror::Error;

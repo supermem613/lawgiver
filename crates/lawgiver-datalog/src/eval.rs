@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use lawgiver_core::facts::{FactDatabase, FactRelation, FactValue};
-use regex::Regex;
 
 use crate::ast::{Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
+use crate::fast_regex::CompiledRegex;
 use crate::DatalogError;
 
 /// Reusable evaluation cache shared across multiple `evaluate_law_with_cache` calls
 /// (for example across events in `lawgiver hook -S` stream mode).
 #[derive(Debug, Default)]
 pub struct EvalCache {
-    regex_cache: HashMap<String, Regex>,
+    regex_cache: HashMap<String, CompiledRegex>,
     ancestor_cache: HashMap<(String, String), bool>,
 }
 
@@ -1407,7 +1407,7 @@ enum InlineFilterStep {
         op: StringPredOp,
         left_slot: usize,
         needle_id: lawgiver_core::intern::SymbolId,
-        regex: Option<Regex>,
+        regex: Option<CompiledRegex>,
         memo: Vec<(u32, bool)>,
     },
     Generic(usize),
@@ -1483,11 +1483,7 @@ impl InlineFilterRunner {
                     if let Some(existing) = cache.regex_cache.get(needle) {
                         *regex = Some(existing.clone());
                     } else {
-                        let compiled =
-                            Regex::new(needle).map_err(|err| DatalogError::InvalidRegex {
-                                pattern: needle.to_owned(),
-                                message: err.to_string(),
-                            })?;
+                        let compiled = CompiledRegex::compile(needle)?;
                         cache
                             .regex_cache
                             .insert(needle.to_owned(), compiled.clone());
@@ -1504,12 +1500,7 @@ impl InlineFilterRunner {
                         if let Some(FactValue::Sym(r_id)) = resolve_compiled_term(*right, env) {
                             let needle = interner.resolve(r_id);
                             if !cache.regex_cache.contains_key(needle) {
-                                let compiled = Regex::new(needle).map_err(|err| {
-                                    DatalogError::InvalidRegex {
-                                        pattern: needle.to_owned(),
-                                        message: err.to_string(),
-                                    }
-                                })?;
+                                let compiled = CompiledRegex::compile(needle)?;
                                 cache.regex_cache.insert(needle.to_owned(), compiled);
                             }
                         }
@@ -2049,11 +2040,7 @@ fn eval_simple_filter(
                     if let Some(re) = cache.regex_cache.get(needle) {
                         re.is_match(haystack)
                     } else {
-                        let compiled =
-                            Regex::new(needle).map_err(|err| DatalogError::InvalidRegex {
-                                pattern: needle.to_owned(),
-                                message: err.to_string(),
-                            })?;
+                        let compiled = CompiledRegex::compile(needle)?;
                         let matched = compiled.is_match(haystack);
                         cache.regex_cache.insert(needle.to_owned(), compiled);
                         matched
