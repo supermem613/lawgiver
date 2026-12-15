@@ -184,9 +184,9 @@ Add `lawgiver.toml` at the repository root (or `.lawgiver/lawgiver.toml`):
 ```toml
 exclude = ["target/**", "crates/lawgiver-cli/tests/**"]
 
-[laws."core/max-file-lines"]
+[laws."core/no-import-cycles"]
 enabled = true
-severity = "warning"
+severity = "error"
 ```
 
 Add repository-specific Datalog laws under `.lawgiver/laws/*.dl`:

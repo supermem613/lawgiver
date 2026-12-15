@@ -3,7 +3,43 @@ use std::path::Path;
 
 #[test]
 fn process_spawn_extractor_version_invalidates_cached_facts() {
-    assert_eq!(TsExtractor::new().version(), "7");
+    assert_eq!(TsExtractor::new().version(), "8");
+}
+
+#[test]
+fn emits_loop_call_for_iterator_callbacks_without_flagging_concurrent_map_await() {
+    let ext = TsExtractor::new();
+    let src = r#"
+export async function run(paths: string[]) {
+  const syncReads = paths.map((p) => fs.readFileSync(p, "utf8"));
+  paths.forEach((p) => fs.rmSync(p));
+  await Promise.all(paths.map(async (p) => await fs.promises.readFile(p, "utf8")));
+  return syncReads;
+}
+"#;
+    let facts = ext
+        .extract(&ExtractInput {
+            rel_path: "src/io.ts",
+            abs_path: Path::new("src/io.ts"),
+            source: src,
+            content_hash: "h",
+        })
+        .expect("extract");
+
+    let loop_calls: Vec<&str> = facts
+        .iter()
+        .filter(|f| f.relation == REL_LOOP_CALL)
+        .filter_map(|f| match &f.args[3] {
+            RawValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(loop_calls.contains(&"fs.readFileSync"), "{loop_calls:?}");
+    assert!(loop_calls.contains(&"fs.rmSync"), "{loop_calls:?}");
+    assert!(
+        !facts.iter().any(|f| f.relation == REL_AWAIT_IN_LOOP),
+        "async map callback await is concurrent and must not emit await_in_loop"
+    );
 }
 
 #[test]

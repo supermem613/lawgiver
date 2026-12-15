@@ -18,31 +18,29 @@ exclude = ["target/**", "node_modules/**", "dist/**", "build/**", ".git/**"]
 
 const STARTER_CORE_DL: &str = r#"@schema 1
 
-@law core/max-file-lines
-@severity warning
-@message "Source file exceeds 1000 lines; consider splitting into smaller modules."
-@fix "Extract cohesive submodules so each file stays focused."
+@law core/no-import-cycles
+@severity error
+@message "Circular import detected between modules."
+@fix "Break the cycle by extracting shared types into a lower-level module."
+@lang any
 
-violation(File, Lines, 1, File) :-
-    line_count(File, Lines),
-    Lines > 1000.
+violation(File, 1, 1, Peer) :-
+    import_cycle(File, Peer).
 "#;
 
 const STARTER_CORE_TEST: &str = r#"laws = ["core.dl"]
 
 [[case]]
-name = "allows normal-length source file"
-law = "core/max-file-lines"
-file = "src/app.ts"
-code = "export const ok = true;\n"
+name = "allows acyclic typescript imports"
+law = "core/no-import-cycles"
+files = { "src/a.ts" = "import { b } from './b'; export const a = b;", "src/b.ts" = "export const b = 1;" }
 expect = "pass"
 
 [[case]]
-name = "flags oversized source file"
-law = "core/max-file-lines"
-file = "src/huge.ts"
-repeat = { text = "export const line = 1;\n", count = 1005 }
-expect_lines = [1005]
+name = "flags two-file typescript import cycle"
+law = "core/no-import-cycles"
+files = { "src/a.ts" = "import { b } from './b'; export const a = b;", "src/b.ts" = "import { a } from './a'; export const b = a;" }
+expect = "fail"
 "#;
 
 const STARTER_CI_WORKFLOW: &str = r#"name: Lawgiver

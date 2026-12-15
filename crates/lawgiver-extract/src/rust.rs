@@ -77,7 +77,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "9"
+        "10"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -121,6 +121,7 @@ impl Extractor for RustExtractor {
             in_test: in_test_path,
             current_fn: None,
             loop_depth: 0,
+            callback_loop_depth: 0,
             use_aliases: HashMap::new(),
             cfg_guards: Vec::new(),
             borrowed_depth: 0,
@@ -144,6 +145,7 @@ struct RustVisitor<'a> {
     in_test: bool,
     current_fn: Option<String>,
     loop_depth: i64,
+    callback_loop_depth: i64,
     use_aliases: HashMap<String, String>,
     cfg_guards: Vec<String>,
     borrowed_depth: usize,
@@ -1142,7 +1144,8 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                     vec![RawValue::str(caller), RawValue::str(&callee)],
                 ));
             }
-            if self.loop_depth > 0 {
+            let effective_loop_depth = self.loop_depth + self.callback_loop_depth;
+            if effective_loop_depth > 0 {
                 self.facts.push(RawFact::new(
                     REL_LOOP_CALL,
                     vec![
@@ -1150,7 +1153,7 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                         RawValue::int(line),
                         RawValue::int(col),
                         RawValue::str(&callee),
-                        RawValue::int(self.loop_depth),
+                        RawValue::int(effective_loop_depth),
                         RawValue::bool(self.in_test),
                     ],
                 ));
@@ -1196,7 +1199,8 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                 vec![RawValue::str(caller), RawValue::str(&method)],
             ));
         }
-        if self.loop_depth > 0 {
+        let effective_loop_depth = self.loop_depth + self.callback_loop_depth;
+        if effective_loop_depth > 0 {
             self.facts.push(RawFact::new(
                 REL_LOOP_CALL,
                 vec![
@@ -1204,12 +1208,31 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::str(&method),
-                    RawValue::int(self.loop_depth),
+                    RawValue::int(effective_loop_depth),
                     RawValue::bool(self.in_test),
                 ],
             ));
         }
-        visit::visit_expr_method_call(self, node);
+        if is_rust_iterator_method(&method) {
+            for attr in &node.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_expr(&node.receiver);
+            if let Some(turbofish) = &node.turbofish {
+                self.visit_angle_bracketed_generic_arguments(turbofish);
+            }
+            for arg in &node.args {
+                if is_rust_closure_expr(arg) {
+                    self.callback_loop_depth += 1;
+                    self.visit_expr(arg);
+                    self.callback_loop_depth -= 1;
+                } else {
+                    self.visit_expr(arg);
+                }
+            }
+        } else {
+            visit::visit_expr_method_call(self, node);
+        }
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
@@ -1349,6 +1372,43 @@ fn is_test_path(rel_path: &str) -> bool {
         || rel_path.contains("/tests/")
         || rel_path.ends_with("_test.rs")
         || rel_path.ends_with("_tests.rs")
+}
+
+fn is_rust_iterator_method(method: &str) -> bool {
+    matches!(
+        method,
+        "for_each"
+            | "try_for_each"
+            | "map"
+            | "filter"
+            | "filter_map"
+            | "flat_map"
+            | "fold"
+            | "try_fold"
+            | "reduce"
+            | "any"
+            | "all"
+            | "find"
+            | "find_map"
+            | "position"
+            | "rposition"
+            | "inspect"
+            | "retain"
+            | "retain_mut"
+            | "scan"
+            | "take_while"
+            | "skip_while"
+            | "partition"
+    )
+}
+
+fn is_rust_closure_expr(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Closure(_) => true,
+        syn::Expr::Paren(p) => is_rust_closure_expr(&p.expr),
+        syn::Expr::Group(g) => is_rust_closure_expr(&g.expr),
+        _ => false,
+    }
 }
 
 fn receiver_hint(expr: &syn::Expr) -> String {

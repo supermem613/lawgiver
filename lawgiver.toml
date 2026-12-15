@@ -3,10 +3,6 @@
 schema_version = 1
 exclude = ["target/**", ".git/**", "crates/lawgiver-cli/tests/**"]
 
-[laws."core/max-file-lines"]
-enabled = true
-severity = "warning"
-
 [laws."text/no-llm-marketing-cliches"]
 enabled = true
 severity = "warning"

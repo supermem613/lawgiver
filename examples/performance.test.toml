@@ -72,6 +72,52 @@ code = "export function loadAll(paths: string[]) { for (const p of paths) { read
 expect = "pass"
 
 [[case]]
+name = "allows blocking io inside story and fixture files"
+law = "perf/no-blocking-io-in-loop"
+file = "src/Button.stories.tsx"
+code = "export function seed(paths: string[]) { paths.forEach((p) => fs.readdirSync(p)); }\n"
+expect = "pass"
+
+[[case]]
+name = "flags blocking io inside array iterator callbacks"
+law = "perf/no-blocking-io-in-loop"
+file = "src/io.ts"
+code = """
+export function loadAndClean(paths: string[]) {
+  const contents = paths.map((p) => fs.readFileSync(p, "utf8"));
+  paths.forEach((p) => {
+    fs.rmSync(p);
+  });
+  return contents;
+}
+"""
+expect_lines = [2, 4]
+
+[[case]]
+name = "allows concurrent async await inside map callback"
+law = "perf/no-await-in-loop"
+file = "src/fetch.ts"
+code = """
+export async function loadAll(paths: string[]) {
+  return Promise.all(paths.map(async (p) => {
+    return await fs.promises.readFile(p, "utf8");
+  }));
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags rust blocking io inside iterator closure"
+law = "perf/no-blocking-io-in-loop"
+file = "src/io.rs"
+code = """
+pub fn load_all(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|p| std::fs::read_to_string(p).unwrap_or_default()).collect()
+}
+"""
+expect_lines = [2]
+
+[[case]]
 name = "flags blocking call inside async function on function line"
 law = "perf/no-blocking-in-async"
 file = "src/svc.ts"

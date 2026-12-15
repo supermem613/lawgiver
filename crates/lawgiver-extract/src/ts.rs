@@ -78,7 +78,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "7"
+        "8"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -130,6 +130,7 @@ impl Extractor for TsExtractor {
             in_test: is_ts_test_path(input.rel_path),
             current_fn: None,
             loop_depth: 0,
+            callback_loop_depth: 0,
             in_export: false,
             process_calls,
             process_spawn_offsets: BTreeSet::new(),
@@ -158,6 +159,7 @@ struct TsVisitor<'a> {
     in_test: bool,
     current_fn: Option<String>,
     loop_depth: i64,
+    callback_loop_depth: i64,
     in_export: bool,
     process_calls: BTreeMap<u32, (String, String)>,
     process_spawn_offsets: BTreeSet<u32>,
@@ -231,7 +233,8 @@ impl<'a> TsVisitor<'a> {
     }
 
     fn push_loop_call(&mut self, line: i64, col: i64, callee: &str) {
-        if self.loop_depth > 0 {
+        let depth = self.loop_depth + self.callback_loop_depth;
+        if depth > 0 {
             self.facts.push(RawFact::new(
                 REL_LOOP_CALL,
                 vec![
@@ -239,7 +242,7 @@ impl<'a> TsVisitor<'a> {
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::str(callee),
-                    RawValue::int(self.loop_depth),
+                    RawValue::int(depth),
                     RawValue::bool(self.in_test),
                 ],
             ));
@@ -823,7 +826,28 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
             }
             _ => {}
         }
-        walk::walk_call_expression(self, node);
+        let is_iterator_call = matches!(
+            &node.callee,
+            Expression::StaticMemberExpression(member)
+                if is_ts_iterator_method(member.property.name.as_str())
+        );
+        if is_iterator_call {
+            self.visit_expression(&node.callee);
+            if let Some(type_params) = &node.type_parameters {
+                self.visit_ts_type_parameter_instantiation(type_params);
+            }
+            for arg in &node.arguments {
+                if arg.as_expression().is_some_and(is_ts_callback_expr) {
+                    self.callback_loop_depth += 1;
+                    self.visit_argument(arg);
+                    self.callback_loop_depth -= 1;
+                } else {
+                    self.visit_argument(arg);
+                }
+            }
+        } else {
+            walk::walk_call_expression(self, node);
+        }
     }
 
     fn visit_method_definition(&mut self, node: &MethodDefinition<'b>) {
@@ -1000,6 +1024,32 @@ fn compute_line_starts(source: &str) -> Vec<usize> {
         }
     }
     starts
+}
+
+fn is_ts_iterator_method(method: &str) -> bool {
+    matches!(
+        method,
+        "forEach"
+            | "map"
+            | "flatMap"
+            | "filter"
+            | "reduce"
+            | "reduceRight"
+            | "some"
+            | "every"
+            | "find"
+            | "findIndex"
+            | "findLast"
+            | "findLastIndex"
+    )
+}
+
+fn is_ts_callback_expr(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+        Expression::ParenthesizedExpression(paren) => is_ts_callback_expr(&paren.expression),
+        _ => false,
+    }
 }
 
 fn is_ts_test_path(rel_path: &str) -> bool {

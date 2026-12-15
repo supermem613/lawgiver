@@ -35,7 +35,7 @@ Bumping `version` invalidates cached facts for that extractor without running `l
 
 Repository-defined `[extractors.*]` commands are skipped by default for safety when inspecting untrusted repositories. Pass `-X` to `lawgiver enforce` or `lawgiver doctor` to trust repository extractors, or declare the matching extractor in `~/.lawgiver/lawgiver.toml`.
 
-Canonical Datalog laws (`core/no-import-cycles`, `core/max-file-lines`, and custom `.dl` laws querying `call`, `def`, `import`, `suppression`, or `ignored_test`) apply to the new language without changes. External extractors also work inside `lawgiver test`, and laws tagged with `@lang <language>` infer a default virtual filename from the extractor's first declared extension when a test case omits `file`.
+Canonical Datalog laws (`core/no-import-cycles`, `core/no-lint-suppression`, and custom `.dl` laws querying `call`, `def`, `import`, `suppression`, or `ignored_test`) apply to the new language without changes. External extractors also work inside `lawgiver test`, and laws tagged with `@lang <language>` infer a default virtual filename from the extractor's first declared extension when a test case omits `file`.
 
 ## Native Rust Extractors
 
