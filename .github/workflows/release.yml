@@ -113,6 +113,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
+          objcopy --remove-section=.comment "target/${{ matrix.target }}/release/${{ matrix.bin }}"
           python3 -c '
           import gzip, io, os, tarfile
           source = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
