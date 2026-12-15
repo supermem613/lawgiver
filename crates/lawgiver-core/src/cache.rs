@@ -11,7 +11,7 @@ use crate::CoreError;
 pub const BACKLINK_FILE: &str = "repo.json";
 pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
 const CACHE_KEY_PREFIX: &[u8] = b"lawgiver-cache-v1\0";
-const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"LGWS\x02\x00\x00\x00";
+const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"LGWS\x03\x00\x00\x00";
 const _: () = assert!(CACHE_SCHEMA_VERSION == 1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub struct WorkspaceSnapshotHeader {
     pub languages_seen: Vec<String>,
     pub file_manifest: Vec<SnapshotFileStat>,
     pub extra_manifest: Vec<SnapshotFileStat>,
+    pub interner_symbol_count: usize,
     pub interner_offset: usize,
     pub interner_len: usize,
     pub relation_spans: Vec<(String, usize, usize)>,
@@ -104,7 +105,9 @@ pub fn encode_workspace_snapshot(
     encode_stat_slice(&mut out, file_manifest);
     encode_stat_slice(&mut out, extra_manifest);
 
-    // Record section lengths so the reader computes exact byte slices before decoding.
+    // Record section lengths and symbol count so the reader can decode the interner and all
+    // relations in parallel before assembling the FactDatabase.
+    out.extend_from_slice(&(db.interner.len() as u64).to_le_bytes());
     out.extend_from_slice(&(interner_bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(&(rel_blobs.len() as u32).to_le_bytes());
     for (name, blob) in &rel_blobs {
@@ -134,6 +137,7 @@ pub fn decode_workspace_snapshot_header(bytes: &[u8]) -> Option<WorkspaceSnapsho
     let file_manifest = decode_stat_vec(bytes, &mut pos)?;
     let extra_manifest = decode_stat_vec(bytes, &mut pos)?;
 
+    let interner_symbol_count = usize::try_from(snap_read_u64(bytes, &mut pos)?).ok()?;
     let interner_len = usize::try_from(snap_read_u64(bytes, &mut pos)?).ok()?;
     let rel_count = snap_read_u32(bytes, &mut pos)? as usize;
     let mut rel_sizes: Vec<(String, usize)> = Vec::with_capacity(rel_count);
@@ -163,6 +167,7 @@ pub fn decode_workspace_snapshot_header(bytes: &[u8]) -> Option<WorkspaceSnapsho
         languages_seen,
         file_manifest,
         extra_manifest,
+        interner_symbol_count,
         interner_offset,
         interner_len,
         relation_spans,

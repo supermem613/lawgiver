@@ -1052,18 +1052,27 @@ fn try_load_workspace_snapshot(
     }
 
     let interner_end = header.interner_offset.checked_add(header.interner_len)?;
-    let interner = StringInterner::decode_binary(bytes.get(header.interner_offset..interner_end)?)?;
-    let interner_len = interner.len();
+    let interner_slice = bytes.get(header.interner_offset..interner_end)?;
+    let interner_len = header.interner_symbol_count;
 
-    let decoded_relations: Option<Vec<(String, FactRelation)>> = header
-        .relation_spans
-        .par_iter()
-        .map(|(name, off, len)| {
-            let end = off.checked_add(*len)?;
-            let rel = FactRelation::decode_binary(bytes.get(*off..end)?, interner_len)?;
-            Some((name.clone(), rel))
-        })
-        .collect();
+    let (interner_opt, decoded_relations) = rayon::join(
+        || StringInterner::decode_binary(interner_slice),
+        || -> Option<Vec<(String, FactRelation)>> {
+            header
+                .relation_spans
+                .par_iter()
+                .map(|(name, off, len)| {
+                    let end = off.checked_add(*len)?;
+                    let rel = FactRelation::decode_binary(bytes.get(*off..end)?, interner_len)?;
+                    Some((name.clone(), rel))
+                })
+                .collect()
+        },
+    );
+    let interner = interner_opt?;
+    if interner.len() != interner_len {
+        return None;
+    }
     let relations: BTreeMap<String, FactRelation> = decoded_relations?.into_iter().collect();
 
     Some((

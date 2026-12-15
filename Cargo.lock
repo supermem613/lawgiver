@@ -484,6 +484,7 @@ version = "0.4.0"
 dependencies = [
  "blake3",
  "postcard",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",
@@ -527,7 +528,6 @@ dependencies = [
  "tree-sitter-c-sharp",
  "tree-sitter-cpp",
  "tree-sitter-scala",
- "walkdir",
  "yaml-rust2",
 ]
 

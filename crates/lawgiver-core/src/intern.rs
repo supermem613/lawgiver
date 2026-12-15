@@ -176,15 +176,21 @@ impl StringInterner {
             return None;
         }
         let mut offsets = Vec::with_capacity(offsets_len);
+        let buf_bytes = buf.as_bytes();
         let mut prev = 0usize;
         if wide_offsets == 0 {
             let raw = read_slice(data, &mut pos, offsets_len.checked_mul(4)?)?;
-            for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+            let chunks = raw.as_chunks::<4>().0;
+            let first = u32::from_le_bytes(chunks[0]) as usize;
+            if first != 0 {
+                return None;
+            }
+            offsets.push(0);
+            for chunk in &chunks[1..] {
                 let off = u32::from_le_bytes(*chunk) as usize;
-                if (idx == 0 && off != 0)
-                    || off < prev
-                    || off > buf.len()
-                    || !buf.is_char_boundary(off)
+                if off < prev
+                    || off > buf_len
+                    || (off < buf_len && (buf_bytes[off] & 0xC0) == 0x80)
                 {
                     return None;
                 }
@@ -193,12 +199,17 @@ impl StringInterner {
             }
         } else {
             let raw = read_slice(data, &mut pos, offsets_len.checked_mul(8)?)?;
-            for (idx, chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
+            let chunks = raw.as_chunks::<8>().0;
+            let first = usize::try_from(u64::from_le_bytes(chunks[0])).ok()?;
+            if first != 0 {
+                return None;
+            }
+            offsets.push(0);
+            for chunk in &chunks[1..] {
                 let off = usize::try_from(u64::from_le_bytes(*chunk)).ok()?;
-                if (idx == 0 && off != 0)
-                    || off < prev
-                    || off > buf.len()
-                    || !buf.is_char_boundary(off)
+                if off < prev
+                    || off > buf_len
+                    || (off < buf_len && (buf_bytes[off] & 0xC0) == 0x80)
                 {
                     return None;
                 }
@@ -206,7 +217,7 @@ impl StringInterner {
                 offsets.push(off);
             }
         }
-        if prev != buf.len() {
+        if prev != buf_len {
             return None;
         }
 
@@ -220,13 +231,15 @@ impl StringInterner {
             return None;
         }
         let raw_table = read_slice(data, &mut pos, table_len.checked_mul(4)?)?;
-        let mut table = Vec::with_capacity(table_len);
-        for chunk in raw_table.as_chunks::<4>().0 {
-            let slot = u32::from_le_bytes(*chunk);
-            if slot != 0 && ((slot - 1) as usize) >= num_strings {
-                return None;
-            }
-            table.push(slot);
+        let table: Vec<u32> = raw_table
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let max_valid_slot = num_strings as u32;
+        if table.iter().any(|&slot| slot > max_valid_slot) {
+            return None;
         }
         if pos != data.len() {
             return None;

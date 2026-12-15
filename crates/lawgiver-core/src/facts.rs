@@ -1627,6 +1627,54 @@ impl FactRelation {
                 row_count,
                 interner_len,
             )?),
+            0x81 => RelationStorage::Arity1(decode_typed_fixed_rows::<1>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            0x82 => RelationStorage::Arity2(decode_typed_fixed_rows::<2>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            0x83 => RelationStorage::Arity3(decode_typed_fixed_rows::<3>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            0x84 => RelationStorage::Arity4(decode_typed_fixed_rows::<4>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            0x85 => RelationStorage::Arity5(decode_typed_fixed_rows::<5>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            0x86 => RelationStorage::Arity6(decode_typed_fixed_rows::<6>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            0x87 => RelationStorage::Arity7(decode_typed_fixed_rows::<7>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            0x88 => RelationStorage::Arity8(decode_typed_fixed_rows::<8>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
             _ => return None,
         };
         if pos != data.len() {
@@ -1634,6 +1682,54 @@ impl FactRelation {
         }
         Some(Self { storage })
     }
+}
+
+const COL_SYM: u8 = 0;
+const COL_INT_U32: u8 = 1;
+const COL_INT_I64: u8 = 2;
+const COL_BOOL: u8 = 3;
+
+#[inline]
+fn col_type_width(col_type: u8) -> Option<usize> {
+    match col_type {
+        COL_SYM | COL_INT_U32 => Some(4),
+        COL_INT_I64 => Some(8),
+        COL_BOOL => Some(1),
+        _ => None,
+    }
+}
+
+fn infer_uniform_col_types<const N: usize>(rows: &[[FactValue; N]]) -> Option<[u8; N]> {
+    let first = rows.first()?;
+    let mut types = [0u8; N];
+    for c in 0..N {
+        types[c] = match first[c] {
+            FactValue::Sym(_) => COL_SYM,
+            FactValue::Int(i) => {
+                if u32::try_from(i).is_ok() {
+                    COL_INT_U32
+                } else {
+                    COL_INT_I64
+                }
+            }
+            FactValue::Bool(_) => COL_BOOL,
+        };
+    }
+    for row in &rows[1..] {
+        for c in 0..N {
+            match (types[c], row[c]) {
+                (COL_SYM, FactValue::Sym(_)) | (COL_BOOL, FactValue::Bool(_)) => {}
+                (COL_INT_U32, FactValue::Int(i)) => {
+                    if u32::try_from(i).is_err() {
+                        types[c] = COL_INT_I64;
+                    }
+                }
+                (COL_INT_I64, FactValue::Int(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(types)
 }
 
 #[inline]
@@ -1659,6 +1755,37 @@ fn encode_fact_value(val: FactValue, out: &mut Vec<u8>) {
 
 #[inline]
 fn encode_fixed_rows<const N: usize>(arity: u8, rows: &[[FactValue; N]], out: &mut Vec<u8>) {
+    if let Some(col_types) = infer_uniform_col_types(rows) {
+        let row_bytes: usize = col_types
+            .iter()
+            .map(|&t| col_type_width(t).unwrap_or(0))
+            .sum();
+        out.push(arity | 0x80);
+        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        out.extend_from_slice(&col_types);
+        out.reserve(rows.len() * row_bytes);
+        for row in rows {
+            for c in 0..N {
+                match (col_types[c], row[c]) {
+                    (COL_SYM, FactValue::Sym(sym)) => {
+                        out.extend_from_slice(&sym.0.to_le_bytes());
+                    }
+                    (COL_INT_U32, FactValue::Int(i)) => {
+                        out.extend_from_slice(&(i as u32).to_le_bytes());
+                    }
+                    (COL_INT_I64, FactValue::Int(i)) => {
+                        out.extend_from_slice(&i.to_le_bytes());
+                    }
+                    (COL_BOOL, FactValue::Bool(b)) => {
+                        out.push(u8::from(b));
+                    }
+                    _ => unreachable!("infer_uniform_col_types validated every column"),
+                }
+            }
+        }
+        return;
+    }
+
     out.push(arity);
     out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
     out.reserve(rows.len() * N * 5);
@@ -1667,6 +1794,123 @@ fn encode_fixed_rows<const N: usize>(arity: u8, rows: &[[FactValue; N]], out: &m
             encode_fact_value(val, out);
         }
     }
+}
+
+#[inline]
+fn decode_typed_chunk<const N: usize>(
+    payload: &[u8],
+    dest: &mut [[FactValue; N]],
+    col_types: &[u8; N],
+    col_offsets: &[usize; N],
+    row_bytes: usize,
+    interner_len: usize,
+) -> bool {
+    for (row_slot, raw_row) in dest.iter_mut().zip(payload.chunks_exact(row_bytes)) {
+        for c in 0..N {
+            let off = col_offsets[c];
+            row_slot[c] = match col_types[c] {
+                COL_SYM => {
+                    let id = u32::from_le_bytes([
+                        raw_row[off],
+                        raw_row[off + 1],
+                        raw_row[off + 2],
+                        raw_row[off + 3],
+                    ]);
+                    if (id as usize) >= interner_len {
+                        return false;
+                    }
+                    FactValue::Sym(SymbolId(id))
+                }
+                COL_INT_U32 => {
+                    let v = u32::from_le_bytes([
+                        raw_row[off],
+                        raw_row[off + 1],
+                        raw_row[off + 2],
+                        raw_row[off + 3],
+                    ]);
+                    FactValue::Int(i64::from(v))
+                }
+                COL_INT_I64 => {
+                    let v = i64::from_le_bytes([
+                        raw_row[off],
+                        raw_row[off + 1],
+                        raw_row[off + 2],
+                        raw_row[off + 3],
+                        raw_row[off + 4],
+                        raw_row[off + 5],
+                        raw_row[off + 6],
+                        raw_row[off + 7],
+                    ]);
+                    FactValue::Int(v)
+                }
+                COL_BOOL => match raw_row[off] {
+                    0 => FactValue::Bool(false),
+                    1 => FactValue::Bool(true),
+                    _ => return false,
+                },
+                _ => return false,
+            };
+        }
+    }
+    true
+}
+
+fn decode_typed_fixed_rows<const N: usize>(
+    data: &[u8],
+    pos: &mut usize,
+    row_count: usize,
+    interner_len: usize,
+) -> Option<Vec<[FactValue; N]>> {
+    use rayon::prelude::*;
+
+    let raw_types = read_fact_slice(data, pos, N)?;
+    let mut col_types = [0u8; N];
+    let mut col_offsets = [0usize; N];
+    let mut row_bytes = 0usize;
+    for c in 0..N {
+        let t = raw_types[c];
+        let w = col_type_width(t)?;
+        col_types[c] = t;
+        col_offsets[c] = row_bytes;
+        row_bytes = row_bytes.checked_add(w)?;
+    }
+
+    let payload_len = row_count.checked_mul(row_bytes)?;
+    let payload = read_fact_slice(data, pos, payload_len)?;
+    let mut rows = vec![[FactValue::Bool(false); N]; row_count];
+
+    const PAR_ROW_THRESHOLD: usize = 16_384;
+    const CHUNK_ROWS: usize = 4_096;
+    if row_count >= PAR_ROW_THRESHOLD && row_bytes > 0 {
+        let chunk_bytes = CHUNK_ROWS * row_bytes;
+        let ok = rows
+            .par_chunks_mut(CHUNK_ROWS)
+            .zip(payload.par_chunks(chunk_bytes))
+            .all(|(dest_chunk, raw_chunk)| {
+                decode_typed_chunk(
+                    raw_chunk,
+                    dest_chunk,
+                    &col_types,
+                    &col_offsets,
+                    row_bytes,
+                    interner_len,
+                )
+            });
+        if !ok {
+            return None;
+        }
+    } else if !decode_typed_chunk(
+        payload,
+        &mut rows,
+        &col_types,
+        &col_offsets,
+        row_bytes,
+        interner_len,
+    ) {
+        return None;
+    }
+
+    Some(rows)
 }
 
 #[inline]
@@ -2124,5 +2368,51 @@ mod tests {
         for spec in RELATION_CATALOG {
             assert!(domains.contains(&spec.domain));
         }
+    }
+
+    #[test]
+    fn typed_tagless_relation_binary_roundtrip_and_parallel_decode() {
+        // Large uniform relation (> PAR_ROW_THRESHOLD) with u32, negative i64, sym, and bool.
+        let mut rows: Vec<[FactValue; 4]> = (0..20_000u32)
+            .map(|i| {
+                [
+                    FactValue::Sym(SymbolId(i % 100)),
+                    FactValue::Int(i64::from(i)),
+                    FactValue::Int(if i == 19_999 { -42 } else { i64::from(i) }),
+                    FactValue::Bool(i % 2 == 0),
+                ]
+            })
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let rel = FactRelation {
+            storage: RelationStorage::Arity4(rows.clone()),
+        };
+
+        let mut blob = Vec::new();
+        rel.encode_binary(&mut blob);
+        assert_eq!(blob[0], 0x84);
+        assert_eq!(blob.len(), 1 + 4 + 4 + rows.len() * (4 + 4 + 8 + 1));
+
+        let decoded = FactRelation::decode_binary(&blob, 100).expect("valid decode");
+        assert_eq!(decoded.len(), rows.len());
+        assert!(decoded.contains(&rows[0]));
+        assert!(decoded.contains(&rows[rows.len() - 1]));
+
+        // Reject out-of-range SymbolId.
+        assert!(FactRelation::decode_binary(&blob, 50).is_none());
+
+        // Mixed-type column falls back cleanly to tagged encoding.
+        let mixed = FactRelation {
+            storage: RelationStorage::Arity2(vec![
+                [FactValue::Sym(SymbolId(0)), FactValue::Int(1)],
+                [FactValue::Sym(SymbolId(1)), FactValue::Bool(true)],
+            ]),
+        };
+        let mut mixed_blob = Vec::new();
+        mixed.encode_binary(&mut mixed_blob);
+        assert_eq!(mixed_blob[0], 2);
+        let decoded_mixed = FactRelation::decode_binary(&mixed_blob, 10).expect("mixed decode");
+        assert_eq!(decoded_mixed.len(), 2);
     }
 }

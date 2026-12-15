@@ -9,6 +9,7 @@ description = "Core fact schema, symbol interning, extractor traits, CSR graph h
 [dependencies]
 blake3.workspace = true
 postcard.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
