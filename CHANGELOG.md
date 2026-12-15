@@ -13,6 +13,15 @@ Added:
 - `ts_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` single-pass syntactic call-argument relation for TypeScript and JavaScript.
 - Fail-closed CI and config guard starter pack (`examples/ci-guard.dl` and `examples/ci-guard.test.toml`).
 - Lint vs. Law boundary documentation in `README.md`, `SKILL.md`, and `law-harvester`.
+- Iterator-callback loop call tracking (`forEach`, `map`, `flatMap`, `filter`, `reduce`, `some`, `every`, `find`) and expanded `examples/performance.dl` laws.
+
+Changed:
+
+- Removed `core/max-file-lines` in favor of structural code-health laws.
+
+Performance:
+
+- Added stat- and git-index-validated workspace snapshot cache (v4), column-typed tagless binary encoding, parallel chunk decoding, Rayon directory walking, static per-relation column-0 file-filter pushdown, compact flat relations (arity 1-8), sorted col-0 run skipping, greedy selectivity join ordering, indexed negation, and literal fast-path matching for `matches()`.
 
 ## 0.3.0
 
