@@ -462,18 +462,23 @@ impl ExtractorRegistry {
         let snapshot_started = SystemTime::now();
 
         // Fast path for whole-workspace cached scans without an explicit `-r` base ref:
-        // walk first and check whether the workspace snapshot carries a stat- and `.git/index`-
-        // validated `CachedGitStatus` before spawning `git.exe`.
+        // overlap reading the workspace snapshot + decoding its header with the parallel
+        // directory walk, then validate manifests and `.git/index` before spawning `git.exe`.
         let (walk, collected_git_diff) =
             if snapshot_key.is_some() && options.git_base_ref.is_none() {
-                let walk =
-                    collect_files_with_walk(repo_root, targets, &exclude_set, &dir_prune_set)?;
-                let validated_snap = match (cache, &snapshot_key) {
-                    (Some(cache), Some(snap_key)) => {
-                        validate_workspace_snapshot(cache, snap_key, repo_root, &walk.files)
-                    }
-                    _ => None,
-                };
+                let (walk_res, preloaded_snap) = std::thread::scope(|scope| {
+                    let snap_handle = scope.spawn(|| {
+                        let snap_key = snapshot_key.as_deref()?;
+                        preload_workspace_snapshot(cache?, snap_key)
+                    });
+                    let walk_res =
+                        collect_files_with_walk(repo_root, targets, &exclude_set, &dir_prune_set);
+                    (walk_res, snap_handle.join().ok().flatten())
+                });
+                let walk = walk_res?;
+                let validated_snap = preloaded_snap.and_then(|(bytes, header)| {
+                    validate_preloaded_snapshot(bytes, header, repo_root, &walk.files)
+                });
 
                 if let Some(snap) = validated_snap {
                     if !need_git_diff {
@@ -1235,14 +1240,31 @@ fn build_git_status_for_snapshot(
     )
 }
 
+fn preload_workspace_snapshot(
+    cache: &FlatCache,
+    snap_key: &str,
+) -> Option<(Vec<u8>, WorkspaceSnapshotHeader)> {
+    let bytes = cache.read_snapshot_bytes(snap_key)?;
+    let header = decode_workspace_snapshot_header(&bytes)?;
+    Some((bytes, header))
+}
+
 fn validate_workspace_snapshot(
     cache: &FlatCache,
     snap_key: &str,
     repo_root: &Path,
     candidate_files: &[CandidateFile],
 ) -> Option<ValidatedSnapshot> {
-    let bytes = cache.read_snapshot_bytes(snap_key)?;
-    let header = decode_workspace_snapshot_header(&bytes)?;
+    let (bytes, header) = preload_workspace_snapshot(cache, snap_key)?;
+    validate_preloaded_snapshot(bytes, header, repo_root, candidate_files)
+}
+
+fn validate_preloaded_snapshot(
+    bytes: Vec<u8>,
+    header: WorkspaceSnapshotHeader,
+    repo_root: &Path,
+    candidate_files: &[CandidateFile],
+) -> Option<ValidatedSnapshot> {
     if header.file_manifest.len() != candidate_files.len() {
         return None;
     }
