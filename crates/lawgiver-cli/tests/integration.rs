@@ -22,7 +22,7 @@ fn parse_json(raw: &str) -> Value {
 
 #[test]
 fn matrix_v5_rejects_long_and_multi_char_flags_and_routes_help_to_stderr() {
-    let (code, out, _) = run_cli(&["enforce", "--pack", "soda"]);
+    let (code, out, _) = run_cli(&["enforce", "--pack", "app"]);
     assert_eq!(code, 2);
     let json = parse_json(&out);
     assert_eq!(json["ok"], false);
@@ -32,7 +32,7 @@ fn matrix_v5_rejects_long_and_multi_char_flags_and_routes_help_to_stderr() {
         .unwrap()
         .contains("Matrix v5"));
 
-    let (code2, out2, _) = run_cli(&["enforce", "-pack", "soda"]);
+    let (code2, out2, _) = run_cli(&["enforce", "-pack", "app"]);
     assert_eq!(code2, 2);
     assert_eq!(parse_json(&out2)["error"]["code"], "invalid_args");
 
@@ -1085,7 +1085,7 @@ fn all_example_pillar_laws_pass_toml_tests() {
     let json = parse_json(&out);
     assert_eq!(json["ok"], true);
     assert_eq!(json["command"], "test");
-    assert_eq!(json["data"]["summary"]["suitesRun"], 14);
+    assert_eq!(json["data"]["summary"]["suitesRun"], 15);
     assert_eq!(json["data"]["summary"]["lawsUntested"], 0);
     assert_eq!(json["data"]["summary"]["casesFailed"], 0);
     assert_eq!(json["data"]["summary"]["precision"], 1.0);

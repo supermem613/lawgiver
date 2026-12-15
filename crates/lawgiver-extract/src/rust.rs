@@ -1,13 +1,18 @@
+mod comments;
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 
 use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{
     RawFact, RawValue, RelationDomain, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE,
     REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
-    REL_IMPORT_SYMBOL, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL,
-    REL_RUST_CALL_ARG, REL_RUST_CONST, REL_RUST_DEF, REL_RUST_GLOB_EXPORT, REL_RUST_MACRO_CALL,
-    REL_RUST_METHOD_CHAIN, REL_RUST_MOD, REL_RUST_STRUCT_DEF, REL_RUST_UNIT_RETURN,
-    REL_RUST_UNSAFE, REL_STRING_LIT, REL_SUPPRESSION, REL_TEST_FN,
+    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
+    REL_METHOD_CALL, REL_RUST_CALL_ARG, REL_RUST_CONST, REL_RUST_DEF, REL_RUST_GLOB_EXPORT,
+    REL_RUST_MACRO_CALL, REL_RUST_METHOD_CHAIN, REL_RUST_MOD, REL_RUST_PATH_REF,
+    REL_RUST_STRUCT_DEF, REL_RUST_UNIT_RETURN, REL_RUST_UNSAFE, REL_STRING_LIT, REL_SUPPRESSION,
+    REL_TEST_FN,
 };
 use lawgiver_core::CoreError;
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -32,6 +37,7 @@ impl RustExtractor {
                 REL_CALL_EDGE.into(),
                 REL_IMPORT.into(),
                 REL_IMPORT_SYMBOL.into(),
+                REL_IMPORT_TYPE.into(),
                 REL_EXPORT.into(),
                 REL_FN_META.into(),
                 REL_LOOP_STMT.into(),
@@ -53,6 +59,7 @@ impl RustExtractor {
                 REL_RUST_MOD.into(),
                 REL_RUST_CALL_ARG.into(),
                 REL_RUST_METHOD_CHAIN.into(),
+                REL_RUST_PATH_REF.into(),
             ],
         }
     }
@@ -70,7 +77,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "4"
+        "9"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -101,7 +108,7 @@ impl Extractor for RustExtractor {
             vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
         ));
 
-        extract_line_comments(input.rel_path, input.source, &mut facts);
+        comments::extract_rust_comments(input.rel_path, input.source, &mut facts);
 
         let Ok(syntax) = syn::parse_file(input.source) else {
             return Ok(facts);
@@ -115,11 +122,16 @@ impl Extractor for RustExtractor {
             current_fn: None,
             loop_depth: 0,
             use_aliases: HashMap::new(),
+            cfg_guards: Vec::new(),
+            borrowed_depth: 0,
+            in_fn_param: false,
+            inline_mod_depth: 0,
         };
 
         for attr in &syntax.attrs {
             visitor.record_attr(attr, None);
         }
+        let _file_cfg = visitor.push_cfg_guards(&syntax.attrs);
         visitor.visit_file(&syntax);
 
         Ok(facts)
@@ -133,6 +145,10 @@ struct RustVisitor<'a> {
     current_fn: Option<String>,
     loop_depth: i64,
     use_aliases: HashMap<String, String>,
+    cfg_guards: Vec<String>,
+    borrowed_depth: usize,
+    in_fn_param: bool,
+    inline_mod_depth: usize,
 }
 
 impl<'a> RustVisitor<'a> {
@@ -180,17 +196,70 @@ impl<'a> RustVisitor<'a> {
     }
 
     fn resolve_path(&self, path: &syn::Path) -> String {
+        self.resolve_path_with_flag(path).0
+    }
+
+    fn resolve_path_with_flag(&self, path: &syn::Path) -> (String, bool) {
         let raw = path_to_string(path);
         let segments: Vec<&str> = raw.split("::").collect();
         if let Some((first, rest)) = segments.split_first() {
             if let Some(expanded) = self.use_aliases.get(*first) {
-                if rest.is_empty() {
-                    return expanded.clone();
-                }
-                return format!("{expanded}::{}", rest.join("::"));
+                let full = if rest.is_empty() {
+                    expanded.clone()
+                } else {
+                    format!("{expanded}::{}", rest.join("::"))
+                };
+                return (full, true);
             }
         }
-        raw
+        (raw, false)
+    }
+
+    fn push_cfg_guards(&mut self, attrs: &[syn::Attribute]) -> usize {
+        let saved = self.cfg_guards.len();
+        for attr in attrs {
+            if attr.path().is_ident("cfg") {
+                if let syn::Meta::List(list) = &attr.meta {
+                    collect_cfg_tokens(list.tokens.clone(), &mut self.cfg_guards);
+                }
+            }
+        }
+        saved
+    }
+
+    fn cfg_guard_string(&self) -> String {
+        self.cfg_guards.join(",")
+    }
+
+    fn push_path_ref(&mut self, span: Span, path: &str, context: &str, is_borrowed: bool) {
+        let (line, col) = Self::line_col(span);
+        let cfg = self.cfg_guard_string();
+        self.facts.push(RawFact::new(
+            REL_RUST_PATH_REF,
+            vec![
+                RawValue::str(self.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::str(path),
+                RawValue::str(context),
+                RawValue::bool(is_borrowed),
+                RawValue::str(cfg),
+            ],
+        ));
+    }
+
+    fn emit_import(&mut self, raw_target: &str) {
+        let adjusted = adjust_inline_mod_super(raw_target, self.inline_mod_depth);
+        self.facts.push(RawFact::new(
+            REL_IMPORT,
+            vec![RawValue::str(self.rel_path), RawValue::str(&adjusted)],
+        ));
+        if self.in_test && !is_test_path(self.rel_path) {
+            self.facts.push(RawFact::new(
+                REL_IMPORT_TYPE,
+                vec![RawValue::str(self.rel_path), RawValue::str(&adjusted)],
+            ));
+        }
     }
 
     fn span_lines(span: Span) -> i64 {
@@ -416,10 +485,8 @@ impl<'a> RustVisitor<'a> {
                 full.push(ident.clone());
                 let joined = full.join("::");
                 self.use_aliases.insert(ident.clone(), joined.clone());
-                self.facts.push(RawFact::new(
-                    REL_IMPORT,
-                    vec![RawValue::str(self.rel_path), RawValue::str(&joined)],
-                ));
+                self.emit_import(&joined);
+                self.push_path_ref(n.span(), &joined, "use", false);
                 self.facts.push(RawFact::new(
                     REL_IMPORT_SYMBOL,
                     vec![
@@ -444,10 +511,8 @@ impl<'a> RustVisitor<'a> {
                 full.push(ident.clone());
                 let joined = full.join("::");
                 self.use_aliases.insert(rename.clone(), joined.clone());
-                self.facts.push(RawFact::new(
-                    REL_IMPORT,
-                    vec![RawValue::str(self.rel_path), RawValue::str(&joined)],
-                ));
+                self.emit_import(&joined);
+                self.push_path_ref(r.span(), &joined, "use", false);
                 self.facts.push(RawFact::new(
                     REL_IMPORT_SYMBOL,
                     vec![
@@ -464,13 +529,11 @@ impl<'a> RustVisitor<'a> {
                     self.push_export(span, &rename, "reexport");
                 }
             }
-            syn::UseTree::Glob(_) => {
+            syn::UseTree::Glob(glob) => {
                 let spec = prefix.join("::");
                 let target = format!("{spec}::*");
-                self.facts.push(RawFact::new(
-                    REL_IMPORT,
-                    vec![RawValue::str(self.rel_path), RawValue::str(&target)],
-                ));
+                self.emit_import(&target);
+                self.push_path_ref(glob.span(), &target, "use", false);
                 self.facts.push(RawFact::new(
                     REL_IMPORT_SYMBOL,
                     vec![
@@ -583,6 +646,15 @@ impl<'a> RustVisitor<'a> {
             }
         }
 
+        let prev_in_param = self.in_fn_param;
+        self.in_fn_param = true;
+        for arg in &sig.inputs {
+            visit::visit_fn_arg(self, arg);
+        }
+        self.in_fn_param = false;
+        visit::visit_return_type(self, &sig.output);
+        self.in_fn_param = prev_in_param;
+
         let prev_in_test = self.in_test;
         let prev_fn = self.current_fn.replace(name);
         if is_test_fn || has_cfg_test(attrs) {
@@ -597,15 +669,19 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_pub = matches!(node.vis, syn::Visibility::Public(_));
         self.collect_use_tree(&node.tree, &mut Vec::new(), is_pub, node.span());
         visit::visit_item_use(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
+        let is_inline = node.content.is_some();
         let is_test_mod = self.in_test || has_cfg_test(&node.attrs) || node.ident == "tests";
         let (line, col) = Self::line_col(node.span());
         self.facts.push(RawFact::new(
@@ -615,22 +691,40 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                 RawValue::int(line),
                 RawValue::int(col),
                 RawValue::str(node.ident.to_string()),
-                RawValue::bool(node.content.is_some()),
+                RawValue::bool(is_inline),
                 RawValue::bool(is_test_mod),
             ],
         ));
         let prev = self.in_test;
+        let saved_aliases = is_inline.then(|| self.use_aliases.clone());
         if is_test_mod {
             self.in_test = true;
         }
+        if is_inline {
+            self.inline_mod_depth += 1;
+        }
         visit::visit_item_mod(self, node);
+        if is_inline {
+            self.inline_mod_depth -= 1;
+        }
+        if let Some(aliases) = saved_aliases {
+            self.use_aliases = aliases;
+        }
         self.in_test = prev;
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        let saved_aliases = self.use_aliases.clone();
+        visit::visit_block(self, node);
+        self.use_aliases = saved_aliases;
     }
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(node.span());
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
@@ -648,12 +742,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             self.push_export(node.span(), &name, "type");
         }
         visit::visit_item_struct(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
         self.push_rust_def(node.span(), &name, "enum", &node.vis, in_test);
@@ -661,12 +757,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             self.push_export(node.span(), &name, "type");
         }
         visit::visit_item_enum(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
         self.push_rust_def(node.span(), &name, "type", &node.vis, in_test);
@@ -674,12 +772,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             self.push_export(node.span(), &name, "type");
         }
         visit::visit_item_type(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(node.span());
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
@@ -699,12 +799,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             self.push_export(node.span(), &name, "const");
         }
         visit::visit_item_const(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(node.span());
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
@@ -724,12 +826,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             self.push_export(node.span(), &name, "const");
         }
         visit::visit_item_static(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(node.span());
         self.facts.push(RawFact::new(
             REL_RUST_CONST,
@@ -743,12 +847,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             ],
         ));
         visit::visit_impl_item_const(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         if node.unsafety.is_some() {
             let (line, col) = Self::line_col(node.span());
             self.facts.push(RawFact::new(
@@ -767,12 +873,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
         }
         visit::visit_item_impl(self, node);
         self.in_test = prev;
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
         if node.unsafety.is_some() {
@@ -792,9 +900,11 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             self.push_export(node.span(), &name, "type");
         }
         visit::visit_item_trait(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_exported = matches!(node.vis, syn::Visibility::Public(_));
         let body_lines = Self::span_lines(node.block.span());
         let fn_in_test = self.in_test || has_test_attr(&node.attrs) || has_cfg_test(&node.attrs);
@@ -812,12 +922,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             is_exported,
             body_lines,
         );
-        visit::visit_block(self, &node.block);
+        self.visit_block(&node.block);
         self.in_test = prev_in_test;
         self.current_fn = prev_fn;
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_exported = matches!(node.vis, syn::Visibility::Public(_));
         let body_lines = Self::span_lines(node.block.span());
         let fn_in_test = self.in_test || has_test_attr(&node.attrs) || has_cfg_test(&node.attrs);
@@ -835,9 +947,98 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
             is_exported,
             body_lines,
         );
-        visit::visit_block(self, &node.block);
+        self.visit_block(&node.block);
         self.in_test = prev_in_test;
         self.current_fn = prev_fn;
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
+        let body_lines = node
+            .default
+            .as_ref()
+            .map(|b| Self::span_lines(b.span()))
+            .unwrap_or(1);
+        let (prev_in_test, prev_fn) = self.record_fn_signature(
+            &node.sig,
+            &node.attrs,
+            node.sig.span(),
+            false,
+            body_lines,
+        );
+        if let Some(block) = &node.default {
+            self.visit_block(block);
+        }
+        self.in_test = prev_in_test;
+        self.current_fn = prev_fn;
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_type_reference(&mut self, node: &'ast syn::TypeReference) {
+        self.borrowed_depth += 1;
+        visit::visit_type_reference(self, node);
+        self.borrowed_depth -= 1;
+    }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        let (resolved, _) = self.resolve_path_with_flag(&node.path);
+        let context = if self.in_fn_param { "fn_param" } else { "type" };
+        self.push_path_ref(node.path.span(), &resolved, context, self.borrowed_depth > 0);
+        visit::visit_type_path(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        let raw = path_to_string(&node.path);
+        let (resolved, was_expanded) = self.resolve_path_with_flag(&node.path);
+        if raw.contains("::") || was_expanded {
+            self.push_path_ref(node.path.span(), &resolved, "expr_path", false);
+        }
+        visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        let saved_cfg = expr_attrs(node)
+            .map(|attrs| self.push_cfg_guards(attrs))
+            .unwrap_or(self.cfg_guards.len());
+        visit::visit_expr(self, node);
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
+        visit::visit_stmt_macro(self, node);
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
+        visit::visit_field_value(self, node);
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_variant(&mut self, node: &'ast syn::Variant) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
+        visit::visit_variant(self, node);
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_field(&mut self, node: &'ast syn::Field) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
+        visit::visit_field(self, node);
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
+        visit::visit_local(self, node);
+        self.cfg_guards.truncate(saved_cfg);
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        let saved_cfg = self.push_cfg_guards(&node.attrs);
+        visit::visit_arm(self, node);
+        self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
@@ -1107,7 +1308,23 @@ fn quote_attr_tokens(attr: &syn::Attribute) -> String {
     match &attr.meta {
         syn::Meta::Path(_) => String::new(),
         syn::Meta::List(list) => list.tokens.to_string(),
-        syn::Meta::NameValue(nv) => format!("= {:?}", nv.path.get_ident()),
+        syn::Meta::NameValue(nv) => match &nv.value {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) => s.value(),
+            other => {
+                let mut buf = String::new();
+                if let syn::Expr::Lit(syn::ExprLit { lit, .. }) = other {
+                    match lit {
+                        syn::Lit::Bool(b) => buf.push_str(if b.value { "true" } else { "false" }),
+                        syn::Lit::Int(i) => buf.push_str(i.base10_digits()),
+                        _ => {}
+                    }
+                }
+                buf
+            }
+        },
     }
 }
 
@@ -1153,223 +1370,126 @@ fn receiver_hint(expr: &syn::Expr) -> String {
     }
 }
 
-fn extract_line_comments(rel_path: &str, source: &str, facts: &mut Vec<RawFact>) {
-    for (idx, line) in source.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") {
-            let col = line.len() - trimmed.len() + 1;
-            facts.push(RawFact::new(
-                REL_COMMENT,
-                vec![
-                    RawValue::str(rel_path),
-                    RawValue::int((idx + 1) as i64),
-                    RawValue::int(col as i64),
-                    RawValue::str(trimmed),
-                ],
-            ));
+/// Adjusts leading `super::` segments for `use` statements inside inline `mod foo { ... }`
+/// blocks so `mod tests { use super::*; }` resolves to the current file (`self::*`) rather than
+/// falsely pointing at the parent module directory.
+fn adjust_inline_mod_super(spec: &str, inline_mod_depth: usize) -> String {
+    if inline_mod_depth == 0 || !spec.starts_with("super::") {
+        return spec.to_owned();
+    }
+    let segs: Vec<&str> = spec.split("::").collect();
+    let leading_supers = segs.iter().take_while(|&&s| s == "super").count();
+    if leading_supers <= inline_mod_depth {
+        let rest = &segs[leading_supers..];
+        if rest.is_empty() {
+            "self".to_owned()
+        } else {
+            format!("self::{}", rest.join("::"))
         }
+    } else {
+        segs[inline_mod_depth..].join("::")
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn extracts_suppressions_unsafe_calls_and_macros() {
-        let ext = RustExtractor::new();
-        let src = r#"
-use std::process::Command;
-
-const SAMPLE_WORDS: &[&str] = &["alpha", "beta"];
-
-#[allow(dead_code)]
-fn run() -> () {
-    println!("hi");
-    let _ = Command::new("echo");
-    unsafe { }
-}
-
-#[test]
-#[ignore]
-fn skipped_test() {
-    std::thread::sleep(std::time::Duration::from_millis(5));
-}
-"#;
-        let facts = ext
-            .extract(&ExtractInput {
-                rel_path: "src/lib.rs",
-                abs_path: Path::new("src/lib.rs"),
-                source: src,
-                content_hash: "h",
-            })
-            .expect("extract");
-
-        let has_rel = |rel: &str| facts.iter().any(|f| f.relation == rel);
-        assert!(has_rel(REL_SUPPRESSION));
-        assert!(has_rel(REL_IGNORED_TEST));
-        assert!(has_rel(REL_RUST_UNSAFE));
-        assert!(has_rel(REL_RUST_UNIT_RETURN));
-        assert!(has_rel(REL_RUST_MACRO_CALL));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_CONST
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(5)),
-                    (
-                        Some(RawValue::Str(name)),
-                        Some(RawValue::Str(ty)),
-                        Some(RawValue::Bool(false)),
-                    ) if name == "SAMPLE_WORDS" && ty == "&[&str]"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_CALL
-                && matches!(f.args.get(3), Some(RawValue::Str(s)) if s == "std::process::Command::new")
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_DEF
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
-                    (
-                        Some(RawValue::Str(name)),
-                        Some(RawValue::Str(kind)),
-                        Some(RawValue::Str(vis)),
-                        Some(RawValue::Bool(false)),
-                    ) if name == "run" && kind == "fn" && vis == "private"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_DEF
-                && matches!(
-                    (f.args.get(3), f.args.get(6)),
-                    (Some(RawValue::Str(name)), Some(RawValue::Bool(true))) if name == "skipped_test"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_CALL_ARG
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6), f.args.get(7)),
-                    (
-                        Some(RawValue::Str(callee)),
-                        Some(RawValue::Int(0)),
-                        Some(RawValue::Str(kind)),
-                        Some(RawValue::Str(text)),
-                        Some(RawValue::Bool(false)),
-                    ) if callee == "std::process::Command::new" && kind == "string" && text == "echo"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_STRING_LIT
-                && matches!(f.args.get(3), Some(RawValue::Str(s)) if s == "hi")
-        }));
-    }
-
-    #[test]
-    fn extracts_rust_mod_method_chains_and_visibility() {
-        let ext = RustExtractor::new();
-        let src = r#"
-use std::process::Command;
-
-mod external_owner;
-
-pub(crate) struct Engine;
-
-impl Engine {
-    pub fn run_git(&self) {
-        let _ = Command::new("git").arg("commit").arg("--no-verify").output();
-        let _ = format!("forbidden {}", "git push");
+/// Returns the outer attributes attached to any `syn::Expr` variant that supports attributes.
+fn expr_attrs(expr: &syn::Expr) -> Option<&[syn::Attribute]> {
+    match expr {
+        syn::Expr::Array(e) => Some(&e.attrs),
+        syn::Expr::Assign(e) => Some(&e.attrs),
+        syn::Expr::Async(e) => Some(&e.attrs),
+        syn::Expr::Await(e) => Some(&e.attrs),
+        syn::Expr::Binary(e) => Some(&e.attrs),
+        syn::Expr::Block(e) => Some(&e.attrs),
+        syn::Expr::Break(e) => Some(&e.attrs),
+        syn::Expr::Call(e) => Some(&e.attrs),
+        syn::Expr::Cast(e) => Some(&e.attrs),
+        syn::Expr::Closure(e) => Some(&e.attrs),
+        syn::Expr::Const(e) => Some(&e.attrs),
+        syn::Expr::Continue(e) => Some(&e.attrs),
+        syn::Expr::Field(e) => Some(&e.attrs),
+        syn::Expr::ForLoop(e) => Some(&e.attrs),
+        syn::Expr::Group(e) => Some(&e.attrs),
+        syn::Expr::If(e) => Some(&e.attrs),
+        syn::Expr::Index(e) => Some(&e.attrs),
+        syn::Expr::Let(e) => Some(&e.attrs),
+        syn::Expr::Lit(e) => Some(&e.attrs),
+        syn::Expr::Loop(e) => Some(&e.attrs),
+        syn::Expr::Macro(e) => Some(&e.attrs),
+        syn::Expr::Match(e) => Some(&e.attrs),
+        syn::Expr::MethodCall(e) => Some(&e.attrs),
+        syn::Expr::Paren(e) => Some(&e.attrs),
+        syn::Expr::Path(e) => Some(&e.attrs),
+        syn::Expr::Range(e) => Some(&e.attrs),
+        syn::Expr::Reference(e) => Some(&e.attrs),
+        syn::Expr::Repeat(e) => Some(&e.attrs),
+        syn::Expr::Return(e) => Some(&e.attrs),
+        syn::Expr::Struct(e) => Some(&e.attrs),
+        syn::Expr::Try(e) => Some(&e.attrs),
+        syn::Expr::TryBlock(e) => Some(&e.attrs),
+        syn::Expr::Tuple(e) => Some(&e.attrs),
+        syn::Expr::Unary(e) => Some(&e.attrs),
+        syn::Expr::Unsafe(e) => Some(&e.attrs),
+        syn::Expr::While(e) => Some(&e.attrs),
+        syn::Expr::Yield(e) => Some(&e.attrs),
+        _ => None,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    pub fn helper_in_test() {}
-}
-"#;
-        let facts = ext
-            .extract(&ExtractInput {
-                rel_path: "src/engine.rs",
-                abs_path: Path::new("src/engine.rs"),
-                source: src,
-                content_hash: "h2",
-            })
-            .expect("extract");
-
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_MOD
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(5)),
-                    (
-                        Some(RawValue::Str(name)),
-                        Some(RawValue::Bool(false)),
-                        Some(RawValue::Bool(false)),
-                    ) if name == "external_owner"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_MOD
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(5)),
-                    (
-                        Some(RawValue::Str(name)),
-                        Some(RawValue::Bool(true)),
-                        Some(RawValue::Bool(true)),
-                    ) if name == "tests"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_DEF
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
-                    (
-                        Some(RawValue::Str(name)),
-                        Some(RawValue::Str(kind)),
-                        Some(RawValue::Str(vis)),
-                        Some(RawValue::Bool(false)),
-                    ) if name == "Engine" && kind == "struct" && vis == "pub(crate)"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_DEF
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(6)),
-                    (
-                        Some(RawValue::Str(name)),
-                        Some(RawValue::Str(kind)),
-                        Some(RawValue::Bool(true)),
-                    ) if name == "helper_in_test" && kind == "fn"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_METHOD_CHAIN
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
-                    (
-                        Some(RawValue::Str(root)),
-                        Some(RawValue::Str(method)),
-                        Some(RawValue::Str(chain)),
-                        Some(RawValue::Bool(false)),
-                    ) if root == "std::process::Command::new"
-                        && method == "output"
-                        && chain == "std::process::Command::new.arg.arg.output"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_RUST_CALL_ARG
-                && matches!(
-                    (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
-                    (
-                        Some(RawValue::Str(callee)),
-                        Some(RawValue::Int(0)),
-                        Some(RawValue::Str(kind)),
-                        Some(RawValue::Str(arg)),
-                    ) if callee == "arg" && kind == "string" && arg == "--no-verify"
-                )
-        }));
-        assert!(facts.iter().any(|f| {
-            f.relation == REL_STRING_LIT
-                && matches!(f.args.get(3), Some(RawValue::Str(s)) if s == "git push")
-        }));
+/// Parses a `#[cfg(...)]` token stream into normalized predicate tokens.
+/// `all(a, b)` flattens into `a` and `b`; `not(a)` wraps as `not(a)`; `any(a, b)` preserves
+/// disjunction as `any(a|b)` so disjunctive guards never impersonate unconditional guards.
+fn collect_cfg_tokens(tokens: TokenStream, out: &mut Vec<String>) {
+    let items: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut idx = 0usize;
+    while idx < items.len() {
+        match &items[idx] {
+            TokenTree::Punct(p) if p.as_char() == ',' => {
+                idx += 1;
+            }
+            TokenTree::Ident(id) => {
+                let name = id.to_string();
+                if idx + 1 < items.len() {
+                    if let TokenTree::Group(group) = &items[idx + 1] {
+                        if name == "all" {
+                            collect_cfg_tokens(group.stream(), out);
+                        } else if name == "not" {
+                            let mut inner = Vec::new();
+                            collect_cfg_tokens(group.stream(), &mut inner);
+                            if !inner.is_empty() {
+                                out.push(format!("not({})", inner.join(",")));
+                            }
+                        } else if name == "any" {
+                            let mut inner = Vec::new();
+                            collect_cfg_tokens(group.stream(), &mut inner);
+                            if !inner.is_empty() {
+                                out.push(format!("any({})", inner.join("|")));
+                            }
+                        } else {
+                            out.push(format!("{name}({})", group.stream()));
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                }
+                if idx + 2 < items.len() {
+                    if let TokenTree::Punct(p) = &items[idx + 1] {
+                        if p.as_char() == '=' {
+                            let val = items[idx + 2]
+                                .to_string()
+                                .trim_matches('"')
+                                .to_owned();
+                            out.push(format!("{name}={val}"));
+                            idx += 3;
+                            continue;
+                        }
+                    }
+                }
+                out.push(name);
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
     }
 }

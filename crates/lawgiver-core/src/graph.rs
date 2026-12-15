@@ -1,14 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::facts::{
-    FactDatabase, FactValue, REL_FILE, REL_IMPORT, REL_IMPORT_CYCLE, REL_REPO_FILE, REL_SCC,
+    FactDatabase, FactValue, REL_DIR_ENTRY_COUNT, REL_FILE, REL_IMPORT, REL_IMPORT_CYCLE,
+    REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
 };
 
+/// A workspace path-alias rule (for example from `tsconfig.json` `compilerOptions.paths`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathAliasRule {
+    pub pattern: String,
+    pub targets: Vec<String>,
+}
+
 /// Computes Tarjan strongly connected components over directed `import(File, Target)`
-/// facts and populates `scc(Node, ComponentId)` and `import_cycle(Node, Peer)` facts.
+/// facts and populates `import_resolved(FromFile, TargetFile)`, `scc(Node, ComponentId)`,
+/// and `import_cycle(Node, Peer)` facts.
 /// Relative import specifiers (such as `./b`, `../shared/util`, or local headers) are
 /// resolved against known repository files when present so cross-file cycles connect.
 pub fn compute_import_sccs(db: &mut FactDatabase) {
+    compute_import_sccs_with_aliases(db, &[]);
+}
+
+/// Like [`compute_import_sccs`], additionally resolving path-alias rules (such as `@/*` -> `./src/*`).
+pub fn compute_import_sccs_with_aliases(db: &mut FactDatabase, aliases: &[PathAliasRule]) {
     let mut known_files: BTreeSet<String> = BTreeSet::new();
     for rel in [REL_FILE, REL_REPO_FILE] {
         if let Some(tuples) = db.relation(rel) {
@@ -19,6 +33,8 @@ pub fn compute_import_sccs(db: &mut FactDatabase) {
             }
         }
     }
+
+    let sorted_aliases = sort_alias_rules(aliases);
 
     let raw_edges: Vec<(FactValue, FactValue, Option<String>)> = db
         .relation(REL_IMPORT)
@@ -33,7 +49,7 @@ pub fn compute_import_sccs(db: &mut FactDatabase) {
                         (FactValue::Sym(from_id), FactValue::Sym(to_id)) => {
                             let from_s = db.interner.resolve(from_id);
                             let to_s = db.interner.resolve(to_id);
-                            resolve_import_target(from_s, to_s, &known_files)
+                            resolve_import_target(from_s, to_s, &known_files, &sorted_aliases)
                         }
                         _ => None,
                     };
@@ -43,17 +59,42 @@ pub fn compute_import_sccs(db: &mut FactDatabase) {
         })
         .unwrap_or_default();
 
+    let type_only_edges: BTreeSet<(FactValue, FactValue)> = db
+        .relation(REL_IMPORT_TYPE)
+        .map(|tuples| {
+            tuples
+                .iter()
+                .filter(|t| t.len() >= 2)
+                .map(|t| (t[0], t[1]))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut adj: BTreeMap<FactValue, BTreeSet<FactValue>> = BTreeMap::new();
     let mut nodes: BTreeSet<FactValue> = BTreeSet::new();
+    let mut resolved_facts: Vec<Vec<FactValue>> = Vec::new();
 
     for (from, to, resolved) in raw_edges {
-        let target = match resolved {
-            Some(path) => FactValue::Sym(db.interner.intern(&path)),
-            None => to,
+        let is_type_only = type_only_edges.contains(&(from, to));
+        let (target, resolved_path) = match resolved {
+            Some(path) => {
+                let target_sym = FactValue::Sym(db.interner.intern(&path));
+                resolved_facts.push(vec![from, target_sym]);
+                (target_sym, Some(path))
+            }
+            None => (to, None),
         };
-        nodes.insert(from);
-        nodes.insert(target);
-        adj.entry(from).or_default().insert(target);
+        let is_rust_parent_child = match (from, resolved_path.as_deref()) {
+            (FactValue::Sym(from_id), Some(to_path)) => {
+                is_rust_module_ancestor_edge(db.interner.resolve(from_id), to_path)
+            }
+            _ => false,
+        };
+        if !is_type_only && !is_rust_parent_child {
+            nodes.insert(from);
+            nodes.insert(target);
+            adj.entry(from).or_default().insert(target);
+        }
     }
 
     let mut state = TarjanState {
@@ -98,11 +139,113 @@ pub fn compute_import_sccs(db: &mut FactDatabase) {
         }
     }
 
+    for tuple in resolved_facts {
+        db.insert_tuple(REL_IMPORT_RESOLVED, tuple);
+    }
     for tuple in scc_facts {
         db.insert_tuple(REL_SCC, tuple);
     }
     for tuple in cycle_facts {
         db.insert_tuple(REL_IMPORT_CYCLE, tuple);
+    }
+}
+
+/// Returns true when `a` and `b` are Rust files in an enclosing parent-module / descendant-module
+/// relationship (`mod.rs`, `lib.rs`, or `main.rs` and a file under its directory). Rust submodules
+/// commonly import shared parent types via `super::` while the parent facade re-exports or calls
+/// children via `self::`; that parent-child facade is not a peer module cycle.
+fn is_rust_module_ancestor_edge(a: &str, b: &str) -> bool {
+    if !a.ends_with(".rs") || !b.ends_with(".rs") || a == b {
+        return false;
+    }
+    rust_root_dir(a).is_some_and(|dir| is_strict_descendant(b, dir))
+        || rust_root_dir(b).is_some_and(|dir| is_strict_descendant(a, dir))
+}
+
+fn rust_root_dir(path: &str) -> Option<&str> {
+    let normalized = path.trim_start_matches("./");
+    let (dir, file) = match normalized.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => ("", normalized),
+    };
+    matches!(file, "mod.rs" | "lib.rs" | "main.rs").then_some(dir)
+}
+
+fn is_strict_descendant(path: &str, dir: &str) -> bool {
+    let normalized = path.trim_start_matches("./");
+    if dir.is_empty() {
+        return true;
+    }
+    normalized
+        .strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[derive(Default)]
+struct DirMembers {
+    files: BTreeSet<String>,
+    subdirs: BTreeSet<String>,
+}
+
+/// Computes neutral `dir_entry_count(Dir, Lang, DirectFiles, DirectSubdirs, TotalEntries)` facts
+/// from `(rel_path, lang)` workspace file pairs in linear time over path depth.
+pub fn compute_dir_entry_counts(db: &mut FactDatabase, files: &[(&str, &str)]) {
+    let mut dirs: BTreeMap<(String, &str), DirMembers> = BTreeMap::new();
+
+    for &(rel_path, lang) in files {
+        let normalized = rel_path.trim_start_matches("./");
+        if normalized.is_empty() {
+            continue;
+        }
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            continue;
+        }
+        let file_name = segments[segments.len() - 1];
+        let parent_dir = if segments.len() == 1 {
+            ".".to_owned()
+        } else {
+            segments[..segments.len() - 1].join("/")
+        };
+        dirs.entry((parent_dir, lang))
+            .or_default()
+            .files
+            .insert(file_name.to_owned());
+
+        // Propagate non-empty immediate subdirectory membership up every ancestor directory.
+        for depth in 0..segments.len().saturating_sub(1) {
+            let ancestor = if depth == 0 {
+                ".".to_owned()
+            } else {
+                segments[..depth].join("/")
+            };
+            let child_dir = segments[depth];
+            dirs.entry((ancestor, lang))
+                .or_default()
+                .subdirs
+                .insert(child_dir.to_owned());
+        }
+    }
+
+    let tuples: Vec<Vec<FactValue>> = dirs
+        .into_iter()
+        .map(|((dir, lang), members)| {
+            let df = members.files.len() as i64;
+            let ds = members.subdirs.len() as i64;
+            let dir_sym = FactValue::Sym(db.interner.intern(&dir));
+            let lang_sym = FactValue::Sym(db.interner.intern(lang));
+            vec![
+                dir_sym,
+                lang_sym,
+                FactValue::Int(df),
+                FactValue::Int(ds),
+                FactValue::Int(df + ds),
+            ]
+        })
+        .collect();
+
+    for tuple in tuples {
+        db.insert_tuple(REL_DIR_ENTRY_COUNT, tuple);
     }
 }
 
@@ -154,12 +297,72 @@ fn strongconnect(
     }
 }
 
+fn sort_alias_rules(aliases: &[PathAliasRule]) -> Vec<&PathAliasRule> {
+    let mut rules: Vec<&PathAliasRule> = aliases.iter().collect();
+    // Match TypeScript's tsconfig paths precedence: exact patterns before wildcard patterns,
+    // then longest non-wildcard prefix/suffix first.
+    rules.sort_by(|a, b| {
+        let a_wild = a.pattern.contains('*');
+        let b_wild = b.pattern.contains('*');
+        a_wild
+            .cmp(&b_wild)
+            .then_with(|| {
+                let a_lit = a.pattern.len().saturating_sub(usize::from(a_wild));
+                let b_lit = b.pattern.len().saturating_sub(usize::from(b_wild));
+                b_lit.cmp(&a_lit)
+            })
+            .then_with(|| a.pattern.cmp(&b.pattern))
+    });
+    rules
+}
+
+fn resolve_alias_target(
+    spec: &str,
+    known_files: &BTreeSet<String>,
+    aliases: &[&PathAliasRule],
+) -> Option<String> {
+    for rule in aliases {
+        if let Some((prefix, suffix)) = rule.pattern.split_once('*') {
+            // Only single-wildcard tsconfig patterns are valid; skip multi-star patterns.
+            if suffix.contains('*') {
+                continue;
+            }
+            if spec.starts_with(prefix)
+                && spec.ends_with(suffix)
+                && spec.len() >= prefix.len() + suffix.len()
+            {
+                let wildcard = &spec[prefix.len()..spec.len() - suffix.len()];
+                for target in &rule.targets {
+                    let substituted = if let Some((t_pre, t_suf)) = target.split_once('*') {
+                        format!("{t_pre}{wildcard}{t_suf}")
+                    } else {
+                        target.clone()
+                    };
+                    let normalized = normalize_rel_join("", &substituted);
+                    if let Some(hit) = match_known_file(&normalized, known_files) {
+                        return Some(hit);
+                    }
+                }
+            }
+        } else if spec == rule.pattern {
+            for target in &rule.targets {
+                let normalized = normalize_rel_join("", target);
+                if let Some(hit) = match_known_file(&normalized, known_files) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_import_target(
     from_file: &str,
     spec: &str,
     known_files: &BTreeSet<String>,
+    aliases: &[&PathAliasRule],
 ) -> Option<String> {
-    if known_files.is_empty() || known_files.contains(spec) {
+    if known_files.is_empty() {
         return None;
     }
     let clean_spec = spec
@@ -168,21 +371,143 @@ fn resolve_import_target(
     if clean_spec.is_empty() {
         return None;
     }
+    if known_files.contains(clean_spec) {
+        return Some(clean_spec.to_string());
+    }
 
     let base_dir = from_file.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-    let candidate = if clean_spec.starts_with("./") || clean_spec.starts_with("../") {
-        normalize_rel_join(base_dir, clean_spec)
-    } else if !base_dir.is_empty() {
+    if clean_spec.starts_with("./") || clean_spec.starts_with("../") {
+        let candidate = normalize_rel_join(base_dir, clean_spec);
+        return match_known_file(&candidate, known_files);
+    }
+
+    if let Some(hit) = resolve_alias_target(clean_spec, known_files, aliases) {
+        return Some(hit);
+    }
+
+    // In JS/TS, bare specifiers (e.g. `import ... from "sonner"`) refer to external
+    // packages unless matched by an explicit tsconfig path alias or baseUrl above.
+    // Only non-JS/TS languages (such as C/C++ `#include "foo.h"`) resolve bare names
+    // relative to the importing file's directory.
+    if is_js_ts_path(from_file) {
+        return None;
+    }
+
+    if is_rust_path(from_file) {
+        return resolve_rust_import_target(from_file, clean_spec, known_files);
+    }
+
+    if !base_dir.is_empty() {
         let sibling = normalize_rel_join(base_dir, clean_spec);
         if let Some(hit) = match_known_file(&sibling, known_files) {
             return Some(hit);
         }
-        clean_spec.to_string()
+    }
+
+    match_known_file(clean_spec, known_files)
+}
+
+fn is_rust_path(path: &str) -> bool {
+    path.ends_with(".rs")
+}
+
+/// Resolves intra-crate Rust `use` paths (`crate::...`, `super::...`, `self::...`, and
+/// crate-root relative module paths from `lib.rs` / `main.rs`) to known `.rs` module files.
+/// Walks prefixes from longest to shortest so symbol imports (e.g. `crate::ops::stream::Foo`)
+/// resolve cleanly to `src/ops/stream.rs` or `src/ops/stream/mod.rs`.
+fn resolve_rust_import_target(
+    from_file: &str,
+    spec: &str,
+    known_files: &BTreeSet<String>,
+) -> Option<String> {
+    let raw_segs: Vec<&str> = spec.split("::").filter(|s| !s.is_empty()).collect();
+    if raw_segs.is_empty() {
+        return None;
+    }
+
+    let (crate_root, rel_in_crate) = split_rust_crate_root(from_file);
+    let is_crate_root_file = rel_in_crate == "lib.rs" || rel_in_crate == "main.rs";
+    let mod_path: Vec<&str> = if is_crate_root_file {
+        Vec::new()
+    } else if let Some(dir) = rel_in_crate.strip_suffix("/mod.rs") {
+        dir.split('/').filter(|s| !s.is_empty()).collect()
     } else {
-        clean_spec.to_string()
+        rel_in_crate
+            .strip_suffix(".rs")
+            .unwrap_or(rel_in_crate)
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect()
     };
 
-    match_known_file(&candidate, known_files)
+    let mut base: Vec<&str>;
+    let mut idx = 0usize;
+    match raw_segs[0] {
+        "crate" => {
+            base = Vec::new();
+            idx = 1;
+        }
+        "self" => {
+            base = mod_path;
+            idx = 1;
+        }
+        "super" => {
+            base = mod_path;
+            while idx < raw_segs.len() && raw_segs[idx] == "super" {
+                base.pop()?;
+                idx += 1;
+            }
+        }
+        first if is_crate_root_file && !matches!(first, "std" | "core" | "alloc") => {
+            base = Vec::new();
+        }
+        _ => return None,
+    }
+
+    for &seg in &raw_segs[idx..] {
+        if seg == "*" || seg == "self" {
+            break;
+        }
+        base.push(seg);
+    }
+
+    for len in (1..=base.len()).rev() {
+        let mod_rel = base[..len].join("/");
+        let prefix = if crate_root.is_empty() {
+            mod_rel
+        } else {
+            format!("{crate_root}/{mod_rel}")
+        };
+        let file_cand = format!("{prefix}.rs");
+        if known_files.contains(&file_cand) {
+            return (file_cand != from_file).then_some(file_cand);
+        }
+        let mod_cand = format!("{prefix}/mod.rs");
+        if known_files.contains(&mod_cand) {
+            return (mod_cand != from_file).then_some(mod_cand);
+        }
+    }
+
+    None
+}
+
+fn split_rust_crate_root(path: &str) -> (&str, &str) {
+    if let Some(pos) = path.rfind("/src/") {
+        let root = &path[..pos + 4];
+        let rel = &path[pos + 5..];
+        return (root, rel);
+    }
+    if let Some(rel) = path.strip_prefix("src/") {
+        return ("src", rel);
+    }
+    ("", path)
+}
+
+fn is_js_ts_path(path: &str) -> bool {
+    matches!(
+        path.rsplit_once('.').map(|(_, ext)| ext),
+        Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
+    )
 }
 
 fn normalize_rel_join(base_dir: &str, rel: &str) -> String {
@@ -206,6 +531,22 @@ fn normalize_rel_join(base_dir: &str, rel: &str) -> String {
 fn match_known_file(candidate: &str, known_files: &BTreeSet<String>) -> Option<String> {
     if known_files.contains(candidate) {
         return Some(candidate.to_string());
+    }
+    // TypeScript ESM imports often use `.js`/`.jsx`/`.mjs`/`.cjs` specifiers targeting `.ts`/`.tsx`/`.mts`/`.cts`.
+    for (js_ext, ts_exts) in [
+        (".js", &[".ts", ".tsx"][..]),
+        (".jsx", &[".tsx", ".ts"][..]),
+        (".mjs", &[".mts"][..]),
+        (".cjs", &[".cts"][..]),
+    ] {
+        if let Some(stem) = candidate.strip_suffix(js_ext) {
+            for ts_ext in ts_exts {
+                let mapped = format!("{stem}{ts_ext}");
+                if known_files.contains(&mapped) {
+                    return Some(mapped);
+                }
+            }
+        }
     }
     const EXTS: &[&str] = &[
         ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".c", ".h", ".cpp",
@@ -279,5 +620,393 @@ mod tests {
 
         let cycles = db.relation(REL_IMPORT_CYCLE).expect("cycle facts");
         assert_eq!(cycles.len(), 2);
+    }
+
+    #[test]
+    fn resolves_tsconfig_aliases_and_emits_import_resolved() {
+        let mut db = FactDatabase::new();
+        for f in [
+            "src/app.ts",
+            "src/features/home.ts",
+            "common/types.ts",
+            "common/midgard-error.ts",
+        ] {
+            db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(f)]));
+        }
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("src/app.ts"),
+                RawValue::str("@/features/home"),
+            ],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("src/features/home.ts"),
+                RawValue::str("@common/types.js"),
+            ],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("src/app.ts"),
+                RawValue::str("@1js/midgard-error"),
+            ],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![RawValue::str("src/app.ts"), RawValue::str("react")],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("src/features/home.ts"),
+                RawValue::str("@/app"),
+            ],
+        ));
+
+        let aliases = vec![
+            PathAliasRule {
+                pattern: "@/*".into(),
+                targets: vec!["./src/*".into()],
+            },
+            PathAliasRule {
+                pattern: "@common/*".into(),
+                targets: vec!["./common/*".into()],
+            },
+            PathAliasRule {
+                pattern: "@1js/midgard-error".into(),
+                targets: vec!["./common/midgard-error.ts".into()],
+            },
+        ];
+
+        compute_import_sccs_with_aliases(&mut db, &aliases);
+
+        let resolved: BTreeSet<(String, String)> = db
+            .relation(REL_IMPORT_RESOLVED)
+            .expect("resolved import facts")
+            .iter()
+            .map(|t| {
+                let FactValue::Sym(from) = t[0] else {
+                    panic!("expected sym");
+                };
+                let FactValue::Sym(to) = t[1] else {
+                    panic!("expected sym");
+                };
+                (
+                    db.interner.resolve(from).to_string(),
+                    db.interner.resolve(to).to_string(),
+                )
+            })
+            .collect();
+
+        assert!(resolved.contains(&("src/app.ts".into(), "src/features/home.ts".into())));
+        assert!(resolved.contains(&("src/features/home.ts".into(), "common/types.ts".into())));
+        assert!(resolved.contains(&("src/app.ts".into(), "common/midgard-error.ts".into())));
+        assert!(resolved.contains(&("src/features/home.ts".into(), "src/app.ts".into())));
+        assert_eq!(resolved.len(), 4, "external package `react` must not appear in import_resolved");
+
+        let cycles = db.relation(REL_IMPORT_CYCLE).expect("cycle across alias");
+        assert_eq!(cycles.len(), 2);
+    }
+
+    #[test]
+    fn type_only_import_resolves_for_boundaries_but_breaks_runtime_cycle() {
+        let mut db = FactDatabase::new();
+        db.insert_raw(&RawFact::new(
+            REL_FILE,
+            vec![RawValue::str("src/a.ts"), RawValue::str("ts")],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_FILE,
+            vec![RawValue::str("src/b.ts"), RawValue::str("ts")],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![RawValue::str("src/a.ts"), RawValue::str("./b")],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![RawValue::str("src/b.ts"), RawValue::str("./a")],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT_TYPE,
+            vec![RawValue::str("src/b.ts"), RawValue::str("./a")],
+        ));
+
+        compute_import_sccs(&mut db);
+
+        let resolved: BTreeSet<(String, String)> = db
+            .relation(REL_IMPORT_RESOLVED)
+            .expect("import_resolved populated")
+            .iter()
+            .map(|t| {
+                let FactValue::Sym(a) = t[0] else {
+                    panic!("expected sym")
+                };
+                let FactValue::Sym(b) = t[1] else {
+                    panic!("expected sym")
+                };
+                (
+                    db.interner.resolve(a).to_owned(),
+                    db.interner.resolve(b).to_owned(),
+                )
+            })
+            .collect();
+        assert!(resolved.contains(&("src/a.ts".into(), "src/b.ts".into())));
+        assert!(resolved.contains(&("src/b.ts".into(), "src/a.ts".into())));
+        assert!(
+            db.relation(REL_IMPORT_CYCLE)
+                .map(|r| r.is_empty())
+                .unwrap_or(true),
+            "type-only back-edge must not form a runtime import_cycle"
+        );
+    }
+
+    #[test]
+    fn bare_npm_package_import_in_ts_does_not_resolve_to_sibling_file() {
+        let mut db = FactDatabase::new();
+        db.insert_raw(&RawFact::new(
+            REL_FILE,
+            vec![RawValue::str("src/components/ui/sonner.tsx"), RawValue::str("ts")],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![RawValue::str("src/components/ui/sonner.tsx"), RawValue::str("sonner")],
+        ));
+
+        compute_import_sccs(&mut db);
+
+        assert!(
+            db.relation(REL_IMPORT_RESOLVED)
+                .map(|r| r.is_empty())
+                .unwrap_or(true),
+            "bare npm package specifier must not resolve to sibling sonner.tsx"
+        );
+        assert!(
+            db.relation(REL_IMPORT_CYCLE)
+                .map(|r| r.is_empty())
+                .unwrap_or(true),
+            "bare npm package specifier must not form a self-cycle"
+        );
+    }
+
+    #[test]
+    fn resolves_rust_crate_super_self_imports_and_detects_cycles() {
+        let mut db = FactDatabase::new();
+        for f in [
+            "crates/app/src/lib.rs",
+            "crates/app/src/ops/mod.rs",
+            "crates/app/src/ops/a.rs",
+            "crates/app/src/ops/b.rs",
+            "crates/app/src/state/store.rs",
+        ] {
+            db.insert_raw(&RawFact::new(
+                REL_FILE,
+                vec![RawValue::str(f), RawValue::str("rust")],
+            ));
+        }
+        // Mutual sibling cycle via `super::` and `crate::` with trailing symbol names.
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("crates/app/src/ops/a.rs"),
+                RawValue::str("super::b::run_b"),
+            ],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("crates/app/src/ops/b.rs"),
+                RawValue::str("crate::ops::a::run_a"),
+            ],
+        ));
+        // Acyclic cross-module import + external crate + self-import (must not self-loop).
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("crates/app/src/ops/a.rs"),
+                RawValue::str("crate::state::store::Store"),
+            ],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("crates/app/src/ops/a.rs"),
+                RawValue::str("std::fs::read_to_string"),
+            ],
+        ));
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("crates/app/src/ops/a.rs"),
+                RawValue::str("self::local_helper"),
+            ],
+        ));
+        // `mod.rs` sibling import via `super::` resolves to parent's sibling, not self.
+        db.insert_raw(&RawFact::new(
+            REL_IMPORT,
+            vec![
+                RawValue::str("crates/app/src/ops/mod.rs"),
+                RawValue::str("super::state::store::Store"),
+            ],
+        ));
+
+        compute_import_sccs(&mut db);
+
+        let resolved: BTreeSet<(String, String)> = db
+            .relation(REL_IMPORT_RESOLVED)
+            .expect("import_resolved populated")
+            .iter()
+            .map(|t| {
+                let (FactValue::Sym(a), FactValue::Sym(b)) = (t[0], t[1]) else {
+                    panic!("expected syms")
+                };
+                (
+                    db.interner.resolve(a).to_owned(),
+                    db.interner.resolve(b).to_owned(),
+                )
+            })
+            .collect();
+
+        assert!(resolved.contains(&(
+            "crates/app/src/ops/a.rs".into(),
+            "crates/app/src/ops/b.rs".into()
+        )));
+        assert!(resolved.contains(&(
+            "crates/app/src/ops/b.rs".into(),
+            "crates/app/src/ops/a.rs".into()
+        )));
+        assert!(resolved.contains(&(
+            "crates/app/src/ops/a.rs".into(),
+            "crates/app/src/state/store.rs".into()
+        )));
+        assert!(resolved.contains(&(
+            "crates/app/src/ops/mod.rs".into(),
+            "crates/app/src/state/store.rs".into()
+        )));
+        assert_eq!(
+            resolved.len(),
+            4,
+            "external crates and self-references must not appear in import_resolved: {resolved:?}"
+        );
+
+        let cycles: BTreeSet<(String, String)> = db
+            .relation(REL_IMPORT_CYCLE)
+            .expect("import_cycle populated")
+            .iter()
+            .map(|t| {
+                let (FactValue::Sym(a), FactValue::Sym(b)) = (t[0], t[1]) else {
+                    panic!("expected syms")
+                };
+                (
+                    db.interner.resolve(a).to_owned(),
+                    db.interner.resolve(b).to_owned(),
+                )
+            })
+            .collect();
+        assert!(cycles.contains(&(
+            "crates/app/src/ops/a.rs".into(),
+            "crates/app/src/ops/b.rs".into()
+        )));
+        assert!(cycles.contains(&(
+            "crates/app/src/ops/b.rs".into(),
+            "crates/app/src/ops/a.rs".into()
+        )));
+        assert_eq!(cycles.len(), 2);
+    }
+
+    #[test]
+    fn computes_dir_entry_counts_per_language() {
+        let mut db = FactDatabase::new();
+        compute_dir_entry_counts(
+            &mut db,
+            &[
+                ("src/lib.rs", "rust"),
+                ("src/ops/mod.rs", "rust"),
+                ("src/ops/a.rs", "rust"),
+                ("src/ops/sub/b.rs", "rust"),
+                ("src/ops/notes.md", "markdown"),
+            ],
+        );
+
+        let rows: BTreeMap<(String, String), (i64, i64, i64)> = db
+            .relation(REL_DIR_ENTRY_COUNT)
+            .expect("dir_entry_count populated")
+            .iter()
+            .map(|t| {
+                let (
+                    FactValue::Sym(d),
+                    FactValue::Sym(l),
+                    FactValue::Int(df),
+                    FactValue::Int(ds),
+                    FactValue::Int(tot),
+                ) = (t[0], t[1], t[2], t[3], t[4])
+                else {
+                    panic!("unexpected tuple shape")
+                };
+                (
+                    (
+                        db.interner.resolve(d).to_owned(),
+                        db.interner.resolve(l).to_owned(),
+                    ),
+                    (df, ds, tot),
+                )
+            })
+            .collect();
+
+        assert_eq!(rows.get(&("src/ops/sub".into(), "rust".into())), Some(&(1, 0, 1)));
+        assert_eq!(rows.get(&("src/ops".into(), "rust".into())), Some(&(2, 1, 3)));
+        assert_eq!(rows.get(&("src".into(), "rust".into())), Some(&(1, 1, 2)));
+        assert_eq!(rows.get(&(".".into(), "rust".into())), Some(&(0, 1, 1)));
+        assert_eq!(
+            rows.get(&("src/ops".into(), "markdown".into())),
+            Some(&(1, 0, 1))
+        );
+    }
+
+    #[test]
+    fn rust_mod_parent_child_is_not_a_cycle_but_sibling_cycle_is() {
+        let mut db = FactDatabase::new();
+        for f in [
+            "src/ops/mod.rs",
+            "src/ops/a.rs",
+            "src/ops/b.rs",
+        ] {
+            let sym = FactValue::Sym(db.interner.intern(f));
+            let lang = FactValue::Sym(db.interner.intern("rust"));
+            db.insert_tuple(REL_FILE, vec![sym, lang]);
+        }
+        let edges = [
+            ("src/ops/mod.rs", "self::a::run"),
+            ("src/ops/a.rs", "super::SharedError"),
+            ("src/ops/a.rs", "super::b::helper"),
+            ("src/ops/b.rs", "super::a::run"),
+        ];
+        for (from, to) in edges {
+            let f = FactValue::Sym(db.interner.intern(from));
+            let t = FactValue::Sym(db.interner.intern(to));
+            db.insert_tuple(REL_IMPORT, vec![f, t]);
+        }
+
+        compute_import_sccs(&mut db);
+
+        let cycles: BTreeSet<(String, String)> = db
+            .relation(REL_IMPORT_CYCLE)
+            .expect("cycles computed")
+            .iter()
+            .filter_map(|t| match (t[0], t[1]) {
+                (FactValue::Sym(a), FactValue::Sym(b)) => Some((
+                    db.interner.resolve(a).to_owned(),
+                    db.interner.resolve(b).to_owned(),
+                )),
+                _ => None,
+            })
+            .collect();
+
+        assert!(cycles.contains(&("src/ops/a.rs".into(), "src/ops/b.rs".into())));
+        assert!(cycles.contains(&("src/ops/b.rs".into(), "src/ops/a.rs".into())));
+        assert!(!cycles.contains(&("src/ops/mod.rs".into(), "src/ops/a.rs".into())));
     }
 }

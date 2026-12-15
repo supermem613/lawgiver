@@ -18,7 +18,7 @@ On Windows, rebuild and install the release `lawgiver.exe` onto `PATH` via `.\bu
 
 ## Repository Map
 
-- `crates/lawgiver-core/` - Fact schema (`FactStore`, 68 relations), violation model, config, and error types.
+- `crates/lawgiver-core/` - Fact schema (`FactStore`), violation model, config, and error types.
 - `crates/lawgiver-datalog/` - Stratified bottom-up Datalog parser, validator, and solver.
 - `crates/lawgiver-extract/` - Neutral fact extractors (native Rust `syn`, TS/JS/JSX `oxc_parser`, Tree-sitter for C/C++/C#/Scala, Markdown, JSON, YAML, TOML, shell AST, git diff, and agent hook payloads).
 - `crates/lawgiver-laws/` - `.dl` loader, layered config resolution (`@locked`), and `*.test.toml` runner with TP/FP/FN precision and recall scoring.

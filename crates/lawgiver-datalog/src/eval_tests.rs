@@ -69,7 +69,7 @@ File != Owner.
 fn evaluates_backward_reachability_on_large_graph() {
     let laws = parse_laws(
         r#"
-@law soda/single-owner-pending-write
+@law app/single-owner-pending-write
 @severity error
 @message "Pending state writes must stay inside the canonical pending owner."
 

@@ -141,3 +141,86 @@ pub fn build_cmd() -> Vec<&'static str> {
 }
 """
 expect = "pass"
+
+[[case]]
+name = "flags unguarded windows API usage and allows #[cfg(windows)]"
+law = "rust/windows-api-must-be-cfg-gated"
+file = "src/platform.rs"
+code = """
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::HANDLE;
+use std::os::windows::ffi::OsStrExt;
+
+#[cfg(windows)]
+fn ok() -> Option<HANDLE> { None }
+
+#[cfg(not(windows))]
+fn bad() {
+    let _ = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+}
+"""
+expect_lines = [3, 10]
+
+[[case]]
+name = "flags owned serde_json::Value parameter and allows borrowed &Value"
+law = "rust/no-owned-json-value-params"
+file = "src/api.rs"
+code = """
+use serde_json::Value;
+
+pub fn good(payload: &Value) { let _ = payload; }
+pub fn bad(payload: Value) { let _ = payload; }
+"""
+expect_lines = [4]
+
+[[case]]
+name = "detects Rust crate and super module cycles while ignoring inline #[cfg(test)] imports"
+law = "rust/no-module-cycles"
+expect = "fail"
+[case.files]
+"src/ops/a.rs" = """
+use super::b::run_b;
+pub fn run_a() { run_b(); }
+"""
+"src/ops/b.rs" = """
+use crate::ops::a::run_a;
+pub fn run_b() { run_a(); }
+"""
+
+[[case]]
+name = "passes when Rust modules are acyclic even with inline #[cfg(test)] back-import"
+law = "rust/no-module-cycles"
+expect = "pass"
+[case.files]
+"src/ops/a.rs" = """
+pub fn run_a() {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::b::run_b;
+}
+"""
+"src/ops/b.rs" = """
+use crate::ops::a::run_a;
+pub fn run_b() { run_a(); }
+"""
+
+[[case]]
+name = "flags wide Rust directory exceeding budget"
+law = "rust/max-dir-entries"
+expect = "fail"
+[case.files]
+"src/a.rs" = "pub fn a() {}\n"
+"src/b.rs" = "pub fn b() {}\n"
+"src/c.rs" = "pub fn c() {}\n"
+"src/d.rs" = "pub fn d() {}\n"
+"src/sub/e.rs" = "pub fn e() {}\n"
+
+[[case]]
+name = "passes when Rust directory stays within budget"
+law = "rust/max-dir-entries"
+expect = "pass"
+[case.files]
+"src/a.rs" = "pub fn a() {}\n"
+"src/b.rs" = "pub fn b() {}\n"
+"src/sub/c.rs" = "pub fn c() {}\n"

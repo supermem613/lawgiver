@@ -47,9 +47,38 @@ code = "export function evaluate(s: string) { return s.length; }"
 expect = "pass"
 ```
 
-All scalar `[[case]]` fields must precede sub-tables such as `[case.files]`, `[case.fixtures]`, or `[case.hook]`. Do not put a sub-table before later scalar case fields.
+All scalar `[[case]]` fields must precede sub-tables such as `[case.files]`, `[case.base_files]`, `[case.fixtures]`, or `[case.hook]`. Do not put a sub-table before later scalar case fields.
 
 Supported assertions include `expect`, `expect_lines`, `expect_count`, `expect_decision`, `expect_contains`, and `expect_context_contains`.
+
+## Multi-File, Diff, and Base-Config Cases
+
+Use `[case.files]`, `[case.base_files]`, and `changed_files` to test cross-file module graphs (`import_resolved`, `import_cycle`), `repo_file`, `git_changed_file`, and `git_base_data_value` laws (see `examples/ci-guard.test.toml`):
+
+```toml
+[[case]]
+name = "blocks downgrading an error rule to warn"
+law = "ci-guard/no-lint-rule-downgrade"
+changed_files = ["M:.oxlintrc.json"]
+expect = "fail"
+expect_contains = "rules.no-eval"
+[case.base_files]
+".oxlintrc.json" = '{"rules": {"no-eval": "error"}}'
+[case.files]
+".oxlintrc.json" = '{"rules": {"no-eval": "warn"}}'
+
+[[case]]
+name = "blocks cross-zone import via tsconfig alias"
+law = "ci-guard/no-cross-zone-import"
+expect = "fail"
+expect_contains = "src/ui/button.ts"
+[case.files]
+"tsconfig.json" = '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}'
+"src/ui/button.ts" = "export const Button = () => null;\n"
+"common/helper.ts" = "import { Button } from '@/ui/button';\nexport const x = Button;\n"
+```
+
+Keep scalar keys (`name`, `law`, `changed_files`, `expect`, `expect_contains`) above `[case.base_files]` and `[case.files]`.
 
 ## Corpus Design
 

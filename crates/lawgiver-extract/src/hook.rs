@@ -766,7 +766,7 @@ mod tests {
         let payload = r#"{
             "hookEventName": "PreToolUse",
             "toolName": "powershell",
-            "workingDirectory": "C:\\Users\\marcusm\\repos\\soda",
+            "workingDirectory": "C:\\Users\\marcusm\\repos\\sample",
             "toolInput": {
                 "command": "git push --force origin main",
                 "path": "C:\\repo\\golden_paths.json"
@@ -776,7 +776,7 @@ mod tests {
         assert!(db.relation(REL_HOOK_EVENT).is_some());
         assert!(db.relation(REL_HOOK_COMMAND).is_some());
         assert!(db.relation(REL_HOOK_PATH).is_some());
-        assert_eq!(target_dirs_of(&db), vec!["C:/Users/marcusm/repos/soda"]);
+        assert_eq!(target_dirs_of(&db), vec!["C:/Users/marcusm/repos/sample"]);
     }
 
     #[test]
@@ -807,7 +807,7 @@ mod tests {
         let cd_payload = r#"{
             "hookEventName": "PreToolUse",
             "toolName": "powershell",
-            "workingDirectory": "C:\\repos\\soda",
+            "workingDirectory": "C:\\repos\\sample",
             "toolArgs": {"command": "cd ..\\plain && git status"}
         }"#;
         let db_cd = extract_hook_payload(cd_payload, None).expect("extract cd");
@@ -817,7 +817,7 @@ mod tests {
         let git_c_payload = r#"{
             "hookEventName": "PreToolUse",
             "toolName": "powershell",
-            "workingDirectory": "C:\\repos\\soda",
+            "workingDirectory": "C:\\repos\\sample",
             "toolArgs": {"command": "git -C \"C:\\repos\\other repo\" status"}
         }"#;
         let db_c = extract_hook_payload(git_c_payload, None).expect("extract git -C");
@@ -827,7 +827,7 @@ mod tests {
         let atrium_payload = r#"{
             "hookEventName": "PreToolUse",
             "toolName": "atrium-run",
-            "workingDirectory": "C:\\repos\\soda",
+            "workingDirectory": "C:\\repos\\sample",
             "toolArgs": {"tool": "git", "cwd": "C:\\repos\\plain", "args": ["status"]}
         }"#;
         let db_atrium = extract_hook_payload(atrium_payload, None).expect("extract atrium");
@@ -838,8 +838,8 @@ mod tests {
     fn extracts_permission_request_with_absolute_targets_only() {
         let perm = r#"{
             "kind": "shell",
-            "fullCommandText": "cd relative-dir && git -C C:\\repos\\soda status",
-            "possiblePaths": ["C:\\repos\\soda\\Cargo.toml", "relative\\ignored.txt"]
+            "fullCommandText": "cd relative-dir && git -C C:\\repos\\sample status",
+            "possiblePaths": ["C:\\repos\\sample\\Cargo.toml", "relative\\ignored.txt"]
         }"#;
         let (is_batch, calls) = extract_hook_calls(perm, None).expect("extract perm");
         assert!(!is_batch);
@@ -851,6 +851,6 @@ mod tests {
         );
         let mut dirs = target_dirs_of(&calls[0].db);
         dirs.sort();
-        assert_eq!(dirs, vec!["C:/repos/soda", "C:/repos/soda/Cargo.toml"]);
+        assert_eq!(dirs, vec!["C:/repos/sample", "C:/repos/sample/Cargo.toml"]);
     }
 }

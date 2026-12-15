@@ -95,7 +95,7 @@ impl LawgiverConfig {
     }
 }
 
-/// Resolves the default user-local cache directory outside any git/soda repository.
+/// Resolves the default user-local cache directory outside any repository.
 ///
 /// Uses `~/.lawgiver/cache` (`%USERPROFILE%\.lawgiver\cache` on Windows,
 /// `$HOME/.lawgiver/cache` on Unix).

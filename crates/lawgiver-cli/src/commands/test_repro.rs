@@ -59,6 +59,8 @@ pub(crate) struct TestCaseSpec {
     #[serde(default)]
     pub(crate) files: BTreeMap<String, String>,
     #[serde(default)]
+    pub(crate) base_files: BTreeMap<String, String>,
+    #[serde(default)]
     pub(crate) fixtures: BTreeMap<String, String>,
     pub(crate) hook: Option<String>,
     #[serde(default)]
@@ -457,6 +459,16 @@ pub(crate) fn build_case_db(
     let mut db = registry
         .extract_memory_files(&pairs)
         .map_err(|e| format!("extraction error: {e}"))?;
+    if !case.base_files.is_empty() {
+        let base_pairs: Vec<(&str, &str)> = case
+            .base_files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        registry
+            .extract_memory_base_data(&base_pairs, &mut db)
+            .map_err(|e| format!("base_files extraction error: {e}"))?;
+    }
     for entry in &case.changed_files {
         if let Some((status, clean)) = parse_and_normalize_changed_file_entry(entry) {
             db.insert_raw(&RawFact::new(

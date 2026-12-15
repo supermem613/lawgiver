@@ -66,3 +66,43 @@ violation(File, Line, Col, Val) :-
     string_lit(File, Line, Col, Val),
     contains(Val, "--no-verify"),
     !contains(File, "test").
+
+@law rust/windows-api-must-be-cfg-gated
+@severity error
+@message "Windows-specific API reference is missing an enclosing #[cfg(windows)] guard."
+@fix "Gate the import, type, or call under #[cfg(windows)] or #[cfg(target_os = \"windows\")]."
+@lang rust
+
+violation(File, Line, Col, Path) :-
+    rust_path_ref(File, Line, Col, Path, _, _, Cfg),
+    matches(Path, "^(windows_sys|std::os::windows)(::|$)"),
+    !matches(Cfg, "(^|,)(windows|target_os=windows|target_family=windows)(,|$)").
+
+@law rust/no-owned-json-value-params
+@severity error
+@message "Function takes serde_json::Value by value instead of a typed struct or borrowed &Value."
+@fix "Deserialize into a typed struct at the boundary or accept &serde_json::Value."
+@lang rust
+
+violation(File, Line, Col, Path) :-
+    rust_path_ref(File, Line, Col, Path, "fn_param", false, _),
+    Path == "serde_json::Value".
+
+@law rust/no-module-cycles
+@severity error
+@message "Rust module participates in a circular import cycle."
+@fix "Break the cycle by extracting shared types into a lower-layer module."
+@lang rust
+
+violation(FileA, 1, 1, FileB) :-
+    import_cycle(FileA, FileB),
+    matches(FileA, "\\.rs$").
+
+@law rust/max-dir-entries
+@severity error
+@message "Rust directory exceeds the direct file and subdirectory budget."
+@fix "Group cohesive modules into subdirectories to keep each directory readable."
+
+violation(Dir, 1, 1, Total) :-
+    dir_entry_count(Dir, "rust", _, _, Total),
+    Total > 4.

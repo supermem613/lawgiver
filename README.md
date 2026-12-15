@@ -4,13 +4,17 @@ Lawgiver is a single-binary Rust CLI that evaluates Datalog (`.dl`) laws against
 
 Lawgiver requires no database engine and no background daemon. It extracts facts in parallel across CPU cores, caches per-file facts as flat BLAKE3-addressed binary files in `~/.lawgiver/cache`, and evaluates laws with a stratified semi-naive Datalog engine.
 
-## 0.3.0 Behavior
+## Lint vs. Law
 
-Lawgiver 0.3.0 uses Matrix v5: every public switch is a single-letter flag. Test selection uses `-n`, mutations use `-m`, law filtering uses `-l`, and mismatches carry exact `reproArgs`. Mismatch exit status is `1`; invalid setup or law filtering is `2`, and filtered cases are `notRun`.
+Lint checks how code uses a language or framework. Law checks whether the repository keeps a contract about how it is built, changed, or operated.
 
-Baseline v2 is the only supported baseline format. It keys exact severity, and a severity change requires a separate baseline decision. `@severity shadow` captures reports and `.lawgiver/shadow.jsonl` findings, with no automatic promotion.
+| Lint | Law |
+| --- | --- |
+| Flag unsafe type casts. | **Built:** Require callers, the manifest, and the runbook to agree on which component owns a user path. |
+| Flag missing React effect dependencies. | **Changed:** Reject a PR that removes a required CI check. |
+| Flag promises that code neither awaits nor handles. | **Operated:** Block an agent's `git push --force` before it runs. |
 
-Gort-style repositories may place a root `golden_paths.json` with `paths` and `guard_paths` arrays. Native Lawgiver extractors and `.dl` laws remain authoritative. Static `process_spawn` facts describe source or payload evidence only, not runtime process outcomes.
+If a native lint rule covers the full requirement, keep it in lint; otherwise, use Lawgiver for contracts that span files, artifacts, diffs, or agent actions.
 
 ## Quick Start
 
@@ -212,7 +216,7 @@ lawgiver baseline -o f  # Snapshot current findings into a line-independent base
 lawgiver diff -r ref    # Fail CI (exit 1) if laws were removed, unlocked, or weakened vs a git ref
 lawgiver hook-install -a all # Generate or merge Copilot, Claude Code, and Codex CLI hook configs
 lawgiver schema -s      # List every command in JSON
-lawgiver schema -r      # List all 68 relations and the extractor capability matrix in JSON
+lawgiver schema -r      # List all fact relations and the extractor capability matrix in JSON
 lawgiver schema enforce # List every switch for enforce in JSON
 lawgiver cache          # Show cached repo buckets and backlink status under ~/.lawgiver/cache
 lawgiver clean -n       # Dry-run prune of deleted repos and cache entries older than 30 days

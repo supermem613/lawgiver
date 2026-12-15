@@ -20,12 +20,15 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use lawgiver_core::cache::{CacheStats, FlatCache};
 use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{
-    ColumnSpec, FactDatabase, FileFacts, RawFact, RawValue, RelationDomain, RelationKind,
-    RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID, ENGINE_RELATIONS, RELATION_CATALOG,
-    REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_REPO_FILE,
-    REL_SCC,
+    ColumnSpec, FactDatabase, FactValue, FileFacts, RawFact, RawValue, RelationDomain,
+    RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID, ENGINE_RELATIONS,
+    RELATION_CATALOG, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT, REL_GIT_BASE_DATA_VALUE,
+    REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED,
+    REL_REPO_FILE, REL_SCC,
 };
-use lawgiver_core::graph::compute_import_sccs;
+use lawgiver_core::graph::{
+    compute_dir_entry_counts, compute_import_sccs_with_aliases, PathAliasRule,
+};
 use lawgiver_core::{hash_bytes, normalize_rel_path, CoreError};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -276,7 +279,8 @@ fn extractor_needed_for_path(
             if emits.iter().any(|e| e == rel) {
                 return true;
             }
-            if (rel == REL_IMPORT_CYCLE || rel == REL_SCC) && emits.iter().any(|e| e == REL_IMPORT)
+            if (rel == REL_IMPORT_RESOLVED || rel == REL_IMPORT_CYCLE || rel == REL_SCC)
+                && emits.iter().any(|e| e == REL_IMPORT)
             {
                 return true;
             }
@@ -448,40 +452,75 @@ impl ExtractorRegistry {
             db.insert_file_facts(&item);
         }
 
-        // Emit neutral `repo_file(RelPath)` facts only when active laws reference `repo_file`
-        // (or when `law_demands` is unrestricted).
-        let need_repo_file = match &options.law_demands {
-            None => true,
-            Some(demands) => demands
-                .iter()
-                .any(|d| d.relations.is_empty() || d.relations.contains(REL_REPO_FILE)),
-        };
-        if need_repo_file {
-            if targets.is_empty() {
-                for (_, rel_path) in &candidate_files {
-                    db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(rel_path)]));
-                }
-            } else {
-                let all_repo_files = collect_files(repo_root, &[], &exclude_set)?;
-                for (_, rel_path) in &all_repo_files {
-                    db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(rel_path)]));
-                }
-            }
-        }
-
         let need_scc = match &options.law_demands {
             None => true,
             Some(demands) => demands.iter().any(|d| {
                 d.relations.is_empty()
+                    || d.relations.contains(REL_IMPORT_RESOLVED)
                     || d.relations.contains(REL_IMPORT_CYCLE)
                     || d.relations.contains(REL_SCC)
             }),
         };
-        if need_scc {
-            compute_import_sccs(&mut db);
+
+        let need_dir_entry_count = match &options.law_demands {
+            None => true,
+            Some(demands) => demands
+                .iter()
+                .any(|d| d.relations.is_empty() || d.relations.contains(REL_DIR_ENTRY_COUNT)),
+        };
+
+        // Emit neutral `repo_file(RelPath)` facts when active laws reference `repo_file` or
+        // when import-graph resolution needs the full workspace file table.
+        let need_repo_file = need_scc
+            || match &options.law_demands {
+                None => true,
+                Some(demands) => demands
+                    .iter()
+                    .any(|d| d.relations.is_empty() || d.relations.contains(REL_REPO_FILE)),
+            };
+        if need_repo_file || need_dir_entry_count {
+            let owned_all_files;
+            let workspace_files: &[(PathBuf, String)] = if targets.is_empty() {
+                &candidate_files
+            } else {
+                owned_all_files = collect_files(repo_root, &[], &exclude_set)?;
+                &owned_all_files
+            };
+            if need_repo_file {
+                for (_, rel_path) in workspace_files {
+                    db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(rel_path)]));
+                }
+            }
+            if need_dir_entry_count {
+                let files_with_lang: Vec<(String, String)> = workspace_files
+                    .iter()
+                    .filter_map(|(_, rel_path)| {
+                        self.find_for_path(rel_path)
+                            .map(|ext| (rel_path.clone(), ext.language().to_owned()))
+                    })
+                    .collect();
+                let refs: Vec<(&str, &str)> = files_with_lang
+                    .iter()
+                    .map(|(p, l)| (p.as_str(), l.as_str()))
+                    .collect();
+                compute_dir_entry_counts(&mut db, &refs);
+            }
         }
 
-        let need_git_diff = options.git_base_ref.is_some()
+        if need_scc {
+            let aliases = load_tsconfig_aliases_from_disk(repo_root);
+            compute_import_sccs_with_aliases(&mut db, &aliases);
+        }
+
+        let need_base_data = match &options.law_demands {
+            None => options.git_base_ref.is_some(),
+            Some(demands) => demands
+                .iter()
+                .any(|d| d.relations.is_empty() || d.relations.contains(REL_GIT_BASE_DATA_VALUE)),
+        };
+
+        let need_git_diff = need_base_data
+            || options.git_base_ref.is_some()
             || !options.changed_files.is_empty()
             || match &options.law_demands {
                 None => false,
@@ -497,6 +536,9 @@ impl ExtractorRegistry {
                 &options.changed_files,
                 &mut db,
             )?;
+        }
+        if need_base_data {
+            self.extract_git_base_data_facts(repo_root, options.git_base_ref.as_deref(), &mut db)?;
         }
 
         Ok(ExtractOutput {
@@ -515,10 +557,16 @@ impl ExtractorRegistry {
     /// Extracts facts from in-memory `(rel_path, source)` fixtures for law unit tests (`lawgiver test`).
     pub fn extract_memory_files(&self, files: &[(&str, &str)]) -> Result<FactDatabase, CoreError> {
         let mut db = FactDatabase::new();
+        let mut tsconfig_src: Option<(&str, &str)> = None;
+        let mut files_with_lang: Vec<(String, String)> = Vec::new();
         for &(rel_path, source) in files {
             let norm = rel_path.replace('\\', "/");
+            if norm == "tsconfig.json" {
+                tsconfig_src = Some((rel_path, source));
+            }
             db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(&norm)]));
             if let Some(extractor) = self.find_for_path(&norm) {
+                files_with_lang.push((norm.clone(), extractor.language().to_owned()));
                 let content_hash = hash_bytes(source.as_bytes());
                 let input = ExtractInput {
                     rel_path: &norm,
@@ -532,9 +580,247 @@ impl ExtractorRegistry {
                 }
             }
         }
-        compute_import_sccs(&mut db);
+        let aliases = tsconfig_src
+            .map(|(_, src)| parse_tsconfig_aliases(src, ""))
+            .unwrap_or_default();
+        compute_import_sccs_with_aliases(&mut db, &aliases);
+        let dir_refs: Vec<(&str, &str)> = files_with_lang
+            .iter()
+            .map(|(p, l)| (p.as_str(), l.as_str()))
+            .collect();
+        compute_dir_entry_counts(&mut db, &dir_refs);
         Ok(db)
     }
+
+    /// Extracts `git_base_data_value(File, KeyPath, Value)` facts from in-memory base-ref data
+    /// fixtures (`base_files` in `*.test.toml`).
+    pub fn extract_memory_base_data(
+        &self,
+        base_files: &[(&str, &str)],
+        db: &mut FactDatabase,
+    ) -> Result<(), CoreError> {
+        for &(rel_path, source) in base_files {
+            let norm = normalize_repo_rel_path(rel_path);
+            let Some(extractor) = self.find_for_path(&norm) else {
+                continue;
+            };
+            if extractor.domain() != RelationDomain::Data {
+                continue;
+            }
+            let content_hash = hash_bytes(source.as_bytes());
+            let input = ExtractInput {
+                rel_path: &norm,
+                abs_path: Path::new(&norm),
+                source,
+                content_hash: &content_hash,
+            };
+            let facts = extractor.extract(&input)?;
+            for fact in facts {
+                if fact.relation == REL_DATA_VALUE && fact.args.len() == 3 {
+                    db.insert_raw(&RawFact::new(REL_GIT_BASE_DATA_VALUE, fact.args));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the base-ref content of each changed data file (`JSON`/`JSONC`/`YAML`/`TOML`) via
+    /// `git show <base_commit>:<file>` and emits `git_base_data_value(File, KeyPath, Value)` facts.
+    pub fn extract_git_base_data_facts(
+        &self,
+        repo_root: &Path,
+        git_base_ref: Option<&str>,
+        db: &mut FactDatabase,
+    ) -> Result<(), CoreError> {
+        let base_commit = if let Some(raw_base) = git_base_ref {
+            resolve_git_merge_base(repo_root, raw_base.trim())?
+        } else {
+            let ok = std::process::Command::new("git")
+                .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+                .current_dir(repo_root)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !ok {
+                return Ok(());
+            }
+            "HEAD".to_owned()
+        };
+
+        let changed_data_files: Vec<String> = db
+            .relation(REL_GIT_CHANGED_FILE)
+            .map(|tuples| {
+                tuples
+                    .iter()
+                    .filter_map(|t| {
+                        let (Some(FactValue::Sym(file_id)), Some(FactValue::Sym(status_id))) =
+                            (t.first(), t.get(1))
+                        else {
+                            return None;
+                        };
+                        let status = db.interner.resolve(*status_id);
+                        if status == "A" || status == "?" {
+                            return None;
+                        }
+                        let file = db.interner.resolve(*file_id).to_owned();
+                        let ext = self.find_for_path(&file)?;
+                        if ext.domain() == RelationDomain::Data {
+                            Some(file)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for rel_path in changed_data_files {
+            let Some(extractor) = self.find_for_path(&rel_path) else {
+                continue;
+            };
+            let spec = format!("{base_commit}:{rel_path}");
+            let Ok(output) = std::process::Command::new("git")
+                .args(["-c", "core.quotepath=false", "show", &spec])
+                .current_dir(repo_root)
+                .output()
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let Ok(source) = String::from_utf8(output.stdout) else {
+                continue;
+            };
+            let content_hash = hash_bytes(source.as_bytes());
+            let input = ExtractInput {
+                rel_path: &rel_path,
+                abs_path: Path::new(&rel_path),
+                source: &source,
+                content_hash: &content_hash,
+            };
+            let facts = extractor.extract(&input)?;
+            for fact in facts {
+                if fact.relation == REL_DATA_VALUE && fact.args.len() == 3 {
+                    db.insert_raw(&RawFact::new(REL_GIT_BASE_DATA_VALUE, fact.args));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_tsconfig_aliases_from_disk(repo_root: &Path) -> Vec<PathAliasRule> {
+    let mut rules = Vec::new();
+    let mut visited = BTreeSet::new();
+    load_tsconfig_chain(repo_root, Path::new("tsconfig.json"), 0, &mut visited, &mut rules);
+    rules
+}
+
+fn load_tsconfig_chain(
+    repo_root: &Path,
+    rel_config: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathAliasRule>,
+) {
+    if depth >= 4 || !visited.insert(rel_config.to_path_buf()) {
+        return;
+    }
+    let abs = repo_root.join(rel_config);
+    let Ok(raw) = fs::read_to_string(&abs) else {
+        return;
+    };
+    let config_dir = rel_config
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let mut local_rules = parse_tsconfig_aliases(&raw, &config_dir);
+    out.append(&mut local_rules);
+
+    // Follow single-file local `"extends": "./tsconfig.base.json"` when present.
+    if let Ok(cleaned) = crate::json_facts::strip_jsonc(&raw) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+            if let Some(extends) = val.get("extends").and_then(|v| v.as_str()) {
+                if extends.starts_with("./") || extends.starts_with("../") {
+                    let parent = rel_config.parent().unwrap_or_else(|| Path::new(""));
+                    let mut next = parent.join(extends);
+                    if next.extension().is_none() {
+                        next.set_extension("json");
+                    }
+                    load_tsconfig_chain(repo_root, &next, depth + 1, visited, out);
+                }
+            }
+        }
+    }
+}
+
+fn parse_tsconfig_aliases(source: &str, config_dir: &str) -> Vec<PathAliasRule> {
+    let Ok(cleaned) = crate::json_facts::strip_jsonc(source) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+        return Vec::new();
+    };
+    let Some(opts) = val.get("compilerOptions").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+
+    let base_url = opts.get("baseUrl").and_then(|v| v.as_str());
+    let base_prefix = match base_url {
+        Some(url) => join_rel_prefix(config_dir, url),
+        None => config_dir.trim_matches('/').to_owned(),
+    };
+
+    let mut rules = Vec::new();
+    if let Some(paths) = opts.get("paths").and_then(|v| v.as_object()) {
+        for (pattern, targets_val) in paths {
+            let Some(arr) = targets_val.as_array() else {
+                continue;
+            };
+            let targets: Vec<String> = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|target| join_rel_prefix(&base_prefix, target))
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !targets.is_empty() {
+                rules.push(PathAliasRule {
+                    pattern: pattern.clone(),
+                    targets,
+                });
+            }
+        }
+    }
+
+    if base_url.is_some() {
+        let target = if base_prefix.is_empty() {
+            "*".to_owned()
+        } else {
+            format!("{base_prefix}/*")
+        };
+        rules.push(PathAliasRule {
+            pattern: "*".to_owned(),
+            targets: vec![target],
+        });
+    }
+
+    rules
+}
+
+fn join_rel_prefix(base: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    let normalized_rel = rel.replace('\\', "/");
+    for seg in normalized_rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet, CoreError> {
@@ -1021,452 +1307,4 @@ fn make_rel_path(repo_root: &Path, abs: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::path::Path;
-
-    use lawgiver_core::extractor::{ExtractInput, Extractor};
-    use lawgiver_core::facts::{relation_spec, RELATION_CATALOG};
-
-    use crate::hook::{extract_hook_payload, hook_extractor_info};
-    use crate::json_facts::JsonExtractor;
-    use crate::rust::RustExtractor;
-    use crate::text::TextExtractor;
-    use crate::toml_facts::TomlExtractor;
-    use crate::treesitter::{CExtractor, CSharpExtractor, CppExtractor, ScalaExtractor};
-    use crate::ts::TsExtractor;
-    use crate::yaml_facts::YamlExtractor;
-    use crate::{builtin_capability_matrix, ExtractOptions, ExtractorRegistry, LawDemand};
-
-    fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&str]) {
-        let declared: BTreeSet<&str> = ext.emits().iter().map(String::as_str).collect();
-        for rel in &declared {
-            assert!(
-                relation_spec(rel).is_some(),
-                "extractor `{}` declares uncataloged relation `{rel}`",
-                ext.id()
-            );
-        }
-
-        let mut observed = BTreeSet::new();
-        for source in samples {
-            let facts = ext
-                .extract(&ExtractInput {
-                    rel_path,
-                    abs_path: Path::new(rel_path),
-                    source,
-                    content_hash: "test",
-                })
-                .expect("extract sample");
-            for f in facts {
-                assert!(
-                    relation_spec(&f.relation).is_some(),
-                    "extractor `{}` emitted uncataloged relation `{}`",
-                    ext.id(),
-                    f.relation
-                );
-                assert!(
-                    declared.contains(f.relation.as_str()),
-                    "extractor `{}` emitted undeclared relation `{}`",
-                    ext.id(),
-                    f.relation
-                );
-                observed.insert(f.relation);
-            }
-        }
-
-        for rel in &declared {
-            assert!(
-                observed.contains(*rel),
-                "extractor `{}` declared `{rel}` in emits() but sample did not emit it",
-                ext.id()
-            );
-        }
-    }
-
-    #[test]
-    fn builtin_extractors_match_declared_emits_and_relation_catalog() {
-        let rust_sample = r#"
-// a normal comment
-pub use crate::inner::*;
-use std::fmt;
-mod child;
-
-#[allow(dead_code)]
-const LIMIT: usize = 10;
-
-pub struct Sample {
-    pub value: usize,
-}
-
-pub async fn run() -> () {
-    let label = "hello";
-    println!("{}", label);
-    for _ in 0..2 {
-        let _ = helper(label);
-        let _ = label.len();
-        let _ = async_step().await;
-    }
-    unsafe {
-        let _ = 1;
-    }
-}
-
-async fn async_step() -> usize {
-    1
-}
-
-fn helper(s: &str) -> usize {
-    s.len()
-}
-
-#[test]
-#[ignore]
-fn skipped_test() {}
-"#;
-        assert_extractor_coverage(&RustExtractor::new(), "src/lib.rs", &[rust_sample]);
-
-        let ts_sample = r#"
-// eslint-disable-next-line no-console
-import { foo } from "./foo";
-import { spawn } from "node:child_process";
-
-export async function render(items: string[]) {
-    const label = "hi";
-    for (const item of items) {
-        await foo(item);
-        spawn("node");
-        window.location.reload();
-    }
-    return <Button kind="primary">{label}</Button>;
-}
-
-it.skip("ignored case", () => {
-    render([]);
-});
-"#;
-        assert_extractor_coverage(&TsExtractor::new(), "src/App.tsx", &[ts_sample]);
-
-        let c_sample = r#"
-#include <stdio.h>
-#pragma warning(disable: 4996)
-
-struct Widget {
-    int (*run)(int);
-};
-
-__attribute__((unused))
-void test_widget(struct Widget *w) {
-    // NOLINT
-    for (int i = 0; i < 2; i++) {
-        printf("hello\n");
-        w->run(i);
-    }
-}
-
-void DISABLED_old_case(void) {}
-"#;
-        assert_extractor_coverage(&CExtractor::new(), "src/widget.c", &[c_sample]);
-
-        let cpp_sample = r#"
-#include <string>
-
-class Service {
-public:
-    [[nodiscard]] int run() {
-        // NOLINTNEXTLINE
-        for (int i = 0; i < 2; i++) {
-            log("ok");
-            co_await worker.step();
-        }
-        return 0;
-    }
-};
-
-TEST(ServiceSuite, Works) {
-    log("test");
-}
-
-TEST(ServiceSuite, DISABLED_Flaky) {}
-"#;
-        assert_extractor_coverage(&CppExtractor::new(), "src/service.cpp", &[cpp_sample]);
-
-        let csharp_sample = r#"
-using System;
-#pragma warning disable CS0168
-
-public class Demo {
-    [Fact]
-    public async Task RunsCleanly() {
-        // regular comment
-        for (var i = 0; i < 2; i++) {
-            Console.WriteLine("hi");
-            await Helper();
-        }
-    }
-
-    [Fact(Skip = "pending")]
-    public void SkippedCase() {}
-
-    private Task Helper() { return Task.CompletedTask; }
-}
-"#;
-        assert_extractor_coverage(&CSharpExtractor::new(), "src/Demo.cs", &[csharp_sample]);
-
-        let scala_sample = r#"
-import scala.util.Try
-
-object Demo {
-  // scalafix:ok
-  @nowarn
-  def run(): Unit = {
-    val msg = "hi"
-    for (i <- 1 to 2) {
-      println(msg)
-      msg.length()
-    }
-  }
-
-  test("works") {
-    run()
-  }
-
-  ignore("skipped") {
-    run()
-  }
-}
-"#;
-        assert_extractor_coverage(&ScalaExtractor::new(), "src/Demo.scala", &[scala_sample]);
-
-        let md_sample = "---\nname: demo\n---\n# Title\n\nSee [guide](./docs/guide.md) and run `cargo test`.\n\n```bash\ncargo test\n```\n";
-        let md_bad_fm = "---\nname: demo\n# unclosed frontmatter\n";
-        assert_extractor_coverage(&TextExtractor::new(), "README.md", &[md_sample, md_bad_fm]);
-
-        assert_extractor_coverage(
-            &JsonExtractor::new(),
-            "data.json",
-            &[
-                r#"{"name":"lawgiver","ok":true,"items":[1,2]}"#,
-                "{invalid json",
-            ],
-        );
-
-        assert_extractor_coverage(
-            &YamlExtractor::new(),
-            "workflow.yml",
-            &[
-                "defaults: &base\n  timeout: 10\nitems:\n  - one\n  - two\n",
-                "bad: [unclosed\n",
-            ],
-        );
-
-        assert_extractor_coverage(
-            &TomlExtractor::new(),
-            "Cargo.toml",
-            &[
-                "[package]\nname = \"demo\"\nkeywords = [\"a\", \"b\"]\n",
-                "[broken\nname = \"oops\"\n",
-            ],
-        );
-
-        let hook_info = hook_extractor_info();
-        let hook_declared: BTreeSet<&str> = hook_info.emits.iter().map(String::as_str).collect();
-        let hook_db = extract_hook_payload(
-            r#"{"hookEventName":"PreToolUse","toolName":"powershell","workingDirectory":".","sessionId":"s1","sessionEdited":["src/lib.rs"],"sessionTestRun":[{"command":"cargo test","status":"ok"}],"toolArgs":{"command":"git status | sh && eval \"echo ok\"","path":"src/lib.rs"}}"#,
-            None,
-        )
-        .expect("hook extract");
-        let hook_observed: BTreeSet<&str> = hook_db.relation_names().into_iter().collect();
-        assert_eq!(hook_observed, hook_declared);
-        for rel in &hook_observed {
-            assert!(relation_spec(rel).is_some());
-        }
-    }
-
-    #[test]
-    fn capability_matrix_covers_every_catalog_relation_and_surfaces_gaps() {
-        let matrix = builtin_capability_matrix();
-        assert_eq!(matrix.domains.len(), 5);
-        assert_eq!(matrix.extractors.len(), 11);
-        assert_eq!(matrix.relations.len(), RELATION_CATALOG.len());
-
-        for rel_name in [
-            "data_value",
-            "data_doc",
-            "data_field",
-            "data_array_item",
-            "data_scalar",
-            "data_parse_error",
-        ] {
-            let rel = matrix
-                .relations
-                .iter()
-                .find(|r| r.name == rel_name)
-                .unwrap_or_else(|| panic!("missing data relation `{rel_name}`"));
-            assert_eq!(
-                rel.supported_by,
-                vec!["json-manifest", "yaml-manifest", "toml-manifest"]
-            );
-            assert!(rel.missing_in.is_empty());
-        }
-
-        for rel in &matrix.relations {
-            assert!(
-                !rel.supported_by.is_empty(),
-                "catalog relation `{}` has no built-in producer",
-                rel.name
-            );
-        }
-
-        let test_fn = matrix
-            .relations
-            .iter()
-            .find(|r| r.name == "test_fn")
-            .expect("test_fn");
-        assert_eq!(
-            test_fn.supported_by,
-            vec!["rust-syn", "c-ts", "cpp-ts", "csharp-ts", "scala-ts"]
-        );
-        assert_eq!(test_fn.missing_in, vec!["ts-oxc"]);
-
-        let attr = matrix
-            .relations
-            .iter()
-            .find(|r| r.name == "attr")
-            .expect("attr");
-        assert_eq!(
-            attr.supported_by,
-            vec!["rust-syn", "c-ts", "cpp-ts", "csharp-ts", "scala-ts"]
-        );
-        assert_eq!(attr.missing_in, vec!["ts-oxc"]);
-
-        let suppression = matrix
-            .relations
-            .iter()
-            .find(|r| r.name == "suppression")
-            .expect("suppression");
-        assert_eq!(
-            suppression.supported_by,
-            vec![
-                "rust-syn",
-                "ts-oxc",
-                "c-ts",
-                "cpp-ts",
-                "csharp-ts",
-                "scala-ts"
-            ]
-        );
-        assert!(suppression.missing_in.is_empty());
-
-        for rel_name in [
-            "export",
-            "import_symbol",
-            "fn_meta",
-            "loop_stmt",
-            "loop_call",
-        ] {
-            let rel = matrix
-                .relations
-                .iter()
-                .find(|r| r.name == rel_name)
-                .unwrap_or_else(|| panic!("missing relation `{rel_name}`"));
-            assert_eq!(
-                rel.supported_by,
-                vec![
-                    "rust-syn",
-                    "ts-oxc",
-                    "c-ts",
-                    "cpp-ts",
-                    "csharp-ts",
-                    "scala-ts"
-                ]
-            );
-            assert!(rel.missing_in.is_empty());
-        }
-
-        let await_in_loop = matrix
-            .relations
-            .iter()
-            .find(|r| r.name == "await_in_loop")
-            .expect("await_in_loop");
-        assert_eq!(
-            await_in_loop.supported_by,
-            vec!["rust-syn", "ts-oxc", "cpp-ts", "csharp-ts"]
-        );
-        assert_eq!(await_in_loop.missing_in, vec!["c-ts", "scala-ts"]);
-    }
-
-    #[test]
-    fn law_demands_skip_unrequested_languages_and_route_dot_h_to_c_and_cpp() {
-        let dir =
-            std::env::temp_dir().join(format!("lawgiver-extract-filter-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("write rs");
-        std::fs::write(dir.join("mod.c"), "void f(void) {}\n").expect("write c");
-        std::fs::write(dir.join("api.h"), "int api(void);\n").expect("write h");
-        std::fs::write(dir.join("impl.cpp"), "int impl() { return 1; }\n").expect("write cpp");
-        std::fs::write(dir.join("App.cs"), "class App {}\n").expect("write cs");
-        std::fs::write(dir.join("Main.scala"), "object Main {}\n").expect("write scala");
-
-        let registry = ExtractorRegistry::with_builtins();
-
-        // Only @lang rust active: skips C, C++, .h, C#, Scala.
-        let rust_only = registry
-            .extract_paths(
-                &dir,
-                &[],
-                None,
-                &ExtractOptions {
-                    use_cache: false,
-                    law_demands: Some(vec![LawDemand {
-                        lang: Some("rust".into()),
-                        relations: BTreeSet::from(["def".into()]),
-                    }]),
-                    ..ExtractOptions::default()
-                },
-            )
-            .expect("extract rust only");
-        assert_eq!(rust_only.files_scanned, 1);
-        assert_eq!(rust_only.languages_seen, vec!["rust"]);
-
-        // Only @lang c active: extracts mod.c AND api.h, skips impl.cpp, main.rs, App.cs, Main.scala.
-        let c_only = registry
-            .extract_paths(
-                &dir,
-                &[],
-                None,
-                &ExtractOptions {
-                    use_cache: false,
-                    law_demands: Some(vec![LawDemand {
-                        lang: Some("c".into()),
-                        relations: BTreeSet::from(["def".into()]),
-                    }]),
-                    ..ExtractOptions::default()
-                },
-            )
-            .expect("extract c only");
-        assert_eq!(c_only.files_scanned, 2);
-
-        // Only @lang cpp active: extracts api.h AND impl.cpp, skips mod.c, main.rs, App.cs, Main.scala.
-        let cpp_only = registry
-            .extract_paths(
-                &dir,
-                &[],
-                None,
-                &ExtractOptions {
-                    use_cache: false,
-                    law_demands: Some(vec![LawDemand {
-                        lang: Some("cpp".into()),
-                        relations: BTreeSet::from(["def".into()]),
-                    }]),
-                    ..ExtractOptions::default()
-                },
-            )
-            .expect("extract cpp only");
-        assert_eq!(cpp_only.files_scanned, 2);
-        assert_eq!(cpp_only.languages_seen, vec!["cpp"]);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

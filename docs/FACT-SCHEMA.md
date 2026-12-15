@@ -45,7 +45,7 @@ Every tuple element has one of three types:
 | `csharp-ts` | `code` | `csharp` | `.cs` | None |
 | `scala-ts` | `code` | `scala` | `.scala`, `.sc` | `await_in_loop` |
 | `text-markdown` | `text` | `text` | `.md`, `.mdx`, `.txt`, `.rst` | None |
-| `json-manifest` | `data` | `json` | `.json` | None |
+| `json-manifest` | `data` | `json` | `.json`, `.jsonc` | None |
 | `yaml-manifest` | `data` | `yaml` | `.yml`, `.yaml` | None |
 | `toml-manifest` | `data` | `toml` | `.toml` | None |
 | `hook-copilot` | `hook` | `hook` | stdin / `-i` JSON payload | None |
@@ -61,10 +61,13 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `file(File, Lang)` | `str, str` | `primitive` | All file extractors | Every scanned file with normalized `/` path and language tag |
 | `line_count(File, Lines)` | `str, int` | `primitive` | All file extractors | Total line count for file-size laws |
 | `repo_file(RelPath)` | `str` | `primitive` | `engine` | Normalized `/` relative path for every live non-ignored file in the workspace |
+| `import_resolved(FromFile, TargetFile)` | `str, str` | `primitive` | `engine` | Intra-repository import edge resolved against workspace files, tsconfig path aliases, and Rust `crate::`/`super::`/`self::` module paths |
 | `import_cycle(FileA, FileB)` | `str, str` | `primitive` | `engine` | Computed by Tarjan SCC when two files participate in a dependency cycle |
 | `scc(File, ComponentId)` | `str, int` | `primitive` | `engine` | Strongly connected component assignment for `import` edges |
+| `dir_entry_count(Dir, Lang, DirectFiles, DirectSubdirs, TotalEntries)` | `str, str, int, int, int` | `primitive` | `engine` | Per-directory count of direct source files and non-empty immediate subdirectories for each language |
 | `git_changed_file(File, Status)` | `str, str` | `primitive` | `engine` | Changed or untracked file from `<base>...HEAD` (`-r`), working tree `git status`, or `-G` (`A`, `M`, `D`, `R`, `?`) |
 | `git_changed_line(File, Line)` | `str, int` | `primitive` | `engine` | 1-based added or modified line number from `<base>...HEAD` (`-r`) or `git diff -U0 HEAD` |
+| `git_base_data_value(File, KeyPath, Value)` | `str, str, str` | `primitive` | `engine` | Structured data key-value leaf from the git base ref for changed JSON, JSONC, YAML, and TOML files |
 
 ## Cross-Language Code Relations
 
@@ -75,6 +78,7 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `method_call(File, Line, Col, Method, Receiver, InTest)` | `str, int, int, str, str, bool` | `primitive` | All 6 `code` extractors | None | Receiver method call (for example `unwrap`, `expect`, `handle`) |
 | `call_edge(Caller, Callee)` | `str, str` | `primitive` | All 6 `code` extractors | None | Intra-procedural call graph edge for reachability queries |
 | `import(File, Spec)` | `str, str` | `primitive` | All 6 `code` extractors | None | Module, crate, `#include`, `using`, or package import path |
+| `import_type(File, Spec)` | `str, str` | `primitive` | `ts-oxc`, `rust-syn` | None | Non-runtime import path (TypeScript `import type`/`export type` or inline Rust `#[cfg(test)]` imports); included in `import_resolved` but excluded from runtime `import_cycle` |
 | `import_symbol(File, Spec, Symbol)` | `str, str, str` | `primitive` | All 6 `code` extractors | None | Imported symbol name (`*` for namespace, glob, or header imports) |
 | `export(File, Line, Col, Name, Kind)` | `str, int, int, str, str` | `primitive` | All 6 `code` extractors | None | Publicly exported symbol (`fn`, `type`, `const`, `default`, or `reexport`) |
 | `fn_meta(File, Line, Col, Name, IsAsync, IsExported, ParamCount, BodyLines)` | `str, int, int, str, bool, bool, int, int` | `primitive` | All 6 `code` extractors | None | Function metadata: async flag, export visibility, parameter count, and body line span |
@@ -148,8 +152,10 @@ Language-specific extractors emit prefixed relations when a law needs syntax or 
 | `rust_mod(File, Line, Col, Name, IsInline, InTest)` | `code` | `rust` | `str, int, int, str, bool, bool` | Rust `mod` item declaration (inline or external file) with test-context flag |
 | `rust_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `rust` | `str, int, int, str, int, str, str, bool` | Positional argument to a Rust function or method call with resolved callee, 0-based index, kind, and unquoted literal text |
 | `rust_method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
+| `rust_path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `code` | `rust` | `str, int, int, str, str, bool, str` | Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard |
 | `ts_jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | JSX element attribute name and value |
 | `ts_global_access(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Access to browser or Node global object (`window.*`, `document.*`, `process.env`) |
+| `ts_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `ts` | `str, int, int, str, int, str, str, bool` | Single-pass syntactic argument passed to a TypeScript/JavaScript function or method call (`string`, `int`, `bool`, `ident`, `path`, `expr`) |
 | `process_spawn(File, Line, Col, Module, Api)` | `code` | `ts` | `str, int, int, str, str` | Statically resolved Node child_process call fact for `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync`, or `fork` |
 
 ## Static Process Spawn Fact

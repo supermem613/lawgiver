@@ -1,0 +1,44 @@
+@schema 1
+
+@law ci-guard/fail-closed-config-parse
+@severity error
+@message "Configuration or workflow manifest failed to parse and cannot be verified."
+@fix "Fix the JSON, JSONC, YAML, or TOML syntax error so fail-closed config guards can inspect it."
+
+violation(File, Line, 1, Error) :-
+    data_parse_error(File, Line, Error).
+
+@law ci-guard/no-lint-rule-downgrade
+@severity error
+@message "Linter config weakened or removed an error-level rule compared to the base ref."
+@fix "Keep existing error-level lint rules at error severity, or tighten warn/off rules to error."
+
+lint_config_file(File) :-
+    file(File, _),
+    matches(File, "(^|/)(\\.oxlintrc\\.jsonc?|\\.eslintrc\\.jsonc?)$").
+
+rule_has_current_value(File, Key) :-
+    data_value(File, Key, _).
+
+violation(File, 1, 1, Key) :-
+    lint_config_file(File),
+    git_base_data_value(File, Key, "error"),
+    starts_with(Key, "rules."),
+    data_value(File, Key, NewVal),
+    NewVal != "error".
+
+violation(File, 1, 1, Key) :-
+    lint_config_file(File),
+    git_base_data_value(File, Key, "error"),
+    starts_with(Key, "rules."),
+    !rule_has_current_value(File, Key).
+
+@law ci-guard/no-cross-zone-import
+@severity error
+@message "Shared common module must not import from application UI layer (including path aliases and dynamic imports)."
+@fix "Move the shared contract into common/ or invert the dependency."
+
+violation(From, 1, 1, Target) :-
+    import_resolved(From, Target),
+    starts_with(From, "common/"),
+    starts_with(Target, "src/ui/").

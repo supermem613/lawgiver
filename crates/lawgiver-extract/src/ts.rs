@@ -2,20 +2,20 @@ use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{
     RawFact, RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_COMMENT,
     REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
-    REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL, REL_PROCESS_SPAWN,
-    REL_STRING_LIT, REL_SUPPRESSION, REL_TS_GLOBAL_ACCESS, REL_TS_JSX_ATTR,
+    REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL,
+    REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION, REL_TS_CALL_ARG, REL_TS_GLOBAL_ACCESS,
+    REL_TS_JSX_ATTR,
 };
 use lawgiver_core::CoreError;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, AwaitExpression,
-    BindingPattern, BindingPatternKind, BlockStatement, CallExpression, Declaration,
-    DoWhileStatement, ExportAllDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
+    Argument, AwaitExpression, BindingPatternKind, CallExpression, Declaration, DoWhileStatement,
+    ExportAllDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
     ExportNamedDeclaration, Expression, ForInStatement, ForOfStatement, ForStatement, Function,
-    ImportDeclaration, ImportDeclarationSpecifier, ImportOrExportKind, JSXAttributeItem,
-    JSXAttributeValue, JSXElementName, JSXOpeningElement, MemberExpression, NewExpression, Program,
-    SimpleAssignmentTarget, Statement, StringLiteral, UpdateExpression, VariableDeclarator,
-    WhileStatement,
+    ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
+    JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement, MemberExpression,
+    MethodDefinition, NewExpression, PropertyDefinition, Statement, StringLiteral, UnaryOperator,
+    VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -46,6 +46,7 @@ impl TsExtractor {
                 REL_METHOD_CALL.into(),
                 REL_CALL_EDGE.into(),
                 REL_IMPORT.into(),
+                REL_IMPORT_TYPE.into(),
                 REL_IMPORT_SYMBOL.into(),
                 REL_EXPORT.into(),
                 REL_FN_META.into(),
@@ -58,6 +59,7 @@ impl TsExtractor {
                 REL_IGNORED_TEST.into(),
                 REL_TS_JSX_ATTR.into(),
                 REL_TS_GLOBAL_ACCESS.into(),
+                REL_TS_CALL_ARG.into(),
                 REL_PROCESS_SPAWN.into(),
             ],
         }
@@ -76,7 +78,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "4"
+        "7"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -122,6 +124,7 @@ impl Extractor for TsExtractor {
 
         let mut visitor = TsVisitor {
             rel_path: input.rel_path,
+            source: input.source,
             line_starts: &line_starts,
             facts: &mut facts,
             in_test: is_ts_test_path(input.rel_path),
@@ -130,8 +133,18 @@ impl Extractor for TsExtractor {
             in_export: false,
             process_calls,
             process_spawn_offsets: BTreeSet::new(),
+            value_imports: BTreeSet::new(),
+            type_only_imports: BTreeSet::new(),
         };
         visitor.visit_program(&parsed.program);
+        for spec in visitor.type_only_imports {
+            if !visitor.value_imports.contains(&spec) {
+                visitor.facts.push(RawFact::new(
+                    REL_IMPORT_TYPE,
+                    vec![RawValue::str(input.rel_path), RawValue::str(&spec)],
+                ));
+            }
+        }
 
         Ok(facts)
     }
@@ -139,6 +152,7 @@ impl Extractor for TsExtractor {
 
 struct TsVisitor<'a> {
     rel_path: &'a str,
+    source: &'a str,
     line_starts: &'a [usize],
     facts: &'a mut Vec<RawFact>,
     in_test: bool,
@@ -147,6 +161,8 @@ struct TsVisitor<'a> {
     in_export: bool,
     process_calls: BTreeMap<u32, (String, String)>,
     process_spawn_offsets: BTreeSet<u32>,
+    value_imports: BTreeSet<String>,
+    type_only_imports: BTreeSet<String>,
 }
 
 impl<'a> TsVisitor<'a> {
@@ -229,11 +245,144 @@ impl<'a> TsVisitor<'a> {
             ));
         }
     }
+
+    fn push_call_args(&mut self, line: i64, col: i64, callee: &str, args: &[Argument<'_>]) {
+        for (idx, arg) in args.iter().enumerate() {
+            let (kind, text) = classify_ts_call_arg(arg, self.source);
+            self.facts.push(RawFact::new(
+                REL_TS_CALL_ARG,
+                vec![
+                    RawValue::str(self.rel_path),
+                    RawValue::int(line),
+                    RawValue::int(col),
+                    RawValue::str(callee),
+                    RawValue::int(idx as i64),
+                    RawValue::str(kind),
+                    RawValue::str(text),
+                    RawValue::bool(self.in_test),
+                ],
+            ));
+        }
+    }
+}
+
+fn static_string_expr(expr: &Expression<'_>) -> Option<String> {
+    match expr {
+        Expression::StringLiteral(s) => Some(s.value.as_str().to_owned()),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+            let q = &t.quasis[0].value;
+            Some(
+                q.cooked
+                    .as_ref()
+                    .map(|c| c.as_str())
+                    .unwrap_or_else(|| q.raw.as_str())
+                    .to_owned(),
+            )
+        }
+        Expression::ParenthesizedExpression(p) => static_string_expr(&p.expression),
+        _ => None,
+    }
+}
+
+// Measured across real TS/JS desktop and web call sites: path.join(...) and
+// template-literal path arguments are under 140 bytes; 256 bytes keeps
+// complex call-arg expressions matchable without bloating fact tables.
+const MAX_CALL_ARG_EXPR_BYTES: usize = 256;
+
+fn slice_expr_text(expr: &Expression<'_>, source: &str) -> String {
+    let span = expr.span();
+    let start = (span.start as usize).min(source.len());
+    let end = (span.end as usize).min(source.len());
+    if start >= end || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+        return "<expr>".to_owned();
+    }
+    let raw = &source[start..end];
+    let mut clipped_end = raw.len().min(MAX_CALL_ARG_EXPR_BYTES);
+    while clipped_end > 0 && !raw.is_char_boundary(clipped_end) {
+        clipped_end -= 1;
+    }
+    let single_line: String = raw[..clipped_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if single_line.is_empty() {
+        "<expr>".to_owned()
+    } else {
+        single_line
+    }
+}
+
+fn classify_ts_call_arg(arg: &Argument<'_>, source: &str) -> (&'static str, String) {
+    let Some(expr) = arg.as_expression() else {
+        return ("expr", "<spread>".to_owned());
+    };
+    classify_ts_expr_arg(expr, source)
+}
+
+fn classify_ts_expr_arg(expr: &Expression<'_>, source: &str) -> (&'static str, String) {
+    match expr {
+        Expression::ParenthesizedExpression(p) => classify_ts_expr_arg(&p.expression, source),
+        Expression::StringLiteral(s) => ("string", s.value.as_str().to_owned()),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+            let q = &t.quasis[0].value;
+            let text = q
+                .cooked
+                .as_ref()
+                .map(|c| c.as_str())
+                .unwrap_or_else(|| q.raw.as_str());
+            ("string", text.to_owned())
+        }
+        Expression::NumericLiteral(n) => {
+            let text = n
+                .raw
+                .as_ref()
+                .map(|r| r.as_str().to_owned())
+                .unwrap_or_else(|| n.value.to_string());
+            ("int", text)
+        }
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+            if let Expression::NumericLiteral(n) = &u.argument {
+                let raw = n
+                    .raw
+                    .as_ref()
+                    .map(|r| r.as_str().to_owned())
+                    .unwrap_or_else(|| n.value.to_string());
+                ("int", format!("-{raw}"))
+            } else {
+                ("expr", slice_expr_text(expr, source))
+            }
+        }
+        Expression::BooleanLiteral(b) => {
+            ("bool", if b.value { "true" } else { "false" }.to_owned())
+        }
+        Expression::Identifier(id) => ("ident", id.name.as_str().to_owned()),
+        Expression::StaticMemberExpression(m) => (
+            "path",
+            format!("{}.{}", expr_chain(&m.object), m.property.name.as_str()),
+        ),
+        _ => ("expr", slice_expr_text(expr, source)),
+    }
 }
 
 impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
     fn visit_import_declaration(&mut self, node: &ImportDeclaration<'b>) {
         let spec = node.source.value.as_str();
+        let is_type_only = node.import_kind == ImportOrExportKind::Type
+            || matches!(
+                &node.specifiers,
+                Some(specs)
+                    if !specs.is_empty()
+                        && specs.iter().all(|item| matches!(
+                            item,
+                            ImportDeclarationSpecifier::ImportSpecifier(s)
+                                if s.import_kind == ImportOrExportKind::Type
+                        ))
+            );
+        if is_type_only {
+            self.type_only_imports.insert(spec.to_owned());
+        } else {
+            self.value_imports.insert(spec.to_owned());
+        }
         self.facts.push(RawFact::new(
             REL_IMPORT,
             vec![RawValue::str(self.rel_path), RawValue::str(spec)],
@@ -272,9 +421,31 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
         walk::walk_import_declaration(self, node);
     }
 
+    fn visit_import_expression(&mut self, node: &ImportExpression<'b>) {
+        if let Some(spec) = static_string_expr(&node.source) {
+            self.value_imports.insert(spec.clone());
+            self.facts.push(RawFact::new(
+                REL_IMPORT,
+                vec![RawValue::str(self.rel_path), RawValue::str(spec)],
+            ));
+        }
+        walk::walk_import_expression(self, node);
+    }
+
     fn visit_export_named_declaration(&mut self, node: &ExportNamedDeclaration<'b>) {
         if let Some(src) = &node.source {
             let spec = src.value.as_str();
+            let is_type_only = node.export_kind == ImportOrExportKind::Type
+                || (!node.specifiers.is_empty()
+                    && node
+                        .specifiers
+                        .iter()
+                        .all(|s| s.export_kind == ImportOrExportKind::Type));
+            if is_type_only {
+                self.type_only_imports.insert(spec.to_owned());
+            } else {
+                self.value_imports.insert(spec.to_owned());
+            }
             self.facts.push(RawFact::new(
                 REL_IMPORT,
                 vec![RawValue::str(self.rel_path), RawValue::str(spec)],
@@ -366,6 +537,11 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
 
     fn visit_export_all_declaration(&mut self, node: &ExportAllDeclaration<'b>) {
         let spec = node.source.value.as_str();
+        if node.export_kind == ImportOrExportKind::Type {
+            self.type_only_imports.insert(spec.to_owned());
+        } else {
+            self.value_imports.insert(spec.to_owned());
+        }
         self.facts.push(RawFact::new(
             REL_IMPORT,
             vec![RawValue::str(self.rel_path), RawValue::str(spec)],
@@ -609,6 +785,7 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                         ],
                     ));
                 }
+                self.push_call_args(line, col, name, &node.arguments);
             }
             Expression::StaticMemberExpression(member) => {
                 let receiver = expr_chain(&member.object);
@@ -642,41 +819,101 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                     ));
                 }
                 self.push_loop_call(line, col, &full);
-                if matches!(method, "skip" | "fixme" | "todo")
-                    && matches!(receiver.as_str(), "test" | "it" | "describe" | "suite")
-                {
-                    self.facts.push(RawFact::new(
-                        REL_IGNORED_TEST,
-                        vec![
-                            RawValue::str(self.rel_path),
-                            RawValue::int(line),
-                            RawValue::int(col),
-                            RawValue::str(&full),
-                        ],
-                    ));
-                }
+                self.push_call_args(line, col, &full, &node.arguments);
             }
             _ => {}
         }
         walk::walk_call_expression(self, node);
     }
 
-    fn visit_member_expression(&mut self, node: &MemberExpression<'b>) {
-        if let MemberExpression::StaticMemberExpression(member) = node {
-            let receiver = expr_chain(&member.object);
-            let prop = member.property.name.as_str();
-            if receiver == "window" || receiver == "globalThis" {
-                let (line, col) = self.offset_line_col(member.span.start);
+    fn visit_method_definition(&mut self, node: &MethodDefinition<'b>) {
+        if let Some(name) = node.key.static_name() {
+            let name_str = name.as_ref();
+            if name_str != "constructor" {
+                let (line, col) = self.offset_line_col(node.key.span().start);
                 self.facts.push(RawFact::new(
-                    REL_TS_GLOBAL_ACCESS,
+                    REL_DEF,
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
                         RawValue::int(col),
-                        RawValue::str(format!("{receiver}.{prop}")),
+                        RawValue::str(name_str),
                     ],
                 ));
             }
+        }
+        walk::walk_method_definition(self, node);
+    }
+
+    fn visit_property_definition(&mut self, node: &PropertyDefinition<'b>) {
+        if matches!(
+            node.value,
+            Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+        ) {
+            if let Some(name) = node.key.static_name() {
+                let (line, col) = self.offset_line_col(node.key.span().start);
+                self.facts.push(RawFact::new(
+                    REL_DEF,
+                    vec![
+                        RawValue::str(self.rel_path),
+                        RawValue::int(line),
+                        RawValue::int(col),
+                        RawValue::str(name.as_ref()),
+                    ],
+                ));
+            }
+        }
+        walk::walk_property_definition(self, node);
+    }
+
+    fn visit_member_expression(&mut self, node: &MemberExpression<'b>) {
+        match node {
+            MemberExpression::StaticMemberExpression(member) => {
+                let receiver = expr_chain(&member.object);
+                let prop = member.property.name.as_str();
+                if receiver == "window" || receiver == "globalThis" {
+                    let (line, col) = self.offset_line_col(member.span.start);
+                    self.facts.push(RawFact::new(
+                        REL_TS_GLOBAL_ACCESS,
+                        vec![
+                            RawValue::str(self.rel_path),
+                            RawValue::int(line),
+                            RawValue::int(col),
+                            RawValue::str(format!("{receiver}.{prop}")),
+                        ],
+                    ));
+                }
+                if is_ignored_test_member(&receiver, prop) {
+                    let (line, col) = self.offset_line_col(member.span.start);
+                    self.facts.push(RawFact::new(
+                        REL_IGNORED_TEST,
+                        vec![
+                            RawValue::str(self.rel_path),
+                            RawValue::int(line),
+                            RawValue::int(col),
+                            RawValue::str(format!("{receiver}.{prop}")),
+                        ],
+                    ));
+                }
+            }
+            MemberExpression::ComputedMemberExpression(member) => {
+                if let Some(prop) = static_string_expr(&member.expression) {
+                    let receiver = expr_chain(&member.object);
+                    if is_ignored_test_member(&receiver, &prop) {
+                        let (line, col) = self.offset_line_col(member.span.start);
+                        self.facts.push(RawFact::new(
+                            REL_IGNORED_TEST,
+                            vec![
+                                RawValue::str(self.rel_path),
+                                RawValue::int(line),
+                                RawValue::int(col),
+                                RawValue::str(format!("{receiver}.{prop}")),
+                            ],
+                        ));
+                    }
+                }
+            }
+            MemberExpression::PrivateFieldExpression(_) => {}
         }
         walk::walk_member_expression(self, node);
     }
@@ -731,508 +968,8 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProcessBinding {
-    Namespace { invalid_apis: BTreeSet<String> },
-    Api(String),
-    Shadow,
-    Ambiguous,
-}
-
-#[derive(Debug, Default)]
-struct ProcessScope {
-    bindings: BTreeMap<String, ProcessBinding>,
-}
-
-impl ProcessScope {
-    fn bind(&mut self, name: &str, binding: ProcessBinding) {
-        match self.bindings.get(name).cloned() {
-            None => {
-                self.bindings.insert(name.to_owned(), binding);
-            }
-            Some(existing) => {
-                if existing != binding {
-                    self.bindings
-                        .insert(name.to_owned(), ProcessBinding::Ambiguous);
-                }
-            }
-        }
-    }
-}
-
-struct ProcessSpawnCollector {
-    scopes: Vec<ProcessScope>,
-    calls: BTreeMap<u32, (String, String)>,
-    require_reassigned: bool,
-}
-
-impl ProcessSpawnCollector {
-    fn new() -> Self {
-        Self {
-            scopes: vec![ProcessScope::default()],
-            calls: BTreeMap::new(),
-            require_reassigned: false,
-        }
-    }
-
-    fn push_scope(&mut self) {
-        self.scopes.push(ProcessScope::default());
-    }
-
-    fn pop_scope(&mut self) {
-        if self.scopes.len() > 1 {
-            self.scopes.pop();
-        }
-    }
-
-    fn bind(&mut self, name: &str, binding: ProcessBinding) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.bind(name, binding);
-        }
-    }
-
-    fn lookup(&self, name: &str) -> Option<ProcessBinding> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(binding) = scope.bindings.get(name) {
-                return Some(binding.clone());
-            }
-        }
-        None
-    }
-
-    fn reassign(&mut self, name: &str) {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(binding) = scope.bindings.get_mut(name) {
-                *binding = ProcessBinding::Ambiguous;
-                return;
-            }
-        }
-    }
-
-    fn reassign_member(&mut self, object: &str, api: &str) {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(binding) = scope.bindings.get_mut(object) {
-                if let ProcessBinding::Namespace { invalid_apis } = binding {
-                    invalid_apis.insert(api.to_owned());
-                }
-                return;
-            }
-        }
-    }
-
-    fn reassign_assignment_target(&mut self, target: &AssignmentTarget<'_>) {
-        match target {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                if id.name.as_str() == "require" {
-                    self.require_reassigned = true;
-                } else {
-                    self.reassign(id.name.as_str());
-                }
-            }
-            AssignmentTarget::StaticMemberExpression(member) => {
-                if let Expression::Identifier(object) = member.object.without_parentheses() {
-                    let api = member.property.name.as_str();
-                    if is_process_api(api) {
-                        self.reassign_member(object.name.as_str(), api);
-                    }
-                }
-            }
-            AssignmentTarget::ComputedMemberExpression(member) => {
-                if let Expression::Identifier(object) = member.object.without_parentheses() {
-                    if let Some(api) = member.static_property_name() {
-                        if is_process_api(api.as_ref()) {
-                            self.reassign_member(object.name.as_str(), api.as_ref());
-                        }
-                    } else {
-                        self.reassign(object.name.as_str());
-                    }
-                }
-            }
-            AssignmentTarget::ArrayAssignmentTarget(array) => {
-                for element in (&array.elements).into_iter().flatten() {
-                    if let Some(id) = element.identifier() {
-                        if id.name.as_str() == "require" {
-                            self.require_reassigned = true;
-                        } else {
-                            self.reassign(id.name.as_str());
-                        }
-                    }
-                }
-                if let Some(rest) = &array.rest {
-                    self.reassign_assignment_target(&rest.target);
-                }
-            }
-            AssignmentTarget::ObjectAssignmentTarget(object) => {
-                for prop in &object.properties {
-                    match prop {
-                        oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
-                            prop,
-                        ) => {
-                            if prop.binding.name.as_str() == "require" {
-                                self.require_reassigned = true;
-                            } else {
-                                self.reassign(prop.binding.name.as_str());
-                            }
-                        }
-                        oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(
-                            prop,
-                        ) => {
-                            if let Some(id) = prop.binding.identifier() {
-                                if id.name.as_str() == "require" {
-                                    self.require_reassigned = true;
-                                } else {
-                                    self.reassign(id.name.as_str());
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(rest) = &object.rest {
-                    self.reassign_assignment_target(&rest.target);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn require_resolved(&self) -> bool {
-        if self.require_reassigned {
-            return false;
-        }
-        self.lookup("require").is_none()
-    }
-
-    fn exact_require_module(&self, expr: &Expression<'_>) -> Option<&'static str> {
-        match expr.without_parentheses() {
-            Expression::CallExpression(call) => {
-                let literal = call.common_js_require()?;
-                canonical_child_process_module(literal.value.as_str())
-            }
-            _ => None,
-        }
-    }
-
-    fn import_is_type_only(&self, node: &ImportDeclaration<'_>) -> bool {
-        node.import_kind == ImportOrExportKind::Type
-    }
-
-    fn binding_names_from_formal_parameters(&mut self, node: &Function<'_>) {
-        if let Some(id) = &node.id {
-            self.bind(id.name.as_str(), ProcessBinding::Shadow);
-        }
-        for param in &node.params.items {
-            self.bind_names_shadow(&param.pattern);
-        }
-        if let Some(rest) = &node.params.rest {
-            self.bind_names_shadow(&rest.argument);
-        }
-    }
-
-    fn binding_names_from_arrow_parameters(&mut self, node: &ArrowFunctionExpression<'_>) {
-        for param in &node.params.items {
-            self.bind_names_shadow(&param.pattern);
-        }
-        if let Some(rest) = &node.params.rest {
-            self.bind_names_shadow(&rest.argument);
-        }
-    }
-
-    fn bind_names_shadow(&mut self, pattern: &BindingPattern<'_>) {
-        match &pattern.kind {
-            BindingPatternKind::BindingIdentifier(id) => {
-                self.bind(id.name.as_str(), ProcessBinding::Shadow);
-            }
-            BindingPatternKind::AssignmentPattern(assignment) => {
-                self.bind_names_shadow(&assignment.left);
-            }
-            BindingPatternKind::ObjectPattern(object) => {
-                for prop in &object.properties {
-                    self.bind_names_shadow(&prop.value);
-                }
-                if let Some(rest) = &object.rest {
-                    self.bind_names_shadow(&rest.argument);
-                }
-            }
-            BindingPatternKind::ArrayPattern(array) => {
-                for element in (&array.elements).into_iter().flatten() {
-                    self.bind_names_shadow(element);
-                }
-                if let Some(rest) = &array.rest {
-                    self.bind_names_shadow(&rest.argument);
-                }
-            }
-        }
-    }
-
-    fn bind_names_from_require_object_pattern(
-        &mut self,
-        pattern: &oxc_ast::ast::ObjectPattern<'_>,
-    ) {
-        for prop in &pattern.properties {
-            if let Some(key) = prop.key.static_name() {
-                if is_process_api(key.as_ref()) {
-                    match &prop.value.kind {
-                        BindingPatternKind::BindingIdentifier(id) => {
-                            self.bind(
-                                id.name.as_str(),
-                                ProcessBinding::Api(key.as_ref().to_owned()),
-                            );
-                        }
-                        BindingPatternKind::AssignmentPattern(assignment) => {
-                            if let BindingPatternKind::BindingIdentifier(id) = &assignment.left.kind
-                            {
-                                self.bind(
-                                    id.name.as_str(),
-                                    ProcessBinding::Api(key.as_ref().to_owned()),
-                                );
-                            } else {
-                                self.bind_names_shadow(&assignment.left);
-                            }
-                        }
-                        _ => self.bind_names_shadow(&prop.value),
-                    }
-                } else {
-                    self.bind_names_shadow(&prop.value);
-                }
-            } else {
-                self.bind_names_shadow(&prop.value);
-            }
-        }
-        if let Some(rest) = &pattern.rest {
-            self.bind_names_shadow(&rest.argument);
-        }
-    }
-}
-
-fn canonical_child_process_module(text: &str) -> Option<&'static str> {
-    match text {
-        "child_process" | "node:child_process" => Some("child_process"),
-        _ => None,
-    }
-}
-
-fn is_process_api(name: &str) -> bool {
-    matches!(
-        name,
-        "spawn" | "spawnSync" | "exec" | "execSync" | "execFile" | "execFileSync" | "fork"
-    )
-}
-
-impl<'b> Visit<'b> for ProcessSpawnCollector {
-    fn visit_program(&mut self, node: &Program<'b>) {
-        walk::walk_program(self, node);
-    }
-
-    fn visit_import_declaration(&mut self, node: &ImportDeclaration<'b>) {
-        let spec = node.source.value.as_str();
-        let canonical = canonical_child_process_module(spec);
-        if !self.import_is_type_only(node) {
-            if let Some(specs) = &node.specifiers {
-                for item in specs {
-                    match item {
-                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                            let local = s.local.name.as_str();
-                            let imported = s.imported.name().as_str();
-                            if canonical.is_some()
-                                && s.import_kind == ImportOrExportKind::Value
-                                && is_process_api(imported)
-                            {
-                                self.bind(local, ProcessBinding::Api(imported.to_owned()));
-                            } else {
-                                self.bind(local, ProcessBinding::Shadow);
-                            }
-                        }
-                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                            let local = s.local.name.as_str();
-                            if canonical.is_some() {
-                                self.bind(
-                                    local,
-                                    ProcessBinding::Namespace {
-                                        invalid_apis: BTreeSet::new(),
-                                    },
-                                );
-                            } else {
-                                self.bind(local, ProcessBinding::Shadow);
-                            }
-                        }
-                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                            let local = s.local.name.as_str();
-                            if canonical.is_some() {
-                                self.bind(
-                                    local,
-                                    ProcessBinding::Namespace {
-                                        invalid_apis: BTreeSet::new(),
-                                    },
-                                );
-                            } else {
-                                self.bind(local, ProcessBinding::Shadow);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        walk::walk_import_declaration(self, node);
-    }
-
-    fn visit_function(&mut self, node: &Function<'b>, flags: oxc_syntax::scope::ScopeFlags) {
-        self.push_scope();
-        self.binding_names_from_formal_parameters(node);
-        walk::walk_function(self, node, flags);
-        self.pop_scope();
-    }
-
-    fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'b>) {
-        self.push_scope();
-        self.binding_names_from_arrow_parameters(node);
-        walk::walk_arrow_function_expression(self, node);
-        self.pop_scope();
-    }
-
-    fn visit_block_statement(&mut self, node: &BlockStatement<'b>) {
-        self.push_scope();
-        walk::walk_block_statement(self, node);
-        self.pop_scope();
-    }
-
-    fn visit_variable_declarator(&mut self, node: &VariableDeclarator<'b>) {
-        match &node.id.kind {
-            BindingPatternKind::BindingIdentifier(id) => {
-                let name = id.name.as_str();
-                if let Some(init) = &node.init {
-                    if self.exact_require_module(init).is_some() {
-                        if self.require_resolved() {
-                            self.bind(
-                                name,
-                                ProcessBinding::Namespace {
-                                    invalid_apis: BTreeSet::new(),
-                                },
-                            );
-                        } else {
-                            self.bind(name, ProcessBinding::Shadow);
-                        }
-                    } else {
-                        self.bind(name, ProcessBinding::Shadow);
-                    }
-                } else {
-                    self.bind(name, ProcessBinding::Shadow);
-                }
-            }
-            BindingPatternKind::ObjectPattern(object) => {
-                if let Some(init) = &node.init {
-                    if self.exact_require_module(init).is_some() && self.require_resolved() {
-                        self.bind_names_from_require_object_pattern(object);
-                    } else {
-                        self.bind_names_shadow(&node.id);
-                    }
-                } else {
-                    self.bind_names_shadow(&node.id);
-                }
-            }
-            BindingPatternKind::ArrayPattern(_) => {
-                self.bind_names_shadow(&node.id);
-            }
-            BindingPatternKind::AssignmentPattern(_) => {
-                self.bind_names_shadow(&node.id);
-            }
-        }
-        walk::walk_variable_declarator(self, node);
-    }
-
-    fn visit_assignment_expression(&mut self, node: &AssignmentExpression<'b>) {
-        self.reassign_assignment_target(&node.left);
-        walk::walk_assignment_expression(self, node);
-    }
-
-    fn visit_update_expression(&mut self, node: &UpdateExpression<'b>) {
-        match &node.argument {
-            SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
-                if id.name.as_str() == "require" {
-                    self.require_reassigned = true;
-                } else {
-                    self.reassign(id.name.as_str());
-                }
-            }
-            SimpleAssignmentTarget::StaticMemberExpression(member) => {
-                if let Expression::Identifier(object) = member.object.without_parentheses() {
-                    let api = member.property.name.as_str();
-                    if is_process_api(api) {
-                        self.reassign_member(object.name.as_str(), api);
-                    }
-                }
-            }
-            SimpleAssignmentTarget::ComputedMemberExpression(member) => {
-                if let Expression::Identifier(object) = member.object.without_parentheses() {
-                    if let Some(api) = member.static_property_name() {
-                        if is_process_api(api.as_ref()) {
-                            self.reassign_member(object.name.as_str(), api.as_ref());
-                        }
-                    } else {
-                        self.reassign(object.name.as_str());
-                    }
-                }
-            }
-            _ => {}
-        }
-        walk::walk_update_expression(self, node);
-    }
-
-    fn visit_call_expression(&mut self, node: &CallExpression<'b>) {
-        match &node.callee {
-            Expression::Identifier(id) => {
-                let name = id.name.as_str();
-                if let Some(ProcessBinding::Api(api)) = self.lookup(name) {
-                    self.calls
-                        .insert(node.span.start, ("child_process".to_owned(), api));
-                }
-            }
-            Expression::StaticMemberExpression(member) => {
-                let api = member.property.name.as_str();
-                if !is_process_api(api) {
-                    walk::walk_call_expression(self, node);
-                    return;
-                }
-                match &member.object {
-                    Expression::Identifier(id) => {
-                        let name = id.name.as_str();
-                        if let Some(ProcessBinding::Namespace { invalid_apis }) = self.lookup(name)
-                        {
-                            if !invalid_apis.contains(api) {
-                                self.calls.insert(
-                                    node.span.start,
-                                    ("child_process".to_owned(), api.to_owned()),
-                                );
-                            }
-                        }
-                    }
-                    Expression::CallExpression(require_call) => {
-                        if let Some(literal) = require_call.common_js_require() {
-                            if let Some(module) =
-                                canonical_child_process_module(literal.value.as_str())
-                            {
-                                if self.require_resolved() {
-                                    self.calls.insert(
-                                        node.span.start,
-                                        (module.to_owned(), api.to_owned()),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        walk::walk_call_expression(self, node);
-    }
-}
-
-fn collect_process_spawn_calls(program: &Program<'_>) -> BTreeMap<u32, (String, String)> {
-    let mut collector = ProcessSpawnCollector::new();
-    collector.visit_program(program);
-    collector.calls
-}
+mod process_spawn;
+use process_spawn::collect_process_spawn_calls;
 
 fn expr_chain(expr: &Expression<'_>) -> String {
     match expr {
@@ -1271,6 +1008,15 @@ fn is_ts_test_path(rel_path: &str) -> bool {
         || rel_path.starts_with("tests/")
         || rel_path.contains("/tests/")
         || rel_path.contains("/__tests__/")
+}
+
+fn is_ignored_test_member(receiver: &str, prop: &str) -> bool {
+    let root = receiver.split('.').next().unwrap_or(receiver);
+    matches!(prop, "skip" | "fixme" | "todo")
+        && matches!(
+            root,
+            "test" | "it" | "describe" | "suite" | "sharedTest" | "bench" | "context"
+        )
 }
 
 fn extract_ts_comments_and_suppressions(rel_path: &str, source: &str, facts: &mut Vec<RawFact>) {

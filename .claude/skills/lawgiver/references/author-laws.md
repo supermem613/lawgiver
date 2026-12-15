@@ -11,9 +11,24 @@ lawgiver schema enforce
 
 Every public flag uses one hyphen and one ASCII letter, for example `-l`, `-n`, `-m`, `-U`, `-z`, `-b`, `-r`, and `-f`. Long flags and multi-character flags are invalid.
 
-Use `lawgiver test -n <index>` for exact case selection, `lawgiver test -n <index> -m` for exact mutation proof, and `lawgiver test -l <law-id>` for law filtering.
+Use `lawgiver test -n <index>` for exact case selection, `lawgiver test -n <index> -m` for exact mutation proof, and `lawgiver test -l <law-id>` for law filtering. For `lawgiver enforce`, pass repeatable `-l <law-id>` flags to run a subset of laws; there is no `-L <file>` flag.
 
 Mismatch output must include `reproArgs`, the exact argument vector for reproducing it. A mismatch is exit `1`. Invalid setup or law-filter failure is exit `2`, and a filtered case is `notRun`.
+
+## Key Contract Relations
+
+Query `lawgiver schema -r` for exact arities. High-leverage contract relations include:
+
+- `import_resolved(FromFile, ToFile)` and `import_cycle(FileA, FileB)`: resolved TS/JS and Rust module edges (supporting `tsconfig.json` path aliases, relative and dynamic TS/JS imports, and Rust `crate::`/`super::`/`self::` module paths while excluding bare external packages and inline Rust `#[cfg(test)]` imports from runtime cycles) and SCC cycle pairs.
+- `dir_entry_count(Dir, Lang, DirectFiles, DirectSubdirs, TotalEntries)`: per-directory counts of direct source files and non-empty immediate subdirectories for each language. Omit `@lang` on laws that emit `violation(Dir, ...)` because `Dir` is a directory path rather than a file path and `Lang` is matched directly in the relation.
+- `rust_path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)`: alias-expanded Rust path references (`use`, `fn_param`, `type`, `expr_path`) with borrow state (`&T`) and normalized enclosing `#[cfg(...)]` guard stack.
+- `ts_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)`: static call arguments in TS/JS for single-owner state-file and API contracts.
+- `def(File, Line, Col, Name)`: top-level functions, arrow/function variables, class methods, and arrow/function class properties.
+- `ignored_test(File, Line, Col, Kind)`: skipped tests, including computed (`describe["skip"]`) and aliased (`const s = it.skip`) forms.
+- `data_parse_error(File, Line, Error)`: fail-closed parse errors on malformed JSON, JSONC, YAML, or TOML files. `.json` and `.jsonc` files accept JSONC comments and trailing commas.
+- `git_base_data_value(File, KeyPath, BaseValue)`: flattened data values from the git base ref for anti-downgrade config locks (see `examples/ci-guard.dl`).
+
+Note: workspace scanning excludes `.lawgiver/` from `repo_file/1` by default so laws are not linted as source files. Guard `!starts_with(RefPath, ".lawgiver/")` in registry path-existence laws.
 
 ## Directives
 
@@ -47,15 +62,17 @@ Do not describe or support older baseline formats.
 
 ## Golden Registries
 
-Root `golden_paths.json` may use Gort-style `paths` and `guard_paths` arrays. Keep native `.dl` laws and extractors authoritative. The registry is an orchestration aid and may not replace validation or enforcement.
+Root `golden_paths.json` may use `paths` and `guard_paths` arrays. Keep native `.dl` laws and extractors authoritative. The registry is an orchestration aid and may not replace validation or enforcement.
 
 Register files that native guards cannot or should not infer. When adding a golden registry entry, ensure the native law can prove or audit the file and add a regression case.
 
-## Precision
+## Precision and Performance
 
-- Prefer AST relations over raw text.
-- Tag `@lang` whenever possible.
-- Scope test and boundary exceptions in `.dl`.
+- Prefer AST and structured data relations over raw text.
+- Pair config-value laws with a `data_parse_error/3` law so malformed configs fail closed.
+- Tag `@lang` narrowly (such as `@lang json` or `@lang ts`) so Lawgiver skips unrelated files.
+- Put selective file filters (`File == "..."` or `matches(File, ...)`) before wide joins (`import_resolved`, `json_value`, `data_value`) and check `slowestLaws` via `lawgiver enforce -U -z`.
+- Copy legacy linter ignore scope (`scripts/`, `tests/`, `e2e/`, `*.test.*`, `*.stories.*`) into `.dl` carve-outs explicitly.
 - Put exact `expect_lines` in sibling tests.
 - Heuristic laws require 15 or more diverse hard negatives.
 - Shadow findings require manual review. There is no auto-promotion.

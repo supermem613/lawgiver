@@ -1,6 +1,6 @@
 # Golden Registry
 
-Gort-style repositories may keep a root `golden_paths.json`:
+Repositories may keep a root `golden_paths.json`:
 
 ```json
 {

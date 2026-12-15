@@ -1235,6 +1235,7 @@ violation(F, L, C, N) :- call(F, L, C, N), N = "bad".
             repeat: None,
             fixture: None,
             files: BTreeMap::new(),
+            base_files: BTreeMap::new(),
             fixtures: BTreeMap::new(),
             hook: None,
             markers: Vec::new(),

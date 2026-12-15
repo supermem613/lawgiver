@@ -34,5 +34,6 @@ CI gates should:
 - Run corpus tests and reject assertion or metric mismatch.
 - Reject invalid law syntax or setup with status `2`.
 - Enforce baseline v2 without weakening exact severity.
+- Use repeatable `-l <law-id>` flags for scoped npm/CI scripts (`lawgiver enforce -U -l <id1> -l <id2> -z`); `enforce` does not support a `-L <file>` flag.
 - Run `lawgiver diff -r origin/main` to reject law deletion, disablement, severity weakening, or policy relaxation.
-- Profile recursive or regex-heavy laws with `-z` or `-Z`.
+- Profile recursive, graph, or regex-heavy laws with `-z` or `-Z` and inspect `slowestLaws`.

@@ -1267,12 +1267,12 @@ mod tests {
 
     #[test]
     fn rejects_long_and_multi_char_flags() {
-        let args: Vec<String> = vec!["enforce".into(), "--pack".into(), "soda".into()];
+        let args: Vec<String> = vec!["enforce".into(), "--pack".into(), "app".into()];
         let err = parse_cli(&args).expect_err("must reject --pack");
         assert_eq!(err.code, "invalid_args");
         assert!(err.hint.unwrap().contains("Matrix v5"));
 
-        let args2: Vec<String> = vec!["enforce".into(), "-pack".into(), "soda".into()];
+        let args2: Vec<String> = vec!["enforce".into(), "-pack".into(), "app".into()];
         let err2 = parse_cli(&args2).expect_err("must reject -pack");
         assert_eq!(err2.code, "invalid_args");
     }
@@ -1283,7 +1283,7 @@ mod tests {
             "-z".into(),
             "enforce".into(),
             "-l".into(),
-            "soda/no-unsafe-code,core/no-lint-suppression".into(),
+            "app/no-unsafe-code,core/no-lint-suppression".into(),
             "-N".into(),
             "src".into(),
         ];
@@ -1296,7 +1296,7 @@ mod tests {
         };
         assert_eq!(
             opts.laws,
-            vec!["soda/no-unsafe-code", "core/no-lint-suppression"]
+            vec!["app/no-unsafe-code", "core/no-lint-suppression"]
         );
         assert!(opts.no_cache);
         assert_eq!(opts.paths, vec!["src"]);

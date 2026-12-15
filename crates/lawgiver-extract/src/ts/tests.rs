@@ -3,7 +3,7 @@ use std::path::Path;
 
 #[test]
 fn process_spawn_extractor_version_invalidates_cached_facts() {
-    assert_eq!(TsExtractor::new().version(), "4");
+    assert_eq!(TsExtractor::new().version(), "7");
 }
 
 #[test]
@@ -213,4 +213,145 @@ function shadow(shadowed) {
     assert!(!unclosed
         .iter()
         .any(|fact| fact.relation == REL_PROCESS_SPAWN));
+}
+
+#[test]
+fn extracts_dynamic_literal_import_and_ts_call_args() {
+    let ext = TsExtractor::new();
+    let src = concat!(
+        "async function load(name: string) {\n",
+        "  const a = await import('./lazy-panel');\n",
+        "  const b = await import(`@/features/modal`);\n",
+        "  const c = await import(name);\n",
+        "  fs.writeFileSync('out.json', data, -1, true, IPC.SAVE, fn());\n",
+        "  return [a, b, c];\n",
+        "}\n"
+    );
+    let facts = ext
+        .extract(&ExtractInput {
+            rel_path: "src/loader.ts",
+            abs_path: Path::new("src/loader.ts"),
+            source: src,
+            content_hash: "dyn1",
+        })
+        .expect("extract");
+
+    let imports: Vec<&str> = facts
+        .iter()
+        .filter(|f| f.relation == REL_IMPORT)
+        .filter_map(|f| match f.args.get(1) {
+            Some(RawValue::Str(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(imports.contains(&"./lazy-panel"));
+    assert!(imports.contains(&"@/features/modal"));
+    assert_eq!(imports.len(), 2, "non-literal dynamic import must not emit import()");
+
+    let call_args: Vec<(i64, &str, &str)> = facts
+        .iter()
+        .filter(|f| {
+            f.relation == REL_TS_CALL_ARG
+                && f.args.get(3) == Some(&RawValue::Str("fs.writeFileSync".into()))
+        })
+        .filter_map(|f| match (f.args.get(4), f.args.get(5), f.args.get(6)) {
+            (Some(RawValue::Int(i)), Some(RawValue::Str(k)), Some(RawValue::Str(v))) => {
+                Some((*i, k.as_str(), v.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        call_args,
+        vec![
+            (0, "string", "out.json"),
+            (1, "ident", "data"),
+            (2, "int", "-1"),
+            (3, "bool", "true"),
+            (4, "path", "IPC.SAVE"),
+            (5, "expr", "fn()"),
+        ]
+    );
+}
+
+#[test]
+fn emits_import_type_only_for_pure_type_imports() {
+    let ext = TsExtractor::new();
+    let content = r#"
+import type { A } from './type-only';
+import { type B } from './inline-type-only';
+import { type C, val } from './mixed';
+import type { D } from './both';
+import { run } from './both';
+export type { E } from './reexport-type';
+"#;
+    let facts = ext
+        .extract(&ExtractInput {
+            rel_path: "src/app.ts",
+            abs_path: Path::new("src/app.ts"),
+            source: content,
+            content_hash: "h",
+        })
+        .expect("extract");
+
+    let type_only: Vec<&str> = facts
+        .iter()
+        .filter(|f| f.relation == lawgiver_core::facts::REL_IMPORT_TYPE)
+        .filter_map(|f| match f.args.get(1) {
+            Some(RawValue::Str(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        type_only,
+        vec!["./inline-type-only", "./reexport-type", "./type-only"]
+    );
+}
+
+#[test]
+fn emits_defs_for_class_methods_and_ignored_tests_for_computed_or_aliased_members() {
+    let ext = TsExtractor::new();
+    let content = r#"
+class Parser {
+  constructor() {}
+  readYamlFrontmatterFields(raw: string) { return raw; }
+  wrapUntrusted = (s: string) => s;
+}
+describe["skip"]("computed", () => {});
+const aliased = cond ? describe.skip : describe;
+sharedTest.skip("shared", () => {});
+"#;
+    let facts = ext
+        .extract(&ExtractInput {
+            rel_path: "src/parser.test.ts",
+            abs_path: Path::new("src/parser.test.ts"),
+            source: content,
+            content_hash: "h",
+        })
+        .expect("extract");
+
+    let defs: Vec<&str> = facts
+        .iter()
+        .filter(|f| f.relation == lawgiver_core::facts::REL_DEF)
+        .filter_map(|f| match f.args.get(3) {
+            Some(RawValue::Str(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(defs.contains(&"readYamlFrontmatterFields"), "defs={defs:?}");
+    assert!(defs.contains(&"wrapUntrusted"), "defs={defs:?}");
+    assert!(!defs.contains(&"constructor"), "defs={defs:?}");
+
+    let ignored: Vec<&str> = facts
+        .iter()
+        .filter(|f| f.relation == lawgiver_core::facts::REL_IGNORED_TEST)
+        .filter_map(|f| match f.args.get(3) {
+            Some(RawValue::Str(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ignored,
+        vec!["describe.skip", "describe.skip", "sharedTest.skip"]
+    );
 }

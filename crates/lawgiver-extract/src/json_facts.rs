@@ -18,7 +18,7 @@ pub struct JsonExtractor {
 impl JsonExtractor {
     pub fn new() -> Self {
         Self {
-            extensions: vec![".json".into()],
+            extensions: vec![".json".into(), ".jsonc".into()],
             emits: vec![
                 REL_FILE.into(),
                 REL_LINE_COUNT.into(),
@@ -47,7 +47,7 @@ impl Extractor for JsonExtractor {
     }
 
     fn version(&self) -> &str {
-        "4"
+        "5"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -78,8 +78,18 @@ impl Extractor for JsonExtractor {
             vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
         ));
 
+        // Strip JSONC comments (`//`, `/* */`) and trailing commas while preserving newlines
+        // so strict RFC 8259 validation and spanned line numbers stay exact.
+        let cleaned = match strip_jsonc(input.source) {
+            Ok(text) => text,
+            Err((line, msg)) => {
+                emit_data_parse_error(input.rel_path, REL_JSON_PARSE_ERROR, line, &msg, &mut facts);
+                return Ok(facts);
+            }
+        };
+
         // Validate strictly with serde_json first for full RFC 8259 fidelity and legacy `json_value` projection.
-        let validated = match serde_json::from_str::<serde_json::Value>(input.source) {
+        let validated = match serde_json::from_str::<serde_json::Value>(&cleaned) {
             Ok(val) => val,
             Err(err) => {
                 emit_data_parse_error(
@@ -93,8 +103,8 @@ impl Extractor for JsonExtractor {
             }
         };
 
-        let lines = LineIndex::new(input.source);
-        let mut parser = SpannedJsonParser::new(input.source, &lines);
+        let lines = LineIndex::new(&cleaned);
+        let mut parser = SpannedJsonParser::new(&cleaned, &lines);
         match parser.parse_value() {
             Ok(root) => {
                 emit_data_documents(input.rel_path, None, &[root], &mut facts);
@@ -108,6 +118,134 @@ impl Extractor for JsonExtractor {
         }
         Ok(facts)
     }
+}
+
+/// Strips JSONC `//` line comments, `/* ... */` block comments, and valid trailing commas
+/// before `}` or `]` while preserving every `\n` so 1-based line numbers remain identical.
+pub fn strip_jsonc(src: &str) -> Result<String, (i64, String)> {
+    let bytes = src.as_bytes();
+    let mut i = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut line: i64 = 1;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                let esc = bytes[i];
+                if esc == b'\n' {
+                    line += 1;
+                }
+                no_comments.push(esc);
+            } else if b == b'"' {
+                in_string = false;
+            } else if b == b'\n' {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            no_comments.push(b' ');
+            no_comments.push(b' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                no_comments.push(b' ');
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start_line = line;
+            no_comments.push(b' ');
+            no_comments.push(b' ');
+            i += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    no_comments.push(b' ');
+                    no_comments.push(b' ');
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    no_comments.push(b'\n');
+                } else if bytes[i] == b'\r' {
+                    no_comments.push(b'\r');
+                } else {
+                    no_comments.push(b' ');
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err((start_line, "unterminated block comment in JSONC".into()));
+            }
+        } else {
+            if b == b'\n' {
+                line += 1;
+            }
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+
+    // Pass 2: replace valid trailing commas (preceded by a value token, followed only by
+    // whitespace before `}` or `]`) with spaces so line/column offsets stay unchanged.
+    let mut out = no_comments;
+    let mut j = 0;
+    let mut prev_non_ws: Option<u8> = None;
+    in_string = false;
+    while j < out.len() {
+        let b = out[j];
+        if in_string {
+            if b == b'\\' && j + 1 < out.len() {
+                j += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+                prev_non_ws = Some(b'"');
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < out.len() && matches!(out[k], b' ' | b'\t' | b'\r' | b'\n') {
+                k += 1;
+            }
+            let next_closes = matches!(out.get(k), Some(b'}' | b']'));
+            let prev_is_value = !matches!(prev_non_ws, None | Some(b',' | b'{' | b'['));
+            if next_closes && prev_is_value {
+                out[j] = b' ';
+                j += 1;
+                continue;
+            }
+            prev_non_ws = Some(b',');
+        } else if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            prev_non_ws = Some(b);
+        }
+        j += 1;
+    }
+
+    String::from_utf8(out).map_err(|err| (1, format!("invalid UTF-8 in JSONC: {err}")))
 }
 
 fn flatten_legacy_json_value(
@@ -444,5 +582,90 @@ mod tests {
         assert!(legacy.contains(&("n2", "100.0")));
         assert!(legacy.contains(&("dup", "second")));
         assert!(!legacy.contains(&("dup", "first")));
+    }
+
+    #[test]
+    fn parses_jsonc_comments_and_trailing_commas_with_exact_lines() {
+        let ext = JsonExtractor::new();
+        assert!(ext.extensions().contains(&".jsonc".to_string()));
+        let src = concat!(
+            "{\n",
+            "  // line comment before key\n",
+            "  \"url\": \"https://example.com/*not-comment*/\",\n",
+            "  /* multi-line\n",
+            "     block comment */\n",
+            "  \"rules\": {\n",
+            "    \"no-eval\": \"error\",\n",
+            "  },\n",
+            "  \"items\": [\n",
+            "    \"a\", // inline comment\n",
+            "  ],\n",
+            "}\n"
+        );
+        let facts = ext
+            .extract(&ExtractInput {
+                rel_path: ".oxlintrc.json",
+                abs_path: Path::new(".oxlintrc.json"),
+                source: src,
+                content_hash: "h4",
+            })
+            .expect("extract jsonc");
+
+        assert!(!facts.iter().any(|f| f.relation == REL_DATA_PARSE_ERROR));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_DATA_VALUE
+                && f.args
+                    == vec![
+                        RawValue::str(".oxlintrc.json"),
+                        RawValue::str("url"),
+                        RawValue::str("https://example.com/*not-comment*/"),
+                    ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_DATA_SCALAR
+                && f.args
+                    == vec![
+                        RawValue::str(".oxlintrc.json"),
+                        RawValue::int(7),
+                        RawValue::str("rules.no-eval"),
+                        RawValue::str("error"),
+                        RawValue::str("string"),
+                    ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_DATA_VALUE
+                && f.args
+                    == vec![
+                        RawValue::str(".oxlintrc.json"),
+                        RawValue::str("items[]"),
+                        RawValue::str("a"),
+                    ]
+        }));
+
+        // Unterminated block comment must fail closed with parse error on its start line.
+        let unterminated = ext
+            .extract(&ExtractInput {
+                rel_path: "broken.jsonc",
+                abs_path: Path::new("broken.jsonc"),
+                source: "{\n  /* never closed\n  \"a\": 1\n}\n",
+                content_hash: "h5",
+            })
+            .expect("extract unterminated jsonc");
+        assert!(unterminated.iter().any(|f| {
+            f.relation == REL_DATA_PARSE_ERROR && f.args.get(1) == Some(&RawValue::int(2))
+        }));
+
+        // Double comma must still fail closed.
+        let double_comma = ext
+            .extract(&ExtractInput {
+                rel_path: "double.jsonc",
+                abs_path: Path::new("double.jsonc"),
+                source: "{\"a\": 1, ,}",
+                content_hash: "h6",
+            })
+            .expect("extract double comma");
+        assert!(double_comma
+            .iter()
+            .any(|f| f.relation == REL_DATA_PARSE_ERROR));
     }
 }

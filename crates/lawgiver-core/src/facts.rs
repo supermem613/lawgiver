@@ -12,6 +12,7 @@ pub const REL_CALL: &str = "call";
 pub const REL_METHOD_CALL: &str = "method_call";
 pub const REL_CALL_EDGE: &str = "call_edge";
 pub const REL_IMPORT: &str = "import";
+pub const REL_IMPORT_TYPE: &str = "import_type";
 pub const REL_IMPORT_SYMBOL: &str = "import_symbol";
 pub const REL_EXPORT: &str = "export";
 pub const REL_FN_META: &str = "fn_meta";
@@ -59,8 +60,11 @@ pub const REL_SESSION_EDITED: &str = "session_edited";
 pub const REL_SESSION_TEST_RUN: &str = "session_test_run";
 pub const REL_GIT_CHANGED_FILE: &str = "git_changed_file";
 pub const REL_GIT_CHANGED_LINE: &str = "git_changed_line";
+pub const REL_GIT_BASE_DATA_VALUE: &str = "git_base_data_value";
+pub const REL_IMPORT_RESOLVED: &str = "import_resolved";
 pub const REL_IMPORT_CYCLE: &str = "import_cycle";
 pub const REL_SCC: &str = "scc";
+pub const REL_DIR_ENTRY_COUNT: &str = "dir_entry_count";
 
 // Namespaced language-specific relation names.
 pub const REL_RUST_UNSAFE: &str = "rust_unsafe";
@@ -73,18 +77,23 @@ pub const REL_RUST_DEF: &str = "rust_def";
 pub const REL_RUST_MOD: &str = "rust_mod";
 pub const REL_RUST_CALL_ARG: &str = "rust_call_arg";
 pub const REL_RUST_METHOD_CHAIN: &str = "rust_method_chain";
+pub const REL_RUST_PATH_REF: &str = "rust_path_ref";
 pub const REL_TS_JSX_ATTR: &str = "ts_jsx_attr";
 pub const REL_TS_GLOBAL_ACCESS: &str = "ts_global_access";
+pub const REL_TS_CALL_ARG: &str = "ts_call_arg";
 pub const REL_PROCESS_SPAWN: &str = "process_spawn";
 
 /// Relations emitted directly by the workspace/graph engine rather than a per-file extractor.
 pub const ENGINE_PRODUCER_ID: &str = "engine";
 pub const ENGINE_RELATIONS: &[&str] = &[
     REL_REPO_FILE,
+    REL_IMPORT_RESOLVED,
     REL_IMPORT_CYCLE,
     REL_SCC,
+    REL_DIR_ENTRY_COUNT,
     REL_GIT_CHANGED_FILE,
     REL_GIT_CHANGED_LINE,
+    REL_GIT_BASE_DATA_VALUE,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -240,6 +249,33 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         description: "Normalized `/` relative path for every live non-ignored file in the workspace",
     },
     RelationSpec {
+        name: REL_IMPORT_RESOLVED,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("FromFile", ColumnType::Str),
+            col("TargetFile", ColumnType::Str),
+        ],
+        description: "Intra-repository import edge resolved against workspace files, tsconfig path aliases, and Rust crate/super/self module paths",
+    },
+    RelationSpec {
+        name: REL_DIR_ENTRY_COUNT,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("Dir", ColumnType::Str),
+            col("Lang", ColumnType::Str),
+            col("DirectFiles", ColumnType::Int),
+            col("DirectSubdirs", ColumnType::Int),
+            col("TotalEntries", ColumnType::Int),
+        ],
+        description: "Per-directory count of direct source files and non-empty immediate subdirectories for each language",
+    },
+    RelationSpec {
         name: REL_IMPORT_CYCLE,
         domain: RelationDomain::Workspace,
         scope: RelationScope::Global,
@@ -283,6 +319,19 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Line", ColumnType::Int),
         ],
         description: "1-based added or modified line number from `git diff -U0 HEAD`",
+    },
+    RelationSpec {
+        name: REL_GIT_BASE_DATA_VALUE,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("KeyPath", ColumnType::Str),
+            col("Value", ColumnType::Str),
+        ],
+        description: "Structured data key-value leaf from the git base ref for changed JSON/YAML/TOML files",
     },
     // Cross-language code relations (primitives)
     RelationSpec {
@@ -350,6 +399,15 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         language: None,
         columns: &[col("File", ColumnType::Str), col("Spec", ColumnType::Str)],
         description: "Module, crate, or package import path",
+    },
+    RelationSpec {
+        name: REL_IMPORT_TYPE,
+        domain: RelationDomain::Code,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[col("File", ColumnType::Str), col("Spec", ColumnType::Str)],
+        description: "Compile-time-only type import path (`import type` / `export type`); included in `import_resolved` but excluded from runtime `import_cycle`",
     },
     RelationSpec {
         name: REL_IMPORT_SYMBOL,
@@ -1106,6 +1164,23 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         ],
         description: "Full Rust method-call receiver chain preserving root expression and intermediate method calls",
     },
+    RelationSpec {
+        name: REL_RUST_PATH_REF,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Path", ColumnType::Str),
+            col("Context", ColumnType::Str),
+            col("IsBorrowed", ColumnType::Bool),
+            col("CfgGuard", ColumnType::Str),
+        ],
+        description: "Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard",
+    },
     // Language-specific code relations: TypeScript / JSX
     RelationSpec {
         name: REL_TS_JSX_ATTR,
@@ -1136,6 +1211,24 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Access", ColumnType::Str),
         ],
         description: "Access to browser or Node global object (`window.*`, `document.*`, `process.env`)",
+    },
+    RelationSpec {
+        name: REL_TS_CALL_ARG,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("ts"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Callee", ColumnType::Str),
+            col("ArgIndex", ColumnType::Int),
+            col("ArgKind", ColumnType::Str),
+            col("ArgText", ColumnType::Str),
+            col("InTest", ColumnType::Bool),
+        ],
+        description: "Single-pass syntactic argument passed to a TypeScript/JavaScript function or method call (`string`, `int`, `bool`, `ident`, `expr`)",
     },
     RelationSpec {
         name: REL_PROCESS_SPAWN,

@@ -1,0 +1,144 @@
+schema_version = 1
+laws = ["ci-guard.dl"]
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "fails closed on broken jsonc config"
+law = "ci-guard/fail-closed-config-parse"
+file = ".oxlintrc.json"
+code = """
+{
+  /* unterminated comment
+  "rules": {
+    "no-eval": "error"
+  }
+}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "passes valid jsonc config with comments and trailing commas"
+law = "ci-guard/fail-closed-config-parse"
+file = ".oxlintrc.json"
+code = """
+{
+  // Strict lint config
+  "rules": {
+    "no-eval": "error",
+  },
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "blocks downgrading an error rule to warn"
+law = "ci-guard/no-lint-rule-downgrade"
+changed_files = ["M:.oxlintrc.json"]
+expect = "fail"
+expect_contains = "rules.no-eval"
+[case.base_files]
+".oxlintrc.json" = """
+{
+  // baseline
+  "rules": {
+    "no-eval": "error",
+    "no-console": "warn",
+  }
+}
+"""
+[case.files]
+".oxlintrc.json" = """
+{
+  "rules": {
+    "no-eval": "warn",
+    "no-console": "warn",
+  }
+}
+"""
+
+[[case]]
+name = "blocks deleting an error rule from lint config"
+law = "ci-guard/no-lint-rule-downgrade"
+changed_files = ["M:.oxlintrc.json"]
+expect = "fail"
+expect_contains = "rules.no-eval"
+[case.base_files]
+".oxlintrc.json" = """
+{
+  "rules": {
+    "no-eval": "error"
+  }
+}
+"""
+[case.files]
+".oxlintrc.json" = """
+{
+  "rules": {}
+}
+"""
+
+[[case]]
+name = "allows tightening warn to error and adding new rules"
+law = "ci-guard/no-lint-rule-downgrade"
+changed_files = ["M:.oxlintrc.json"]
+expect = "pass"
+[case.base_files]
+".oxlintrc.json" = """
+{
+  "rules": {
+    "no-eval": "error",
+    "no-console": "warn"
+  }
+}
+"""
+[case.files]
+".oxlintrc.json" = """
+{
+  "rules": {
+    "no-eval": "error",
+    "no-console": "error",
+    "eqeqeq": "error"
+  }
+}
+"""
+
+[[case]]
+name = "blocks cross-zone import via tsconfig alias and dynamic import"
+law = "ci-guard/no-cross-zone-import"
+expect = "fail"
+expect_contains = "src/ui/button.ts"
+[case.files]
+"tsconfig.json" = """
+{
+  /* Path aliases */
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*"],
+    },
+  },
+}
+"""
+"src/ui/button.ts" = "export const Button = () => null;\n"
+"common/helper.ts" = """
+export async function bad() {
+  return import('@/ui/button');
+}
+"""
+
+[[case]]
+name = "allows ui importing common via tsconfig alias"
+law = "ci-guard/no-cross-zone-import"
+expect = "pass"
+[case.files]
+"tsconfig.json" = """
+{
+  "compilerOptions": {
+    "paths": {
+      "@common/*": ["./common/*"]
+    }
+  }
+}
+"""
+"common/helper.ts" = "export const helper = 1;\n"
+"src/ui/button.ts" = "import { helper } from '@common/helper';\nexport const x = helper;\n"

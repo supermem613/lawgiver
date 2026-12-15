@@ -174,7 +174,7 @@ Do not use `process_spawn` as an execution trace. Combine it with shell AST fact
 
 ## Golden Registry
 
-At repository root, Gort-style `golden_paths.json` may contain `paths` and `guard_paths` arrays:
+At repository root, `golden_paths.json` may contain `paths` and `guard_paths` arrays:
 
 ```json
 {
