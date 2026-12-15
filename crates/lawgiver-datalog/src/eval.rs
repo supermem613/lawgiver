@@ -615,6 +615,7 @@ fn eval_clause(
                 filter_applied[idx] = true;
             }
         }
+        let mut inline_runner = InlineFilterRunner::new(&inline_filter_indices, &filters);
 
         let mut next_envs: Vec<SlotEnv> = Vec::new();
         let total_candidates: usize = base_source.map_or(0, FactRelation::len)
@@ -631,7 +632,6 @@ fn eval_clause(
                 .iter()
                 .find_map(|&(c, v)| (c == 0).then_some(v));
             let mut scratch = base_env.clone();
-            let mut regex_compiled = false;
 
             let mut visit_tuple = |tuple: &[FactValue]| -> Result<(), DatalogError> {
                 if tuple.len() != arity {
@@ -646,26 +646,8 @@ fn eval_clause(
                 for &(col, slot) in &new_var_cols {
                     scratch[slot] = Some(tuple[col]);
                 }
-                if !inline_filter_indices.is_empty() {
-                    if !regex_compiled {
-                        precompile_inline_regexes(
-                            &inline_filter_indices,
-                            &filters,
-                            &scratch,
-                            ctx.cache,
-                            ctx.interner,
-                        )?;
-                        regex_compiled = true;
-                    }
-                    if !eval_inline_filters(
-                        &inline_filter_indices,
-                        &filters,
-                        &scratch,
-                        ctx.cache,
-                        ctx.interner,
-                    )? {
-                        return Ok(());
-                    }
+                if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
+                    return Ok(());
                 }
                 next_envs.push(scratch.clone());
                 Ok(())
@@ -688,13 +670,13 @@ fn eval_clause(
                 }
             }
         } else if !join_cols.is_empty() {
-            let mut regex_compiled = false;
             let const_col0 = const_cols
                 .iter()
                 .find_map(|&(c, v)| (c == 0).then_some(v));
             let join_col0_slot = join_cols
                 .iter()
                 .find_map(|&(c, slot)| (c == 0).then_some(slot));
+            let single_col0_join = join_cols.len() == 1 && join_cols[0].0 == 0;
 
             if envs.len() <= total_candidates {
                 // Build hash index on the smaller `envs` side so scanning a large base relation
@@ -707,36 +689,208 @@ fn eval_clause(
                 }
                 let mut scratch = vec![None; num_vars];
 
-                let mut probe_tuple = |tuple: &[FactValue]| -> Result<(), DatalogError> {
-                    if tuple.len() != arity {
-                        return Ok(());
-                    }
-                    if const_cols.iter().any(|&(c, v)| tuple[c] != v) {
-                        return Ok(());
-                    }
-                    if dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]) {
-                        return Ok(());
-                    }
-                    let key = JoinKey::from_tuple(&join_cols, tuple);
-                    if let Some(env_indices) = env_index.get(&key) {
-                        for &env_idx in env_indices {
-                            scratch.copy_from_slice(&envs[env_idx]);
-                            for &(col, slot) in &new_var_cols {
-                                scratch[slot] = Some(tuple[col]);
+                if let Some(base_rows) = base_source {
+                    if let Some(col0_val) = const_col0 {
+                        for tuple in base_rows.range_by_col0(col0_val) {
+                            if tuple.len() != arity
+                                || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                            {
+                                continue;
                             }
-                            if !inline_filter_indices.is_empty() {
-                                if !regex_compiled {
-                                    precompile_inline_regexes(
-                                        &inline_filter_indices,
+                            let key = JoinKey::from_tuple(&join_cols, tuple);
+                            if let Some(env_indices) = env_index.get(&key) {
+                                for &env_idx in env_indices {
+                                    scratch.copy_from_slice(&envs[env_idx]);
+                                    for &(col, slot) in &new_var_cols {
+                                        scratch[slot] = Some(tuple[col]);
+                                    }
+                                    if !inline_runner.matches(
                                         &filters,
                                         &scratch,
                                         ctx.cache,
                                         ctx.interner,
-                                    )?;
-                                    regex_compiled = true;
+                                    )? {
+                                        continue;
+                                    }
+                                    next_envs.push(scratch.clone());
                                 }
-                                if !eval_inline_filters(
-                                    &inline_filter_indices,
+                            }
+                        }
+                    } else if let Some(col0_slot) = join_col0_slot {
+                        // Collect distinct col-0 values from `envs`; when selective, probe
+                        // sorted col-0 ranges in O(K log N) instead of full-scanning the base table.
+                        let mut distinct_col0: Vec<FactValue> = Vec::with_capacity(envs.len());
+                        for env in &envs {
+                            distinct_col0.push(env[col0_slot].expect("bound col0 join var"));
+                        }
+                        distinct_col0.sort_unstable();
+                        distinct_col0.dedup();
+                        if single_col0_join
+                            && distinct_col0.len().saturating_mul(16) < base_rows.len()
+                        {
+                            // Hoist `env_index` lookup (and single-env copy) outside the inner
+                            // col-0 range scan because every tuple in the slice shares `col0_val`.
+                            for col0_val in distinct_col0 {
+                                let Some(env_indices) = env_index.get(&JoinKey::One(col0_val))
+                                else {
+                                    continue;
+                                };
+                                if env_indices.len() == 1 {
+                                    scratch.copy_from_slice(&envs[env_indices[0]]);
+                                    for tuple in base_rows.range_by_col0(col0_val) {
+                                        if tuple.len() != arity
+                                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                            || dup_new_cols
+                                                .iter()
+                                                .any(|&(c, p)| tuple[c] != tuple[p])
+                                        {
+                                            continue;
+                                        }
+                                        for &(col, slot) in &new_var_cols {
+                                            scratch[slot] = Some(tuple[col]);
+                                        }
+                                        if !inline_runner.matches(
+                                            &filters,
+                                            &scratch,
+                                            ctx.cache,
+                                            ctx.interner,
+                                        )? {
+                                            continue;
+                                        }
+                                        next_envs.push(scratch.clone());
+                                    }
+                                } else {
+                                    for tuple in base_rows.range_by_col0(col0_val) {
+                                        if tuple.len() != arity
+                                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                            || dup_new_cols
+                                                .iter()
+                                                .any(|&(c, p)| tuple[c] != tuple[p])
+                                        {
+                                            continue;
+                                        }
+                                        for &env_idx in env_indices {
+                                            scratch.copy_from_slice(&envs[env_idx]);
+                                            for &(col, slot) in &new_var_cols {
+                                                scratch[slot] = Some(tuple[col]);
+                                            }
+                                            if !inline_runner.matches(
+                                                &filters,
+                                                &scratch,
+                                                ctx.cache,
+                                                ctx.interner,
+                                            )? {
+                                                continue;
+                                            }
+                                            next_envs.push(scratch.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        } else if distinct_col0.len().saturating_mul(16) < base_rows.len() {
+                            for col0_val in distinct_col0 {
+                                for tuple in base_rows.range_by_col0(col0_val) {
+                                    if tuple.len() != arity
+                                        || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                        || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                                    {
+                                        continue;
+                                    }
+                                    let key = JoinKey::from_tuple(&join_cols, tuple);
+                                    if let Some(env_indices) = env_index.get(&key) {
+                                        for &env_idx in env_indices {
+                                            scratch.copy_from_slice(&envs[env_idx]);
+                                            for &(col, slot) in &new_var_cols {
+                                                scratch[slot] = Some(tuple[col]);
+                                            }
+                                            if !inline_runner.matches(
+                                                &filters,
+                                                &scratch,
+                                                ctx.cache,
+                                                ctx.interner,
+                                            )? {
+                                                continue;
+                                            }
+                                            next_envs.push(scratch.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for tuple in base_rows {
+                                if tuple.len() != arity
+                                    || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                    || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                                {
+                                    continue;
+                                }
+                                let key = JoinKey::from_tuple(&join_cols, tuple);
+                                if let Some(env_indices) = env_index.get(&key) {
+                                    for &env_idx in env_indices {
+                                        scratch.copy_from_slice(&envs[env_idx]);
+                                        for &(col, slot) in &new_var_cols {
+                                            scratch[slot] = Some(tuple[col]);
+                                        }
+                                        if !inline_runner.matches(
+                                            &filters,
+                                            &scratch,
+                                            ctx.cache,
+                                            ctx.interner,
+                                        )? {
+                                            continue;
+                                        }
+                                        next_envs.push(scratch.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for tuple in base_rows {
+                            if tuple.len() != arity
+                                || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                            {
+                                continue;
+                            }
+                            let key = JoinKey::from_tuple(&join_cols, tuple);
+                            if let Some(env_indices) = env_index.get(&key) {
+                                for &env_idx in env_indices {
+                                    scratch.copy_from_slice(&envs[env_idx]);
+                                    for &(col, slot) in &new_var_cols {
+                                        scratch[slot] = Some(tuple[col]);
+                                    }
+                                    if !inline_runner.matches(
+                                        &filters,
+                                        &scratch,
+                                        ctx.cache,
+                                        ctx.interner,
+                                    )? {
+                                        continue;
+                                    }
+                                    next_envs.push(scratch.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(derived_rows) = derived_source {
+                    for tuple in derived_rows {
+                        let tuple = tuple.as_slice();
+                        if tuple.len() != arity
+                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                            || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                        {
+                            continue;
+                        }
+                        let key = JoinKey::from_tuple(&join_cols, tuple);
+                        if let Some(env_indices) = env_index.get(&key) {
+                            for &env_idx in env_indices {
+                                scratch.copy_from_slice(&envs[env_idx]);
+                                for &(col, slot) in &new_var_cols {
+                                    scratch[slot] = Some(tuple[col]);
+                                }
+                                if !inline_runner.matches(
                                     &filters,
                                     &scratch,
                                     ctx.cache,
@@ -744,47 +898,9 @@ fn eval_clause(
                                 )? {
                                     continue;
                                 }
-                            }
-                            next_envs.push(scratch.clone());
-                        }
-                    }
-                    Ok(())
-                };
-
-                if let Some(base_rows) = base_source {
-                    if let Some(col0_val) = const_col0 {
-                        for tuple in base_rows.range_by_col0(col0_val) {
-                            probe_tuple(tuple)?;
-                        }
-                    } else if let Some(col0_slot) = join_col0_slot {
-                        // Collect distinct col-0 values from `envs`; when selective, probe
-                        // sorted col-0 ranges in O(K log N) instead of full-scanning the base table.
-                        let mut distinct_col0: Vec<FactValue> = Vec::new();
-                        for env in &envs {
-                            distinct_col0.push(env[col0_slot].expect("bound col0 join var"));
-                        }
-                        distinct_col0.sort_unstable();
-                        distinct_col0.dedup();
-                        if distinct_col0.len().saturating_mul(16) < base_rows.len() {
-                            for col0_val in distinct_col0 {
-                                for tuple in base_rows.range_by_col0(col0_val) {
-                                    probe_tuple(tuple)?;
-                                }
-                            }
-                        } else {
-                            for tuple in base_rows {
-                                probe_tuple(tuple)?;
+                                next_envs.push(scratch.clone());
                             }
                         }
-                    } else {
-                        for tuple in base_rows {
-                            probe_tuple(tuple)?;
-                        }
-                    }
-                }
-                if let Some(derived_rows) = derived_source {
-                    for tuple in derived_rows {
-                        probe_tuple(tuple.as_slice())?;
                     }
                 }
             } else {
@@ -835,26 +951,9 @@ fn eval_clause(
                             for &(col, slot) in &new_var_cols {
                                 scratch[slot] = Some(tuple[col]);
                             }
-                            if !inline_filter_indices.is_empty() {
-                                if !regex_compiled {
-                                    precompile_inline_regexes(
-                                        &inline_filter_indices,
-                                        &filters,
-                                        &scratch,
-                                        ctx.cache,
-                                        ctx.interner,
-                                    )?;
-                                    regex_compiled = true;
-                                }
-                                if !eval_inline_filters(
-                                    &inline_filter_indices,
-                                    &filters,
-                                    &scratch,
-                                    ctx.cache,
-                                    ctx.interner,
-                                )? {
-                                    continue;
-                                }
+                            if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)?
+                            {
+                                continue;
                             }
                             next_envs.push(scratch.clone());
                         }
@@ -863,7 +962,6 @@ fn eval_clause(
             }
         } else {
             // Cartesian product (no shared join columns with previous atoms).
-            let mut regex_compiled = false;
             let const_col0 = const_cols
                 .iter()
                 .find_map(|&(c, v)| (c == 0).then_some(v));
@@ -883,26 +981,8 @@ fn eval_clause(
                     for &(col, slot) in &new_var_cols {
                         scratch[slot] = Some(tuple[col]);
                     }
-                    if !inline_filter_indices.is_empty() {
-                        if !regex_compiled {
-                            precompile_inline_regexes(
-                                &inline_filter_indices,
-                                &filters,
-                                &scratch,
-                                ctx.cache,
-                                ctx.interner,
-                            )?;
-                            regex_compiled = true;
-                        }
-                        if !eval_inline_filters(
-                            &inline_filter_indices,
-                            &filters,
-                            &scratch,
-                            ctx.cache,
-                            ctx.interner,
-                        )? {
-                            return Ok(());
-                        }
+                    if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
+                        return Ok(());
                     }
                     next_envs.push(scratch.clone());
                     Ok(())
@@ -1026,64 +1106,214 @@ fn eval_clause(
     Ok(results)
 }
 
-fn precompile_inline_regexes(
-    indices: &[usize],
-    filters: &[CompiledFilter<'_>],
-    env: &[Option<FactValue>],
-    cache: &mut EvalCache,
-    interner: &LocalInterner<'_>,
-) -> Result<(), DatalogError> {
-    for &idx in indices {
-        if let CompiledFilter::StringPred {
-            op: StringPredOp::Matches,
-            right: CompiledTerm::Ground(FactValue::Sym(r_id)),
-            ..
-        } = &filters[idx]
-        {
-            let needle = interner.resolve(*r_id);
-            if !cache.regex_cache.contains_key(needle) {
-                let compiled = Regex::new(needle).map_err(|err| DatalogError::InvalidRegex {
-                    pattern: needle.to_owned(),
-                    message: err.to_string(),
-                })?;
-                cache.regex_cache.insert(needle.to_owned(), compiled);
+const INLINE_MEMO_SLOTS: usize = 4096;
+const INLINE_MEMO_SHIFT: u32 = 20;
+
+enum InlineFilterStep {
+    GroundStringPred {
+        negated: bool,
+        op: StringPredOp,
+        left_slot: usize,
+        needle_id: lawgiver_core::intern::SymbolId,
+        regex: Option<Regex>,
+        memo: Vec<(u32, bool)>,
+    },
+    Generic(usize),
+}
+
+struct InlineFilterRunner {
+    steps: Vec<InlineFilterStep>,
+    compiled: bool,
+}
+
+impl InlineFilterRunner {
+    fn new(indices: &[usize], filters: &[CompiledFilter<'_>]) -> Self {
+        let mut ranked: Vec<(u8, InlineFilterStep)> = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            match &filters[idx] {
+                CompiledFilter::Compare { .. } => {
+                    ranked.push((0, InlineFilterStep::Generic(idx)));
+                }
+                CompiledFilter::StringPred {
+                    negated,
+                    op,
+                    left: CompiledTerm::Var(left_slot),
+                    right: CompiledTerm::Ground(FactValue::Sym(needle_id)),
+                } => {
+                    let priority = match op {
+                        StringPredOp::StartsWith
+                        | StringPredOp::EndsWith
+                        | StringPredOp::Contains
+                        | StringPredOp::ContainsCi => 1,
+                        StringPredOp::Matches
+                        | StringPredOp::GlobMatch
+                        | StringPredOp::AncestorHas => 2,
+                    };
+                    ranked.push((
+                        priority,
+                        InlineFilterStep::GroundStringPred {
+                            negated: *negated,
+                            op: *op,
+                            left_slot: *left_slot,
+                            needle_id: *needle_id,
+                            regex: None,
+                            memo: Vec::new(),
+                        },
+                    ));
+                }
+                _ => ranked.push((3, InlineFilterStep::Generic(idx))),
             }
-        } else if let CompiledFilter::StringPred {
-            op: StringPredOp::Matches,
-            right,
-            ..
-        } = &filters[idx]
-        {
-            if let Some(FactValue::Sym(r_id)) = resolve_compiled_term(*right, env) {
-                let needle = interner.resolve(r_id);
-                if !cache.regex_cache.contains_key(needle) {
-                    let compiled =
-                        Regex::new(needle).map_err(|err| DatalogError::InvalidRegex {
-                            pattern: needle.to_owned(),
-                            message: err.to_string(),
-                        })?;
-                    cache.regex_cache.insert(needle.to_owned(), compiled);
+        }
+        ranked.sort_by_key(|(prio, _)| *prio);
+        let steps = ranked.into_iter().map(|(_, step)| step).collect();
+        Self {
+            steps,
+            compiled: false,
+        }
+    }
+
+    fn compile_regexes(
+        &mut self,
+        filters: &[CompiledFilter<'_>],
+        env: &[Option<FactValue>],
+        cache: &mut EvalCache,
+        interner: &LocalInterner<'_>,
+    ) -> Result<(), DatalogError> {
+        for step in &mut self.steps {
+            match step {
+                InlineFilterStep::GroundStringPred {
+                    op: StringPredOp::Matches,
+                    needle_id,
+                    regex,
+                    ..
+                } => {
+                    let needle = interner.resolve(*needle_id);
+                    if let Some(existing) = cache.regex_cache.get(needle) {
+                        *regex = Some(existing.clone());
+                    } else {
+                        let compiled =
+                            Regex::new(needle).map_err(|err| DatalogError::InvalidRegex {
+                                pattern: needle.to_owned(),
+                                message: err.to_string(),
+                            })?;
+                        cache
+                            .regex_cache
+                            .insert(needle.to_owned(), compiled.clone());
+                        *regex = Some(compiled);
+                    }
+                }
+                InlineFilterStep::Generic(idx) => {
+                    if let CompiledFilter::StringPred {
+                        op: StringPredOp::Matches,
+                        right,
+                        ..
+                    } = &filters[*idx]
+                    {
+                        if let Some(FactValue::Sym(r_id)) = resolve_compiled_term(*right, env) {
+                            let needle = interner.resolve(r_id);
+                            if !cache.regex_cache.contains_key(needle) {
+                                let compiled = Regex::new(needle).map_err(|err| {
+                                    DatalogError::InvalidRegex {
+                                        pattern: needle.to_owned(),
+                                        message: err.to_string(),
+                                    }
+                                })?;
+                                cache.regex_cache.insert(needle.to_owned(), compiled);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.compiled = true;
+        Ok(())
+    }
+
+    #[inline]
+    fn matches(
+        &mut self,
+        filters: &[CompiledFilter<'_>],
+        env: &[Option<FactValue>],
+        cache: &mut EvalCache,
+        interner: &LocalInterner<'_>,
+    ) -> Result<bool, DatalogError> {
+        if self.steps.is_empty() {
+            return Ok(true);
+        }
+        if !self.compiled {
+            self.compile_regexes(filters, env, cache, interner)?;
+        }
+        for step in &mut self.steps {
+            match step {
+                InlineFilterStep::GroundStringPred {
+                    negated,
+                    op,
+                    left_slot,
+                    needle_id,
+                    regex,
+                    memo,
+                } => {
+                    let Some(val) = env[*left_slot] else {
+                        return Ok(false);
+                    };
+                    let FactValue::Sym(l_id) = val else {
+                        if *negated {
+                            continue;
+                        }
+                        return Ok(false);
+                    };
+                    if memo.is_empty() {
+                        *memo = vec![(0u32, false); INLINE_MEMO_SLOTS];
+                    }
+                    let tag = l_id.0.wrapping_add(1);
+                    let bucket = (l_id.0.wrapping_mul(0x9E37_79B9) >> INLINE_MEMO_SHIFT) as usize;
+                    let ok = if tag != 0 && memo[bucket].0 == tag {
+                        memo[bucket].1
+                    } else {
+                        let haystack = interner.resolve(l_id);
+                        let matched = match op {
+                            StringPredOp::Contains => haystack.contains(interner.resolve(*needle_id)),
+                            StringPredOp::ContainsCi => {
+                                contains_ascii_ci(haystack, interner.resolve(*needle_id))
+                            }
+                            StringPredOp::StartsWith => {
+                                haystack.starts_with(interner.resolve(*needle_id))
+                            }
+                            StringPredOp::EndsWith => {
+                                haystack.ends_with(interner.resolve(*needle_id))
+                            }
+                            StringPredOp::Matches => {
+                                regex.as_ref().is_some_and(|re| re.is_match(haystack))
+                            }
+                            StringPredOp::GlobMatch => {
+                                glob_matches(haystack, interner.resolve(*needle_id))
+                            }
+                            StringPredOp::AncestorHas => check_ancestor_has(
+                                haystack,
+                                interner.resolve(*needle_id),
+                                &mut cache.ancestor_cache,
+                            ),
+                        };
+                        let res = if *negated { !matched } else { matched };
+                        if tag != 0 {
+                            memo[bucket] = (tag, res);
+                        }
+                        res
+                    };
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                InlineFilterStep::Generic(idx) => {
+                    if !eval_simple_filter(&filters[*idx], env, cache, interner)? {
+                        return Ok(false);
+                    }
                 }
             }
         }
+        Ok(true)
     }
-    Ok(())
-}
-
-#[inline]
-fn eval_inline_filters(
-    indices: &[usize],
-    filters: &[CompiledFilter<'_>],
-    env: &[Option<FactValue>],
-    cache: &mut EvalCache,
-    interner: &LocalInterner<'_>,
-) -> Result<bool, DatalogError> {
-    for &idx in indices {
-        if !eval_simple_filter(&filters[idx], env, cache, interner)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn eval_concat(

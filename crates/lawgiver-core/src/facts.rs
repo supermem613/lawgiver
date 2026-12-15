@@ -1328,7 +1328,7 @@ impl FactValue {
     }
 }
 
-/// Compact sorted relation storage avoiding per-tuple heap allocations for fixed arities 1..=6.
+/// Compact sorted relation storage avoiding per-tuple heap allocations for fixed arities 1..=8.
 ///
 /// Tuples are stored lexicographically sorted and deduplicated, giving O(log N) exact membership
 /// checks (`contains`) and O(log N) column-0 range scans (`range_by_col0`) with minimal drop cost.
@@ -1347,6 +1347,8 @@ enum RelationStorage {
     Arity4(Vec<[FactValue; 4]>),
     Arity5(Vec<[FactValue; 5]>),
     Arity6(Vec<[FactValue; 6]>),
+    Arity7(Vec<[FactValue; 7]>),
+    Arity8(Vec<[FactValue; 8]>),
     General(Vec<Vec<FactValue>>),
 }
 
@@ -1358,6 +1360,8 @@ pub enum FactRelationIter<'a> {
     Arity4(std::slice::Iter<'a, [FactValue; 4]>),
     Arity5(std::slice::Iter<'a, [FactValue; 5]>),
     Arity6(std::slice::Iter<'a, [FactValue; 6]>),
+    Arity7(std::slice::Iter<'a, [FactValue; 7]>),
+    Arity8(std::slice::Iter<'a, [FactValue; 8]>),
     General(std::slice::Iter<'a, Vec<FactValue>>),
 }
 
@@ -1374,6 +1378,8 @@ impl<'a> Iterator for FactRelationIter<'a> {
             Self::Arity4(it) => it.next().map(|a| a.as_slice()),
             Self::Arity5(it) => it.next().map(|a| a.as_slice()),
             Self::Arity6(it) => it.next().map(|a| a.as_slice()),
+            Self::Arity7(it) => it.next().map(|a| a.as_slice()),
+            Self::Arity8(it) => it.next().map(|a| a.as_slice()),
             Self::General(it) => it.next().map(Vec::as_slice),
         }
     }
@@ -1388,6 +1394,8 @@ impl<'a> Iterator for FactRelationIter<'a> {
             Self::Arity4(it) => it.size_hint(),
             Self::Arity5(it) => it.size_hint(),
             Self::Arity6(it) => it.size_hint(),
+            Self::Arity7(it) => it.size_hint(),
+            Self::Arity8(it) => it.size_hint(),
             Self::General(it) => it.size_hint(),
         }
     }
@@ -1432,6 +1440,8 @@ impl FactRelation {
             RelationStorage::Arity4(v) => v.len(),
             RelationStorage::Arity5(v) => v.len(),
             RelationStorage::Arity6(v) => v.len(),
+            RelationStorage::Arity7(v) => v.len(),
+            RelationStorage::Arity8(v) => v.len(),
             RelationStorage::General(v) => v.len(),
         }
     }
@@ -1451,6 +1461,8 @@ impl FactRelation {
             RelationStorage::Arity4(v) => FactRelationIter::Arity4(v.iter()),
             RelationStorage::Arity5(v) => FactRelationIter::Arity5(v.iter()),
             RelationStorage::Arity6(v) => FactRelationIter::Arity6(v.iter()),
+            RelationStorage::Arity7(v) => FactRelationIter::Arity7(v.iter()),
+            RelationStorage::Arity8(v) => FactRelationIter::Arity8(v.iter()),
             RelationStorage::General(v) => FactRelationIter::General(v.iter()),
         }
     }
@@ -1466,6 +1478,8 @@ impl FactRelation {
             RelationStorage::Arity4(v) => range_col0_fixed!(v, col0, Arity4),
             RelationStorage::Arity5(v) => range_col0_fixed!(v, col0, Arity5),
             RelationStorage::Arity6(v) => range_col0_fixed!(v, col0, Arity6),
+            RelationStorage::Arity7(v) => range_col0_fixed!(v, col0, Arity7),
+            RelationStorage::Arity8(v) => range_col0_fixed!(v, col0, Arity8),
             RelationStorage::General(v) => {
                 let start = v.partition_point(|row| row.first().is_none_or(|&c| c < col0));
                 let end = start
@@ -1497,6 +1511,16 @@ impl FactRelation {
             (RelationStorage::Arity6(v), 6) => v
                 .binary_search(&[tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5]])
                 .is_ok(),
+            (RelationStorage::Arity7(v), 7) => v
+                .binary_search(&[
+                    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6],
+                ])
+                .is_ok(),
+            (RelationStorage::Arity8(v), 8) => v
+                .binary_search(&[
+                    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6], tuple[7],
+                ])
+                .is_ok(),
             (RelationStorage::General(v), _) => {
                 v.binary_search_by(|row| row.as_slice().cmp(tuple)).is_ok()
             }
@@ -1517,6 +1541,8 @@ impl FactRelation {
             RelationStorage::Arity4(v) => encode_fixed_rows(4, v, out),
             RelationStorage::Arity5(v) => encode_fixed_rows(5, v, out),
             RelationStorage::Arity6(v) => encode_fixed_rows(6, v, out),
+            RelationStorage::Arity7(v) => encode_fixed_rows(7, v, out),
+            RelationStorage::Arity8(v) => encode_fixed_rows(8, v, out),
             RelationStorage::General(v) => {
                 out.push(0);
                 out.extend_from_slice(&(v.len() as u32).to_le_bytes());
@@ -1584,6 +1610,18 @@ impl FactRelation {
                 interner_len,
             )?),
             6 => RelationStorage::Arity6(decode_fixed_rows::<6>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            7 => RelationStorage::Arity7(decode_fixed_rows::<7>(
+                data,
+                &mut pos,
+                row_count,
+                interner_len,
+            )?),
+            8 => RelationStorage::Arity8(decode_fixed_rows::<8>(
                 data,
                 &mut pos,
                 row_count,
@@ -1695,6 +1733,8 @@ impl FactRelation {
             RelationStorage::Arity4(v) => v.into_iter().map(|a| a.to_vec()).collect(),
             RelationStorage::Arity5(v) => v.into_iter().map(|a| a.to_vec()).collect(),
             RelationStorage::Arity6(v) => v.into_iter().map(|a| a.to_vec()).collect(),
+            RelationStorage::Arity7(v) => v.into_iter().map(|a| a.to_vec()).collect(),
+            RelationStorage::Arity8(v) => v.into_iter().map(|a| a.to_vec()).collect(),
             RelationStorage::General(v) => v,
         };
         self.storage = RelationStorage::General(rows);
@@ -1714,6 +1754,12 @@ impl FactRelation {
                 6 => RelationStorage::Arity6(vec![[
                     tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5],
                 ]]),
+                7 => RelationStorage::Arity7(vec![[
+                    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6],
+                ]]),
+                8 => RelationStorage::Arity8(vec![[
+                    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6], tuple[7],
+                ]]),
                 _ => RelationStorage::General(vec![tuple.to_vec()]),
             };
             return;
@@ -1729,6 +1775,12 @@ impl FactRelation {
             (RelationStorage::Arity6(v), 6) => {
                 v.push([tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5]])
             }
+            (RelationStorage::Arity7(v), 7) => v.push([
+                tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6],
+            ]),
+            (RelationStorage::Arity8(v), 8) => v.push([
+                tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6], tuple[7],
+            ]),
             (RelationStorage::General(v), _) => v.push(tuple.to_vec()),
             _ => {
                 self.promote_to_general();
@@ -1764,6 +1816,14 @@ impl FactRelation {
                 v.dedup();
             }
             RelationStorage::Arity6(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+            RelationStorage::Arity7(v) => {
+                v.sort_unstable();
+                v.dedup();
+            }
+            RelationStorage::Arity8(v) => {
                 v.sort_unstable();
                 v.dedup();
             }
@@ -1833,6 +1893,30 @@ impl FactRelation {
             }
             (RelationStorage::Arity6(v), 6) => {
                 let row = [tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5]];
+                match v.binary_search(&row) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, row);
+                        true
+                    }
+                }
+            }
+            (RelationStorage::Arity7(v), 7) => {
+                let row = [
+                    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6],
+                ];
+                match v.binary_search(&row) {
+                    Ok(_) => false,
+                    Err(idx) => {
+                        v.insert(idx, row);
+                        true
+                    }
+                }
+            }
+            (RelationStorage::Arity8(v), 8) => {
+                let row = [
+                    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5], tuple[6], tuple[7],
+                ];
                 match v.binary_search(&row) {
                     Ok(_) => false,
                     Err(idx) => {

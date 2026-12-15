@@ -11,7 +11,7 @@ use crate::CoreError;
 pub const BACKLINK_FILE: &str = "repo.json";
 pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
 const CACHE_KEY_PREFIX: &[u8] = b"lawgiver-cache-v1\0";
-const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"LGWS\x01\x00\x00\x00";
+const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"LGWS\x02\x00\x00\x00";
 const _: () = assert!(CACHE_SCHEMA_VERSION == 1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
