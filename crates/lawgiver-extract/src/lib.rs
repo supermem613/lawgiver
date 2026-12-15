@@ -369,7 +369,6 @@ impl ExtractorRegistry {
     ) -> Result<ExtractOutput, CoreError> {
         let exclude_set = build_globset(&options.exclude_globs)?;
         let dir_prune_set = build_dir_prune_globset(&options.exclude_globs)?;
-        let candidate_files = collect_files(repo_root, targets, &exclude_set, &dir_prune_set)?;
 
         let need_scc = match &options.law_demands {
             None => true,
@@ -427,15 +426,22 @@ impl ExtractorRegistry {
                 .any(|d| d.relations.is_empty() || d.relations.contains(REL_GIT_BASE_DATA_VALUE)),
         };
 
+        let need_git_changed_line = match &options.law_demands {
+            None => options.git_base_ref.is_some(),
+            Some(demands) => demands
+                .iter()
+                .any(|d| d.relations.is_empty() || d.relations.contains(REL_GIT_CHANGED_LINE)),
+        };
+
         let need_git_diff = need_base_data
+            || need_git_changed_line
             || options.git_base_ref.is_some()
             || !options.changed_files.is_empty()
             || match &options.law_demands {
                 None => false,
-                Some(demands) => demands.iter().any(|d| {
-                    d.relations.contains(REL_GIT_CHANGED_FILE)
-                        || d.relations.contains(REL_GIT_CHANGED_LINE)
-                }),
+                Some(demands) => demands
+                    .iter()
+                    .any(|d| d.relations.contains(REL_GIT_CHANGED_FILE)),
             };
 
         // Fast path: when scanning the whole workspace with caching enabled, try loading a
@@ -452,37 +458,62 @@ impl ExtractorRegistry {
             None
         };
 
-        if let (Some(cache), Some(ref snap_key)) = (cache, &snapshot_key) {
-            if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                try_load_workspace_snapshot(cache, snap_key, repo_root, &candidate_files)
-            {
-                if need_git_diff {
-                    extract_git_diff_facts_with_options(
-                        repo_root,
-                        options.git_base_ref.as_deref(),
-                        &options.changed_files,
-                        &mut db,
-                    )?;
-                }
-                if need_base_data {
-                    self.extract_git_base_data_facts(
-                        repo_root,
-                        options.git_base_ref.as_deref(),
-                        &mut db,
-                    )?;
-                }
-                return Ok(ExtractOutput {
-                    db,
-                    files_scanned,
-                    files_skipped,
-                    cache_stats: CacheStats {
-                        hits: files_scanned,
-                        misses: 0,
-                        writes: 0,
-                    },
-                    languages_seen,
-                });
+        // Overlap read-only git status/diff subprocesses with directory walking and workspace
+        // snapshot loading on a dedicated OS thread so git latency does not block Rayon workers.
+        let (walk_and_snap, prefetched_git_diff) = std::thread::scope(|scope| {
+            let git_handle = need_git_diff.then(|| {
+                let base_ref = options.git_base_ref.as_deref();
+                scope.spawn(move || collect_git_diff_raw(repo_root, base_ref, need_git_changed_line))
+            });
+
+            let walk_result = (|| -> Result<_, CoreError> {
+                let candidate_files =
+                    collect_files(repo_root, targets, &exclude_set, &dir_prune_set)?;
+                let loaded_snap = match (cache, &snapshot_key) {
+                    (Some(cache), Some(snap_key)) => {
+                        try_load_workspace_snapshot(cache, snap_key, repo_root, &candidate_files)
+                    }
+                    _ => None,
+                };
+                Ok((candidate_files, loaded_snap))
+            })();
+
+            let git_result = git_handle.map(|h| match h.join() {
+                Ok(res) => res,
+                Err(_) => Ok(CollectedGitDiff::default()),
+            });
+
+            (walk_result, git_result)
+        });
+
+        let (candidate_files, loaded_snap) = walk_and_snap?;
+        let collected_git_diff = match prefetched_git_diff {
+            Some(res) => Some(res?),
+            None => None,
+        };
+
+        if let Some((mut db, files_scanned, files_skipped, languages_seen)) = loaded_snap {
+            if let Some(ref collected) = collected_git_diff {
+                apply_collected_git_diff(&options.changed_files, collected, &mut db);
             }
+            if need_base_data {
+                self.extract_git_base_data_facts(
+                    repo_root,
+                    options.git_base_ref.as_deref(),
+                    &mut db,
+                )?;
+            }
+            return Ok(ExtractOutput {
+                db,
+                files_scanned,
+                files_skipped,
+                cache_stats: CacheStats {
+                    hits: files_scanned,
+                    misses: 0,
+                    writes: 0,
+                },
+                languages_seen,
+            });
         }
 
         let snapshot_started = SystemTime::now();
@@ -678,13 +709,8 @@ impl ExtractorRegistry {
             let _ = cache.write_snapshot_bytes(snap_key, &encoded);
         }
 
-        if need_git_diff {
-            extract_git_diff_facts_with_options(
-                repo_root,
-                options.git_base_ref.as_deref(),
-                &options.changed_files,
-                &mut db,
-            )?;
+        if let Some(ref collected) = collected_git_diff {
+            apply_collected_git_diff(&options.changed_files, collected, &mut db);
         }
         if need_base_data {
             self.extract_git_base_data_facts(repo_root, options.git_base_ref.as_deref(), &mut db)?;
@@ -858,21 +884,6 @@ impl ExtractorRegistry {
         git_base_ref: Option<&str>,
         db: &mut FactDatabase,
     ) -> Result<(), CoreError> {
-        let base_commit = if let Some(raw_base) = git_base_ref {
-            resolve_git_merge_base(repo_root, raw_base.trim())?
-        } else {
-            let ok = std::process::Command::new("git")
-                .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-                .current_dir(repo_root)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !ok {
-                return Ok(());
-            }
-            "HEAD".to_owned()
-        };
-
         let changed_data_files: Vec<String> = db
             .relation(REL_GIT_CHANGED_FILE)
             .map(|tuples| {
@@ -900,13 +911,32 @@ impl ExtractorRegistry {
             })
             .unwrap_or_default();
 
+        if changed_data_files.is_empty() && git_base_ref.is_none() {
+            return Ok(());
+        }
+
+        let base_commit = if let Some(raw_base) = git_base_ref {
+            resolve_git_merge_base(repo_root, raw_base.trim())?
+        } else {
+            let ok = std::process::Command::new("git")
+                .args(["--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD"])
+                .current_dir(repo_root)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !ok {
+                return Ok(());
+            }
+            "HEAD".to_owned()
+        };
+
         for rel_path in changed_data_files {
             let Some(extractor) = self.find_for_path(&rel_path) else {
                 continue;
             };
             let spec = format!("{base_commit}:{rel_path}");
             let Ok(output) = std::process::Command::new("git")
-                .args(["-c", "core.quotepath=false", "show", &spec])
+                .args(["--no-optional-locks", "-c", "core.quotepath=false", "show", &spec])
                 .current_dir(repo_root)
                 .output()
             else {
@@ -1208,20 +1238,19 @@ pub fn extract_git_diff_facts(repo_root: &Path, db: &mut FactDatabase) {
 /// Fails closed with `CoreError::Extract` when an explicit `git_base_ref` is blank, cannot be
 /// resolved, or shares no merge-base with `HEAD`, preventing PR drift-lock laws from passing
 /// silently on shallow checkouts, unrelated histories, or typos.
-pub fn extract_git_diff_facts_with_options(
+#[derive(Default)]
+struct CollectedGitDiff {
+    name_status_nul: Option<Vec<u8>>,
+    porcelain_nul: Option<(Vec<u8>, bool)>,
+    unified_diff: Option<Vec<u8>>,
+}
+
+fn collect_git_diff_raw(
     repo_root: &Path,
     git_base_ref: Option<&str>,
-    extra_changed_files: &[String],
-    db: &mut FactDatabase,
-) -> Result<(), CoreError> {
-    for raw_entry in extra_changed_files {
-        if let Some((status, clean)) = parse_and_normalize_changed_file_entry(raw_entry) {
-            db.insert_raw(&RawFact::new(
-                REL_GIT_CHANGED_FILE,
-                vec![RawValue::str(clean), RawValue::str(status)],
-            ));
-        }
-    }
+    need_changed_lines: bool,
+) -> Result<CollectedGitDiff, CoreError> {
+    let mut out = CollectedGitDiff::default();
 
     if let Some(raw_base) = git_base_ref {
         let base_ref = raw_base.trim();
@@ -1238,6 +1267,7 @@ pub fn extract_git_diff_facts_with_options(
         let name_status_bytes = run_git_checked(
             repo_root,
             &[
+                "--no-optional-locks",
                 "-c",
                 "core.quotepath=false",
                 "diff",
@@ -1247,67 +1277,107 @@ pub fn extract_git_diff_facts_with_options(
             ],
             base_ref,
         )?;
-        ingest_nul_name_status(&name_status_bytes, db);
+        let has_diff = !name_status_bytes.is_empty();
+        out.name_status_nul = Some(name_status_bytes);
 
-        let diff_patch_bytes = run_git_checked(
-            repo_root,
-            &[
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--no-ext-diff",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-U0",
-                &merge_base,
-            ],
-            base_ref,
-        )?;
-        let diff_patch = String::from_utf8_lossy(&diff_patch_bytes);
-        ingest_unified_diff_lines(&diff_patch, db);
+        if need_changed_lines && has_diff {
+            let diff_patch_bytes = run_git_checked(
+                repo_root,
+                &[
+                    "--no-optional-locks",
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "-U0",
+                    &merge_base,
+                ],
+                base_ref,
+            )?;
+            out.unified_diff = Some(diff_patch_bytes);
+        }
 
         // Also capture untracked (`??`) files in the working tree.
         if let Ok(output) = std::process::Command::new("git")
-            .args(["status", "--porcelain", "-uall", "-z"])
+            .args(["--no-optional-locks", "status", "--porcelain", "-uall", "-z"])
             .current_dir(repo_root)
             .output()
         {
             if output.status.success() {
-                ingest_nul_porcelain_status(&output.stdout, db, true);
+                out.porcelain_nul = Some((output.stdout, true));
             }
         }
-    } else {
-        if let Ok(output) = std::process::Command::new("git")
-            .args(["status", "--porcelain", "-uall", "-z"])
-            .current_dir(repo_root)
-            .output()
-        {
-            if output.status.success() {
-                ingest_nul_porcelain_status(&output.stdout, db, false);
-            }
-        }
+    } else if let Ok(output) = std::process::Command::new("git")
+        .args(["--no-optional-locks", "status", "--porcelain", "-uall", "-z"])
+        .current_dir(repo_root)
+        .output()
+    {
+        if output.status.success() {
+            let has_status = !output.stdout.is_empty();
+            out.porcelain_nul = Some((output.stdout, false));
 
-        if let Ok(output) = std::process::Command::new("git")
-            .args([
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--no-ext-diff",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-U0",
-                "HEAD",
-            ])
-            .current_dir(repo_root)
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                ingest_unified_diff_lines(&stdout, db);
+            if need_changed_lines && has_status {
+                if let Ok(diff_out) = std::process::Command::new("git")
+                    .args([
+                        "--no-optional-locks",
+                        "-c",
+                        "core.quotepath=false",
+                        "diff",
+                        "--no-ext-diff",
+                        "--src-prefix=a/",
+                        "--dst-prefix=b/",
+                        "-U0",
+                        "HEAD",
+                    ])
+                    .current_dir(repo_root)
+                    .output()
+                {
+                    if diff_out.status.success() {
+                        out.unified_diff = Some(diff_out.stdout);
+                    }
+                }
             }
         }
     }
 
+    Ok(out)
+}
+
+fn apply_collected_git_diff(
+    extra_changed_files: &[String],
+    collected: &CollectedGitDiff,
+    db: &mut FactDatabase,
+) {
+    for raw_entry in extra_changed_files {
+        if let Some((status, clean)) = parse_and_normalize_changed_file_entry(raw_entry) {
+            db.insert_raw(&RawFact::new(
+                REL_GIT_CHANGED_FILE,
+                vec![RawValue::str(clean), RawValue::str(status)],
+            ));
+        }
+    }
+    if let Some(ref name_status_bytes) = collected.name_status_nul {
+        ingest_nul_name_status(name_status_bytes, db);
+    }
+    if let Some((ref porcelain_bytes, untracked_only)) = collected.porcelain_nul {
+        ingest_nul_porcelain_status(porcelain_bytes, db, untracked_only);
+    }
+    if let Some(ref diff_patch_bytes) = collected.unified_diff {
+        let diff_patch = String::from_utf8_lossy(diff_patch_bytes);
+        ingest_unified_diff_lines(&diff_patch, db);
+    }
+}
+
+pub fn extract_git_diff_facts_with_options(
+    repo_root: &Path,
+    git_base_ref: Option<&str>,
+    extra_changed_files: &[String],
+    db: &mut FactDatabase,
+) -> Result<(), CoreError> {
+    let collected = collect_git_diff_raw(repo_root, git_base_ref, true)?;
+    apply_collected_git_diff(extra_changed_files, &collected, db);
     Ok(())
 }
 
