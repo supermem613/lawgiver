@@ -668,7 +668,7 @@ fn collect_files_prunes_excluded_dir_subtrees_without_over_pruning() {
     assert!(!dir_prune_set.is_match("src/keep"));
 
     let collected = crate::collect_files(&dir, &[], &exclude_set, &dir_prune_set).expect("collect");
-    let rels: Vec<&str> = collected.iter().map(|(_, rel)| rel.as_str()).collect();
+    let rels: Vec<&str> = collected.iter().map(|c| c.rel_path.as_str()).collect();
     assert_eq!(rels, vec!["src/keep/app.ts"]);
 
     let _ = std::fs::remove_dir_all(&dir);

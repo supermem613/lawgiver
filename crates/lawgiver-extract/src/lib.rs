@@ -38,7 +38,6 @@ use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
 use lawgiver_core::{hash_bytes, normalize_rel_path, CoreError};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use walkdir::WalkDir;
 
 use crate::external::ExternalExtractor;
 use crate::hook::hook_extractor_info;
@@ -460,6 +459,7 @@ impl ExtractorRegistry {
 
         // Overlap read-only git status/diff subprocesses with directory walking and workspace
         // snapshot loading on a dedicated OS thread so git latency does not block Rayon workers.
+        let snapshot_started = SystemTime::now();
         let (walk_and_snap, prefetched_git_diff) = std::thread::scope(|scope| {
             let git_handle = need_git_diff.then(|| {
                 let base_ref = options.git_base_ref.as_deref();
@@ -516,7 +516,6 @@ impl ExtractorRegistry {
             });
         }
 
-        let snapshot_started = SystemTime::now();
         let hits = AtomicUsize::new(0);
         let misses = AtomicUsize::new(0);
         let writes = AtomicUsize::new(0);
@@ -526,23 +525,16 @@ impl ExtractorRegistry {
         let per_file: Result<Vec<PerFileExtract>, CoreError> =
             candidate_files
                 .par_iter()
-                .map(|(abs_path, rel_path)| {
+                .map(|candidate| {
+                    let abs_path = &candidate.abs_path;
+                    let rel_path = &candidate.rel_path;
                     let record_stat = snapshot_key.is_some();
-                    let meta = match fs::metadata(abs_path) {
-                        Ok(m) => m,
-                        Err(_) => {
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                            let stat = record_stat.then(|| SnapshotFileStat {
-                                rel_path: rel_path.clone(),
-                                exists: false,
-                                len: 0,
-                                mtime_secs: 0,
-                                mtime_nanos: 0,
-                            });
-                            return Ok((stat, None));
-                        }
-                    };
-                    let stat = record_stat.then(|| stat_from_metadata(&meta, rel_path.clone()));
+                    let stat = record_stat.then(|| candidate.stat.clone());
+
+                    if !candidate.stat.exists {
+                        skipped.fetch_add(1, Ordering::Relaxed);
+                        return Ok((stat, None));
+                    }
 
                     let Some(extractor) = self.find_for_path(rel_path) else {
                         skipped.fetch_add(1, Ordering::Relaxed);
@@ -556,7 +548,7 @@ impl ExtractorRegistry {
                         }
                     }
 
-                    if !meta.is_file() || meta.len() > options.max_file_bytes {
+                    if candidate.stat.len > options.max_file_bytes {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return Ok((stat, None));
                     }
@@ -650,7 +642,7 @@ impl ExtractorRegistry {
 
         if need_repo_file || need_dir_entry_count {
             let owned_all_files;
-            let workspace_files: &[(PathBuf, String)] = if targets.is_empty() {
+            let workspace_files: &[CandidateFile] = if targets.is_empty() {
                 &candidate_files
             } else {
                 owned_all_files = collect_files(repo_root, &[], &exclude_set, &dir_prune_set)?;
@@ -659,16 +651,16 @@ impl ExtractorRegistry {
             if need_repo_file {
                 let repo_tuples: Vec<Vec<FactValue>> = workspace_files
                     .iter()
-                    .map(|(_, rel_path)| vec![FactValue::Sym(db.interner.intern(rel_path))])
+                    .map(|c| vec![FactValue::Sym(db.interner.intern(&c.rel_path))])
                     .collect();
                 db.insert_tuples_bulk(REL_REPO_FILE, repo_tuples);
             }
             if need_dir_entry_count {
                 let files_with_lang: Vec<(String, String)> = workspace_files
                     .iter()
-                    .filter_map(|(_, rel_path)| {
-                        self.find_for_path(rel_path)
-                            .map(|ext| (rel_path.clone(), ext.language().to_owned()))
+                    .filter_map(|c| {
+                        self.find_for_path(&c.rel_path)
+                            .map(|ext| (c.rel_path.clone(), ext.language().to_owned()))
                     })
                     .collect();
                 let refs: Vec<(&str, &str)> = files_with_lang
@@ -991,12 +983,18 @@ fn stat_from_metadata(meta: &fs::Metadata, rel_path: String) -> SnapshotFileStat
     }
 }
 
-fn snapshot_entry_matches(
-    abs_path: &Path,
+#[derive(Debug, Clone)]
+struct CandidateFile {
+    abs_path: PathBuf,
+    rel_path: String,
+    stat: SnapshotFileStat,
+}
+
+fn snapshot_stat_matches(
+    actual: &SnapshotFileStat,
     expected: &SnapshotFileStat,
     safe_mtime_cutoff_secs: u64,
 ) -> bool {
-    let actual = stat_snapshot_path(abs_path, String::new());
     if actual.exists != expected.exists {
         return false;
     }
@@ -1011,11 +1009,20 @@ fn snapshot_entry_matches(
         && actual.mtime_secs < safe_mtime_cutoff_secs
 }
 
+fn snapshot_entry_matches(
+    abs_path: &Path,
+    expected: &SnapshotFileStat,
+    safe_mtime_cutoff_secs: u64,
+) -> bool {
+    let actual = stat_snapshot_path(abs_path, String::new());
+    snapshot_stat_matches(&actual, expected, safe_mtime_cutoff_secs)
+}
+
 fn try_load_workspace_snapshot(
     cache: &FlatCache,
     snap_key: &str,
     repo_root: &Path,
-    candidate_files: &[(PathBuf, String)],
+    candidate_files: &[CandidateFile],
 ) -> Option<(FactDatabase, usize, usize, Vec<String>)> {
     let bytes = cache.read_snapshot_bytes(snap_key)?;
     let header = decode_workspace_snapshot_header(&bytes)?;
@@ -1026,10 +1033,11 @@ fn try_load_workspace_snapshot(
     let safe_cutoff = header.written_at_secs.saturating_sub(1);
 
     let files_valid = candidate_files
-        .par_iter()
-        .zip(header.file_manifest.par_iter())
-        .all(|((abs_path, rel_path), expected)| {
-            rel_path == &expected.rel_path && snapshot_entry_matches(abs_path, expected, safe_cutoff)
+        .iter()
+        .zip(header.file_manifest.iter())
+        .all(|(candidate, expected)| {
+            candidate.rel_path == expected.rel_path
+                && snapshot_stat_matches(&candidate.stat, expected, safe_cutoff)
         });
     if !files_valid {
         return None;
@@ -1652,12 +1660,116 @@ fn parse_hunk_span(token: &str) -> Option<(i64, i64)> {
     Some((start, count))
 }
 
+fn walk_dir_parallel(
+    repo_root: &Path,
+    dir: &Path,
+    rel_dir: Option<&str>,
+    exclude_set: &GlobSet,
+    dir_prune_set: &GlobSet,
+) -> Vec<CandidateFile> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut subdirs: Vec<(PathBuf, Option<String>)> = Vec::new();
+
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if ft.is_dir() {
+            if DEFAULT_IGNORED_DIRS.iter().any(|ignored| *ignored == name) {
+                continue;
+            }
+            let sub_path = entry.path();
+            let sub_rel = rel_dir.map(|prefix| {
+                if prefix.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                }
+            });
+            if !dir_prune_set.is_empty() {
+                let rel_for_match = match &sub_rel {
+                    Some(r) => r.as_str(),
+                    None => "",
+                };
+                if sub_rel.is_some() {
+                    if dir_prune_set.is_match(rel_for_match) {
+                        continue;
+                    }
+                } else {
+                    let rel = make_rel_path(repo_root, &sub_path);
+                    if dir_prune_set.is_match(&rel) {
+                        continue;
+                    }
+                }
+            }
+            subdirs.push((sub_path, sub_rel));
+        } else if ft.is_file() {
+            let abs = entry.path();
+            let rel = match rel_dir {
+                Some("") => name.into_owned(),
+                Some(prefix) => format!("{prefix}/{name}"),
+                None => make_rel_path(repo_root, &abs),
+            };
+            if exclude_set.is_match(&rel) {
+                continue;
+            }
+            // On Windows, `DirEntry::metadata()` reads `WIN32_FIND_DATA` already returned by
+            // `FindNextFileW` with zero extra kernel syscalls.
+            let stat = match entry.metadata() {
+                Ok(meta) => stat_from_metadata(&meta, rel.clone()),
+                Err(_) => SnapshotFileStat {
+                    rel_path: rel.clone(),
+                    exists: false,
+                    len: 0,
+                    mtime_secs: 0,
+                    mtime_nanos: 0,
+                },
+            };
+            files.push(CandidateFile {
+                abs_path: abs,
+                rel_path: rel,
+                stat,
+            });
+        }
+    }
+
+    if !subdirs.is_empty() {
+        let nested: Vec<Vec<CandidateFile>> = subdirs
+            .par_iter()
+            .map(|(sub_path, sub_rel)| {
+                walk_dir_parallel(
+                    repo_root,
+                    sub_path,
+                    sub_rel.as_deref(),
+                    exclude_set,
+                    dir_prune_set,
+                )
+            })
+            .collect();
+        let total_nested: usize = nested.iter().map(Vec::len).sum();
+        files.reserve(total_nested);
+        for mut batch in nested {
+            files.append(&mut batch);
+        }
+    }
+
+    files
+}
+
 fn collect_files(
     repo_root: &Path,
     targets: &[PathBuf],
     exclude_set: &GlobSet,
     dir_prune_set: &GlobSet,
-) -> Result<Vec<(PathBuf, String)>, CoreError> {
+) -> Result<Vec<CandidateFile>, CoreError> {
     let roots: Vec<PathBuf> = if targets.is_empty() {
         vec![repo_root.to_path_buf()]
     } else {
@@ -1673,65 +1785,44 @@ fn collect_files(
             .collect()
     };
 
-    let mut seen = std::collections::BTreeSet::new();
     let mut results = Vec::new();
 
     for target in roots {
-        if !target.exists() {
+        let Ok(meta) = fs::metadata(&target) else {
             return Err(CoreError::Extract {
                 path: target.to_string_lossy().to_string(),
                 message: "target path does not exist".into(),
             });
-        }
-        if target.is_file() {
+        };
+        if meta.is_file() {
             let rel = make_rel_path(repo_root, &target);
-            if !exclude_set.is_match(&rel) && seen.insert(rel.clone()) {
-                results.push((target, rel));
+            if !exclude_set.is_match(&rel) {
+                let stat = stat_from_metadata(&meta, rel.clone());
+                results.push(CandidateFile {
+                    abs_path: target,
+                    rel_path: rel,
+                    stat,
+                });
             }
             continue;
         }
 
-        for entry in WalkDir::new(&target)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return true;
-                }
-                if e.file_type().is_dir() {
-                    let name = e.file_name().to_string_lossy();
-                    if DEFAULT_IGNORED_DIRS.iter().any(|ignored| *ignored == name) {
-                        return false;
-                    }
-                    if !dir_prune_set.is_empty() {
-                        let rel = make_rel_path(repo_root, e.path());
-                        if dir_prune_set.is_match(&rel) {
-                            return false;
-                        }
-                    }
-                    return true;
-                }
-                true
-            })
-        {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let abs = entry.into_path();
-            let rel = make_rel_path(repo_root, &abs);
-            if exclude_set.is_match(&rel) {
-                continue;
-            }
-            if seen.insert(rel.clone()) {
-                results.push((abs, rel));
-            }
-        }
+        let initial_rel = target
+            .strip_prefix(repo_root)
+            .ok()
+            .map(normalize_rel_path);
+        let mut dir_files = walk_dir_parallel(
+            repo_root,
+            &target,
+            initial_rel.as_deref(),
+            exclude_set,
+            dir_prune_set,
+        );
+        results.append(&mut dir_files);
     }
 
-    results.sort_by(|a, b| a.1.cmp(&b.1));
+    results.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    results.dedup_by(|a, b| a.rel_path == b.rel_path);
     Ok(results)
 }
 
