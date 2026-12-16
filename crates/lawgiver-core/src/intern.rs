@@ -131,32 +131,73 @@ impl StringInterner {
         self.len() == 0
     }
 
-    /// Appends a compact binary representation of the arena and open-addressed hash table.
-    pub fn encode_binary(&self, out: &mut Vec<u8>) {
-        let buf_bytes = self.buf.as_bytes();
-        out.extend_from_slice(&(buf_bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(buf_bytes);
+    /// Returns the exact encoded byte length produced by `encode_binary`.
+    #[inline]
+    pub fn encoded_binary_len(&self) -> usize {
+        let buf_len = self.buf.len();
+        let offset_width = if buf_len <= u32::MAX as usize { 4 } else { 8 };
+        8 + buf_len + 1 + 8 + self.offsets.len() * offset_width + 8 + self.table.len() * 4
+    }
 
+    /// Writes the compact binary representation into `dst`, which must be exactly
+    /// `self.encoded_binary_len()` bytes long.
+    pub fn encode_binary_into(&self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.encoded_binary_len());
+        let buf_bytes = self.buf.as_bytes();
         let use_u32_offsets = buf_bytes.len() <= u32::MAX as usize;
-        out.push(u8::from(!use_u32_offsets));
-        out.extend_from_slice(&(self.offsets.len() as u64).to_le_bytes());
+        let offset_width = if use_u32_offsets { 4 } else { 8 };
+        let mut pos = 0usize;
+
+        dst[pos..pos + 8].copy_from_slice(&(buf_bytes.len() as u64).to_le_bytes());
+        pos += 8;
+        dst[pos..pos + buf_bytes.len()].copy_from_slice(buf_bytes);
+        pos += buf_bytes.len();
+
+        dst[pos] = u8::from(!use_u32_offsets);
+        pos += 1;
+        dst[pos..pos + 8].copy_from_slice(&(self.offsets.len() as u64).to_le_bytes());
+        pos += 8;
+        let offsets_bytes = self.offsets.len() * offset_width;
         if use_u32_offsets {
-            out.reserve(self.offsets.len() * 4);
-            for &off in &self.offsets {
-                out.extend_from_slice(&(off as u32).to_le_bytes());
+            for (slot, &off) in dst[pos..pos + offsets_bytes]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&self.offsets)
+            {
+                *slot = (off as u32).to_le_bytes();
             }
         } else {
-            out.reserve(self.offsets.len() * 8);
-            for &off in &self.offsets {
-                out.extend_from_slice(&(off as u64).to_le_bytes());
+            for (slot, &off) in dst[pos..pos + offsets_bytes]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(&self.offsets)
+            {
+                *slot = (off as u64).to_le_bytes();
             }
         }
+        pos += offsets_bytes;
 
-        out.extend_from_slice(&(self.table.len() as u64).to_le_bytes());
-        out.reserve(self.table.len() * 4);
-        for &slot in &self.table {
-            out.extend_from_slice(&slot.to_le_bytes());
+        dst[pos..pos + 8].copy_from_slice(&(self.table.len() as u64).to_le_bytes());
+        pos += 8;
+        let table_bytes = self.table.len() * 4;
+        for (slot, &entry) in dst[pos..pos + table_bytes]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.table)
+        {
+            *slot = entry.to_le_bytes();
         }
+    }
+
+    /// Appends a compact binary representation of the arena and open-addressed hash table.
+    pub fn encode_binary(&self, out: &mut Vec<u8>) {
+        let total = self.encoded_binary_len();
+        let start = out.len();
+        out.resize(start + total, 0);
+        self.encode_binary_into(&mut out[start..]);
     }
 
     /// Decodes a `StringInterner` written by `encode_binary`, validating all arena and hash-table

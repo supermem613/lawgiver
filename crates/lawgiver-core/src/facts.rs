@@ -1750,6 +1750,27 @@ impl FactRelation {
         }
     }
 
+    /// Plans binary encoding so callers can pre-allocate one output buffer and encode all
+    /// relations directly into disjoint slices in parallel.
+    pub fn plan_binary_encode(&self) -> RelationEncodePlan<'_> {
+        match &self.storage {
+            RelationStorage::Empty => RelationEncodePlan::Empty,
+            RelationStorage::Arity1(v) => plan_fixed_rows(1, v, self),
+            RelationStorage::Arity2(v) => plan_fixed_rows(2, v, self),
+            RelationStorage::Arity3(v) => plan_fixed_rows(3, v, self),
+            RelationStorage::Arity4(v) => plan_fixed_rows(4, v, self),
+            RelationStorage::Arity5(v) => plan_fixed_rows(5, v, self),
+            RelationStorage::Arity6(v) => plan_fixed_rows(6, v, self),
+            RelationStorage::Arity7(v) => plan_fixed_rows(7, v, self),
+            RelationStorage::Arity8(v) => plan_fixed_rows(8, v, self),
+            RelationStorage::General(_) => {
+                let mut blob = Vec::new();
+                self.encode_binary(&mut blob);
+                RelationEncodePlan::Fallback(blob)
+            }
+        }
+    }
+
     /// Encodes this already-sorted relation into a compact binary stream.
     pub fn encode_binary(&self, out: &mut Vec<u8>) {
         match &self.storage {
@@ -1921,7 +1942,10 @@ fn col_type_width(col_type: u8) -> Option<usize> {
     }
 }
 
-fn infer_uniform_col_types<const N: usize>(rows: &[[FactValue; N]]) -> Option<[u8; N]> {
+const PAR_ROW_THRESHOLD: usize = 16_384;
+const CHUNK_ROWS: usize = 4_096;
+
+fn infer_uniform_col_types_slice<const N: usize>(rows: &[[FactValue; N]]) -> Option<[u8; N]> {
     let first = rows.first()?;
     let mut types = [0u8; N];
     for c in 0..N {
@@ -1954,6 +1978,33 @@ fn infer_uniform_col_types<const N: usize>(rows: &[[FactValue; N]]) -> Option<[u
     Some(types)
 }
 
+fn merge_uniform_col_types<const N: usize>(a: [u8; N], b: [u8; N]) -> Option<[u8; N]> {
+    let mut merged = a;
+    for c in 0..N {
+        merged[c] = match (a[c], b[c]) {
+            (x, y) if x == y => x,
+            (COL_INT_U32, COL_INT_I64) | (COL_INT_I64, COL_INT_U32) => COL_INT_I64,
+            _ => return None,
+        };
+    }
+    Some(merged)
+}
+
+fn infer_uniform_col_types<const N: usize>(rows: &[[FactValue; N]]) -> Option<[u8; N]> {
+    use rayon::prelude::*;
+
+    if rows.len() < PAR_ROW_THRESHOLD {
+        return infer_uniform_col_types_slice(rows);
+    }
+    let chunk_types: Option<Vec<[u8; N]>> = rows
+        .par_chunks(CHUNK_ROWS)
+        .map(infer_uniform_col_types_slice)
+        .collect();
+    let mut iter = chunk_types?.into_iter();
+    let first = iter.next()?;
+    iter.try_fold(first, merge_uniform_col_types)
+}
+
 #[inline]
 fn encode_fact_value(val: FactValue, out: &mut Vec<u8>) {
     match val {
@@ -1976,34 +2027,199 @@ fn encode_fact_value(val: FactValue, out: &mut Vec<u8>) {
 }
 
 #[inline]
-fn encode_fixed_rows<const N: usize>(arity: u8, rows: &[[FactValue; N]], out: &mut Vec<u8>) {
-    if let Some(col_types) = infer_uniform_col_types(rows) {
-        let row_bytes: usize = col_types
-            .iter()
-            .map(|&t| col_type_width(t).unwrap_or(0))
-            .sum();
-        out.push(arity | 0x80);
-        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-        out.extend_from_slice(&col_types);
-        out.reserve(rows.len() * row_bytes);
-        for row in rows {
-            for c in 0..N {
-                match (col_types[c], row[c]) {
-                    (COL_SYM, FactValue::Sym(sym)) => {
-                        out.extend_from_slice(&sym.0.to_le_bytes());
-                    }
-                    (COL_INT_U32, FactValue::Int(i)) => {
-                        out.extend_from_slice(&(i as u32).to_le_bytes());
-                    }
-                    (COL_INT_I64, FactValue::Int(i)) => {
-                        out.extend_from_slice(&i.to_le_bytes());
-                    }
-                    (COL_BOOL, FactValue::Bool(b)) => {
-                        out.push(u8::from(b));
-                    }
-                    _ => unreachable!("infer_uniform_col_types validated every column"),
+fn encode_typed_chunk<const N: usize>(
+    rows: &[[FactValue; N]],
+    dst: &mut [u8],
+    col_types: &[u8; N],
+    col_offsets: &[usize; N],
+    row_bytes: usize,
+) {
+    for (row, raw_row) in rows.iter().zip(dst.chunks_exact_mut(row_bytes)) {
+        for c in 0..N {
+            let off = col_offsets[c];
+            match (col_types[c], row[c]) {
+                (COL_SYM, FactValue::Sym(sym)) => {
+                    raw_row[off..off + 4].copy_from_slice(&sym.0.to_le_bytes());
                 }
+                (COL_INT_U32, FactValue::Int(i)) => {
+                    raw_row[off..off + 4].copy_from_slice(&(i as u32).to_le_bytes());
+                }
+                (COL_INT_I64, FactValue::Int(i)) => {
+                    raw_row[off..off + 8].copy_from_slice(&i.to_le_bytes());
+                }
+                (COL_BOOL, FactValue::Bool(b)) => {
+                    raw_row[off] = u8::from(b);
+                }
+                _ => unreachable!("infer_uniform_col_types validated every column"),
             }
+        }
+    }
+}
+
+/// Pre-sized binary encoding plan for a `FactRelation`, allowing callers to allocate a single
+/// output buffer and encode every relation directly into disjoint slices in parallel.
+pub enum RelationEncodePlan<'a> {
+    Empty,
+    Typed {
+        relation: &'a FactRelation,
+        arity: u8,
+        col_types: [u8; 8],
+        row_bytes: usize,
+        encoded_len: usize,
+    },
+    Fallback(Vec<u8>),
+}
+
+impl RelationEncodePlan<'_> {
+    /// Exact encoded byte length written by `write_into`.
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::Empty => 5,
+            Self::Typed { encoded_len, .. } => *encoded_len,
+            Self::Fallback(blob) => blob.len(),
+        }
+    }
+
+    /// Writes the planned binary stream into `dst`, which must be `self.encoded_len()` bytes.
+    pub fn write_into(self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.encoded_len());
+        match self {
+            Self::Empty => {
+                dst[0] = 0;
+                dst[1..5].copy_from_slice(&0u32.to_le_bytes());
+            }
+            Self::Typed {
+                relation,
+                arity,
+                col_types,
+                row_bytes,
+                ..
+            } => match &relation.storage {
+                RelationStorage::Arity1(v) => {
+                    encode_typed_into(arity, v, &col_types[..1], row_bytes, dst);
+                }
+                RelationStorage::Arity2(v) => {
+                    encode_typed_into(arity, v, &col_types[..2], row_bytes, dst);
+                }
+                RelationStorage::Arity3(v) => {
+                    encode_typed_into(arity, v, &col_types[..3], row_bytes, dst);
+                }
+                RelationStorage::Arity4(v) => {
+                    encode_typed_into(arity, v, &col_types[..4], row_bytes, dst);
+                }
+                RelationStorage::Arity5(v) => {
+                    encode_typed_into(arity, v, &col_types[..5], row_bytes, dst);
+                }
+                RelationStorage::Arity6(v) => {
+                    encode_typed_into(arity, v, &col_types[..6], row_bytes, dst);
+                }
+                RelationStorage::Arity7(v) => {
+                    encode_typed_into(arity, v, &col_types[..7], row_bytes, dst);
+                }
+                RelationStorage::Arity8(v) => {
+                    encode_typed_into(arity, v, &col_types[..8], row_bytes, dst);
+                }
+                _ => unreachable!("Typed plan only created for Arity1..=Arity8"),
+            },
+            Self::Fallback(blob) => {
+                dst.copy_from_slice(&blob);
+            }
+        }
+    }
+}
+
+fn plan_fixed_rows<'a, const N: usize>(
+    arity: u8,
+    rows: &[[FactValue; N]],
+    relation: &'a FactRelation,
+) -> RelationEncodePlan<'a> {
+    if let Some(inferred) = infer_uniform_col_types(rows) {
+        let mut col_types = [0u8; 8];
+        let mut row_bytes = 0usize;
+        for c in 0..N {
+            col_types[c] = inferred[c];
+            row_bytes += col_type_width(inferred[c]).unwrap_or(0);
+        }
+        let encoded_len = 1 + 4 + N + rows.len() * row_bytes;
+        RelationEncodePlan::Typed {
+            relation,
+            arity,
+            col_types,
+            row_bytes,
+            encoded_len,
+        }
+    } else {
+        let mut blob = Vec::new();
+        encode_fixed_rows(arity, rows, &mut blob);
+        RelationEncodePlan::Fallback(blob)
+    }
+}
+
+fn encode_typed_into<const N: usize>(
+    arity: u8,
+    rows: &[[FactValue; N]],
+    col_types_slice: &[u8],
+    row_bytes: usize,
+    dst: &mut [u8],
+) {
+    use rayon::prelude::*;
+
+    let mut col_types = [0u8; N];
+    let mut col_offsets = [0usize; N];
+    let mut off = 0usize;
+    for c in 0..N {
+        col_types[c] = col_types_slice[c];
+        col_offsets[c] = off;
+        off += col_type_width(col_types[c]).unwrap_or(0);
+    }
+    let header_len = 1 + 4 + N;
+    dst[0] = arity | 0x80;
+    dst[1..5].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+    dst[5..header_len].copy_from_slice(&col_types);
+    let payload = &mut dst[header_len..];
+    if rows.len() >= PAR_ROW_THRESHOLD && row_bytes > 0 {
+        let chunk_bytes = CHUNK_ROWS * row_bytes;
+        payload
+            .par_chunks_mut(chunk_bytes)
+            .zip(rows.par_chunks(CHUNK_ROWS))
+            .for_each(|(dst_chunk, row_chunk)| {
+                encode_typed_chunk(row_chunk, dst_chunk, &col_types, &col_offsets, row_bytes);
+            });
+    } else if row_bytes > 0 {
+        encode_typed_chunk(rows, payload, &col_types, &col_offsets, row_bytes);
+    }
+}
+
+#[inline]
+fn encode_fixed_rows<const N: usize>(arity: u8, rows: &[[FactValue; N]], out: &mut Vec<u8>) {
+    use rayon::prelude::*;
+
+    if let Some(col_types) = infer_uniform_col_types(rows) {
+        let mut col_offsets = [0usize; N];
+        let mut row_bytes = 0usize;
+        for c in 0..N {
+            col_offsets[c] = row_bytes;
+            row_bytes += col_type_width(col_types[c]).unwrap_or(0);
+        }
+        let payload_len = rows.len() * row_bytes;
+        let header_len = 1 + 4 + N;
+        let start = out.len();
+        out.resize(start + header_len + payload_len, 0);
+        out[start] = arity | 0x80;
+        out[start + 1..start + 5].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+        out[start + 5..start + header_len].copy_from_slice(&col_types);
+        let payload = &mut out[start + header_len..];
+        if rows.len() >= PAR_ROW_THRESHOLD && row_bytes > 0 {
+            let chunk_bytes = CHUNK_ROWS * row_bytes;
+            payload
+                .par_chunks_mut(chunk_bytes)
+                .zip(rows.par_chunks(CHUNK_ROWS))
+                .for_each(|(dst_chunk, row_chunk)| {
+                    encode_typed_chunk(row_chunk, dst_chunk, &col_types, &col_offsets, row_bytes);
+                });
+        } else if row_bytes > 0 {
+            encode_typed_chunk(rows, payload, &col_types, &col_offsets, row_bytes);
         }
         return;
     }
@@ -2101,8 +2317,6 @@ fn decode_typed_fixed_rows<const N: usize>(
     let payload = read_fact_slice(data, pos, payload_len)?;
     let mut rows = vec![[FactValue::Bool(false); N]; row_count];
 
-    const PAR_ROW_THRESHOLD: usize = 16_384;
-    const CHUNK_ROWS: usize = 4_096;
     if row_count >= PAR_ROW_THRESHOLD && row_bytes > 0 {
         let chunk_bytes = CHUNK_ROWS * row_bytes;
         let ok = rows

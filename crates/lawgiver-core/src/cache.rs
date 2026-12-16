@@ -125,50 +125,77 @@ pub fn encode_workspace_snapshot_with_git(
     input: WorkspaceSnapshotInput<'_>,
     db: &FactDatabase,
 ) -> Vec<u8> {
+    use rayon::prelude::*;
+
     let (written_at_secs, written_at_nanos) = input
         .written_at
         .duration_since(UNIX_EPOCH)
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
 
-    let mut interner_bytes = Vec::new();
-    db.interner.encode_binary(&mut interner_bytes);
+    let rels: Vec<_> = db
+        .relations()
+        .iter()
+        .map(|(name, rel)| (name.as_str(), rel))
+        .collect();
+    let rel_plans: Vec<_> = rels
+        .par_iter()
+        .map(|&(name, rel)| (name, rel.plan_binary_encode()))
+        .collect();
 
-    let mut rel_blobs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(db.relations().len());
-    for (name, rel) in db.relations() {
-        let mut blob = Vec::new();
-        rel.encode_binary(&mut blob);
-        rel_blobs.push((name.as_str(), blob));
-    }
+    let interner_len = db.interner.encoded_binary_len();
+    let payload_total: usize = interner_len
+        + rel_plans
+            .iter()
+            .map(|(_, plan)| plan.encoded_len())
+            .sum::<usize>();
 
-    let payload_total: usize = interner_bytes.len()
-        + rel_blobs.iter().map(|(_, b)| b.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(payload_total + 4096);
-    out.extend_from_slice(WORKSPACE_SNAPSHOT_MAGIC);
-    out.extend_from_slice(&written_at_secs.to_le_bytes());
-    out.extend_from_slice(&written_at_nanos.to_le_bytes());
-    out.extend_from_slice(&(input.files_scanned as u64).to_le_bytes());
-    out.extend_from_slice(&(input.files_skipped as u64).to_le_bytes());
+    let mut header = Vec::with_capacity(
+        256 + input.file_manifest.len() * 64 + input.extra_manifest.len() * 64,
+    );
+    header.extend_from_slice(WORKSPACE_SNAPSHOT_MAGIC);
+    header.extend_from_slice(&written_at_secs.to_le_bytes());
+    header.extend_from_slice(&written_at_nanos.to_le_bytes());
+    header.extend_from_slice(&(input.files_scanned as u64).to_le_bytes());
+    header.extend_from_slice(&(input.files_skipped as u64).to_le_bytes());
 
-    encode_str_slice(&mut out, input.languages_seen);
-    encode_stat_slice(&mut out, input.file_manifest);
-    encode_stat_slice(&mut out, input.extra_manifest);
-    encode_cached_git_status(&mut out, input.git_status);
+    encode_str_slice(&mut header, input.languages_seen);
+    encode_stat_slice(&mut header, input.file_manifest);
+    encode_stat_slice(&mut header, input.extra_manifest);
+    encode_cached_git_status(&mut header, input.git_status);
 
     // Record section lengths and symbol count so the reader can decode the interner and all
     // relations in parallel before assembling the FactDatabase.
-    out.extend_from_slice(&(db.interner.len() as u64).to_le_bytes());
-    out.extend_from_slice(&(interner_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(&(rel_blobs.len() as u32).to_le_bytes());
-    for (name, blob) in &rel_blobs {
-        encode_str(&mut out, name);
-        out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(db.interner.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(interner_len as u64).to_le_bytes());
+    header.extend_from_slice(&(rel_plans.len() as u32).to_le_bytes());
+    for (name, plan) in &rel_plans {
+        encode_str(&mut header, name);
+        header.extend_from_slice(&(plan.encoded_len() as u64).to_le_bytes());
     }
 
-    out.extend_from_slice(&interner_bytes);
-    for (_, blob) in &rel_blobs {
-        out.extend_from_slice(blob);
+    // Allocate one OS demand-zeroed buffer so every worker faults and writes its own disjoint
+    // slice directly into the final snapshot without intermediate 11+ MB allocations or copies.
+    let mut out = vec![0u8; header.len() + payload_total];
+    let (header_dst, payload_dst) = out.split_at_mut(header.len());
+    header_dst.copy_from_slice(&header);
+    let (interner_dst, mut rels_dst) = payload_dst.split_at_mut(interner_len);
+    let mut rel_work = Vec::with_capacity(rel_plans.len());
+    for (_, plan) in rel_plans {
+        let len = plan.encoded_len();
+        let (slot, rest) = rels_dst.split_at_mut(len);
+        rels_dst = rest;
+        rel_work.push((plan, slot));
     }
+
+    rayon::join(
+        || db.interner.encode_binary_into(interner_dst),
+        || {
+            rel_work
+                .into_par_iter()
+                .for_each(|(plan, slot)| plan.write_into(slot));
+        },
+    );
     out
 }
 
