@@ -4,9 +4,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use lawgiver_core::cache::{stat_snapshot_path, CachedGitStatus, SnapshotFileStat};
+use lawgiver_core::cache::{
+    snapshot_stat_matches, stat_snapshot_path, CachedGitStatus, SnapshotFileStat,
+};
 
-use crate::{snapshot_stat_matches, stat_from_metadata, WalkOutput};
+use crate::{stat_from_metadata, WalkOutput};
 
 const MAX_UNIGNORED_EXTRA_FILES: usize = 1024;
 const MAX_UNIGNORED_EXTRA_DIRS: usize = 256;

@@ -14,7 +14,7 @@ const CACHE_KEY_PREFIX: &[u8] = b"lawgiver-cache-v1\0";
 const WORKSPACE_SNAPSHOT_MAGIC: &[u8; 8] = b"LGWS\x04\x00\x00\x00";
 const _: () = assert!(CACHE_SCHEMA_VERSION == 1);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFileStat {
     pub rel_path: String,
     pub exists: bool,
@@ -23,7 +23,7 @@ pub struct SnapshotFileStat {
     pub mtime_nanos: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedGitStatus {
     pub includes_unified_diff: bool,
     pub git_meta_manifest: Vec<SnapshotFileStat>,
@@ -82,6 +82,25 @@ pub fn stat_snapshot_path(abs_path: &Path, rel_path: String) -> SnapshotFileStat
             mtime_nanos: 0,
         },
     }
+}
+
+/// Returns true when `actual` matches `expected` and is strictly older than
+/// `safe_mtime_cutoff_secs` (defeating coarse filesystem timestamp races).
+pub fn snapshot_stat_matches(
+    actual: &SnapshotFileStat,
+    expected: &SnapshotFileStat,
+    safe_mtime_cutoff_secs: u64,
+) -> bool {
+    if actual.exists != expected.exists {
+        return false;
+    }
+    if !actual.exists {
+        return true;
+    }
+    actual.len == expected.len
+        && actual.mtime_secs == expected.mtime_secs
+        && actual.mtime_nanos == expected.mtime_nanos
+        && actual.mtime_secs < safe_mtime_cutoff_secs
 }
 
 /// Encodes a pre-interned, pre-sorted workspace `FactDatabase` snapshot along with its

@@ -3195,3 +3195,262 @@ fn update_dry_run_supports_source_and_release_modes() {
     let sjson = parse_json(&sout);
     assert_eq!(sjson["data"]["name"], "update");
 }
+
+#[test]
+fn findings_result_cache_hits_and_invalidates_across_all_inputs() {
+    fn find_phase<'a>(json: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+        json["perf"]["phases"]
+            .as_array()?
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_tmp = tempfile::tempdir().expect("cache tempdir");
+    let root = tmp.path();
+    let root_s = root.to_str().expect("utf8 root").to_owned();
+    let cache_s = cache_tmp.path().to_str().expect("utf8 cache").to_owned();
+
+    fs::create_dir_all(root.join(".lawgiver").join("laws")).expect("mkdir laws");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(root.join(".lawgiver").join("lawgiver.toml"), "exclude = []\n")
+        .expect("write config");
+    fs::write(
+        root.join(".lawgiver").join("laws").join("no_todo.dl"),
+        r#"@law no-todo
+@severity error
+@message "Found banned marker"
+violation(F, L, "found marker") :-
+    comment(F, L, _, T),
+    contains(T, "BANNED_MARKER").
+"#,
+    )
+    .expect("write law");
+    fs::write(root.join("src").join("a.rs"), "fn a() { /* BANNED_MARKER */ }\n")
+        .expect("write a.rs");
+
+    // 1. Immediate run while files are unsettled (< 1s old) misses and skips un-hittable write.
+    let (c0, out0, err0) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c0, 1, "expected violation:\n{err0}\n{out0}");
+    let j0 = parse_json(&out0);
+    assert_eq!(j0["data"]["findings"].as_array().map(|a| a.len()), Some(1));
+    assert!(
+        find_phase(&j0, "findings_cache_write").is_none(),
+        "must not write un-hittable findings cache while files are unsettled"
+    );
+
+    // Wait >2s so mtimes are strictly older than safe_cutoff (run_started_secs - 1).
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    // 2. First settled run populates findings cache; second run hits it cleanly.
+    let (c1, out1, err1) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c1, 1, "expected violation on populate:\n{err1}\n{out1}");
+    let j1 = parse_json(&out1);
+    assert!(
+        find_phase(&j1, "findings_cache_write").is_some(),
+        "settled run must write findings cache"
+    );
+
+    let (c2, out2, err2) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c2, 1, "expected violation on hit:\n{err2}\n{out2}");
+    let j2 = parse_json(&out2);
+    let fc2 = find_phase(&j2, "findings_cache").expect("findings_cache phase");
+    assert!(
+        fc2["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("hit ")),
+        "expected findings_cache hit, got: {fc2}"
+    );
+    assert!(
+        find_phase(&j2, "evaluate_laws").is_none(),
+        "cache hit must skip evaluate_laws"
+    );
+    assert_eq!(j2["data"]["findings"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(j2["data"]["summary"]["cacheMisses"], 0);
+
+    // 3. Post-processing flags (-S shadow capture, -f sarif, -q quiet, -b baseline) still execute fresh on hit.
+    let (cs, outs, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-S", "-d", &cache_s]);
+    assert_eq!(cs, 1, "shadow capture preserves error enforcement on cache hit:\n{outs}");
+    let js = parse_json(&outs);
+    assert!(
+        find_phase(&js, "findings_cache")
+            .and_then(|p| p["detail"].as_str())
+            .is_some_and(|d| d.starts_with("hit ")),
+        "shadow mode must still hit findings cache"
+    );
+    assert_eq!(js["data"]["findings"].as_array().map(|a| a.len()), Some(1));
+
+    let (cf, outf, _) = run_cli(&[
+        "-C", &root_s, "enforce", "-U", "-f", "sarif", "-d", &cache_s,
+    ]);
+    assert_eq!(cf, 1, "sarif mode must preserve exit 1:\n{outf}");
+    let jf = parse_json(&outf);
+    assert_eq!(jf["version"], "2.1.0");
+    assert_eq!(
+        jf["runs"][0]["results"].as_array().map(|a| a.len()),
+        Some(1)
+    );
+
+    let (cq, outq, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-q", "-d", &cache_s]);
+    assert_eq!(cq, 1, "quiet mode must preserve exit 1:\n{outq}");
+    let jq = parse_json(&outq);
+    assert_eq!(jq["data"]["findings"].as_array().map(|a| a.len()), Some(1));
+
+    let baseline_path = root.join(".lawgiver").join("baseline.json");
+    let baseline_s = baseline_path.to_str().expect("utf8 baseline").to_owned();
+    let (cb_gen, _, err_bg) = run_cli(&[
+        "-C",
+        &root_s,
+        "baseline",
+        "-U",
+        "-o",
+        &baseline_s,
+        "-d",
+        &cache_s,
+    ]);
+    assert_eq!(cb_gen, 0, "baseline write must succeed:\n{err_bg}");
+    let (cb, outb, _) = run_cli(&[
+        "-C",
+        &root_s,
+        "enforce",
+        "-U",
+        "-z",
+        "-b",
+        &baseline_s,
+        "-d",
+        &cache_s,
+    ]);
+    assert_eq!(cb, 0, "baselined violation must exit 0:\n{outb}");
+    let jb = parse_json(&outb);
+    assert_eq!(jb["data"]["findings"].as_array().map(|a| a.len()), Some(0));
+
+    // 4. Editing a source file invalidates immediately.
+    fs::write(root.join("src").join("a.rs"), "fn a() { /* SECOND_MARKER */ }\n")
+        .expect("fix a.rs");
+    let (c4, out4, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c4, 0, "fixed source must exit 0:\n{out4}");
+    let j4 = parse_json(&out4);
+    assert_eq!(j4["data"]["findings"].as_array().map(|a| a.len()), Some(0));
+
+    // 5. Adding a source file invalidates immediately.
+    fs::write(root.join("src").join("b.rs"), "fn b() { /* BANNED_MARKER */ }\n")
+        .expect("write b.rs");
+    let (c5, out5, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c5, 1, "added violating file must exit 1:\n{out5}");
+    let j5 = parse_json(&out5);
+    assert_eq!(j5["data"]["findings"].as_array().map(|a| a.len()), Some(1));
+
+    // 6. Adding and deleting a .dl law invalidates immediately (without touching source files).
+    let extra_law = root.join(".lawgiver").join("laws").join("extra.dl");
+    fs::write(
+        &extra_law,
+        r#"@law no-second-marker
+@severity error
+@message "No second marker"
+violation(F, L, "found second marker") :-
+    comment(F, L, _, T),
+    contains(T, "SECOND_MARKER").
+"#,
+    )
+    .expect("write extra.dl");
+    let (c6a, out6a, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c6a, 1, "added law must trigger:\n{out6a}");
+    let j6a = parse_json(&out6a);
+    assert_eq!(j6a["data"]["findings"].as_array().map(|a| a.len()), Some(2));
+
+    fs::remove_file(&extra_law).expect("remove extra.dl");
+    let (c6b, out6b, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c6b, 1, "deleted law must stop firing:\n{out6b}");
+    let j6b = parse_json(&out6b);
+    assert_eq!(j6b["data"]["findings"].as_array().map(|a| a.len()), Some(1));
+
+    // 7. Editing lawgiver.toml config invalidates immediately.
+    fs::write(
+        root.join(".lawgiver").join("lawgiver.toml"),
+        "exclude = [\"src/b.rs\"]\n",
+    )
+    .expect("update config");
+    let (c7, out7, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c7, 0, "updated exclude config must clear b.rs violation:\n{out7}");
+    let j7 = parse_json(&out7);
+    assert_eq!(j7["data"]["findings"].as_array().map(|a| a.len()), Some(0));
+}
+
+#[test]
+fn findings_result_cache_validates_and_invalidates_git_diff_state() {
+    fn find_phase<'a>(json: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+        json["perf"]["phases"]
+            .as_array()?
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_tmp = tempfile::tempdir().expect("cache tempdir");
+    let root = tmp.path();
+    let root_s = root.to_str().expect("utf8 root").to_owned();
+    let cache_s = cache_tmp.path().to_str().expect("utf8 cache").to_owned();
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    fs::create_dir_all(root.join(".lawgiver").join("laws")).expect("mkdir laws");
+    fs::write(root.join(".lawgiver").join("lawgiver.toml"), "exclude = []\n")
+        .expect("write config");
+    fs::write(
+        root.join(".lawgiver").join("laws").join("no_dirty.dl"),
+        r#"@law no-dirty
+@severity error
+@message "No dirty files"
+violation(F, 1, "dirty") :-
+    git_changed_file(F, _).
+"#,
+    )
+    .expect("write law");
+    fs::write(root.join("tracked.txt"), "clean\n").expect("write tracked.txt");
+    run_git(&["add", ".lawgiver", "tracked.txt"]);
+    run_git(&["commit", "-m", "init"]);
+
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    // Populate on clean settled repo.
+    let (c1, out1, err1) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c1, 0, "clean repo must exit 0:\n{err1}\n{out1}");
+    let j1 = parse_json(&out1);
+    assert!(
+        find_phase(&j1, "findings_cache_write").is_some(),
+        "clean settled git repo must populate findings cache"
+    );
+
+    // Repeat hits both findings_cache and findings.validate_git.
+    let (c2, out2, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c2, 0, "repeat clean repo must exit 0:\n{out2}");
+    let j2 = parse_json(&out2);
+    assert!(
+        find_phase(&j2, "findings_cache")
+            .and_then(|p| p["detail"].as_str())
+            .is_some_and(|d| d.starts_with("hit ")),
+        "expected findings_cache hit on clean git repo:\n{out2}"
+    );
+    assert_eq!(
+        find_phase(&j2, "findings.validate_git").and_then(|p| p["detail"].as_str()),
+        Some("hit")
+    );
+
+    // Dirtying tracked file invalidates immediately and reports git_diff_file violation.
+    fs::write(root.join("tracked.txt"), "dirty\n").expect("modify tracked.txt");
+    let (c3, out3, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
+    assert_eq!(c3, 1, "dirty tracked file must invalidate and exit 1:\n{out3}");
+    let j3 = parse_json(&out3);
+    assert_eq!(j3["data"]["findings"].as_array().map(|a| a.len()), Some(1));
+}
