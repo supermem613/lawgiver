@@ -220,8 +220,8 @@ fn load_dl_dir(dir: &Path) -> Result<Vec<(PathBuf, lawgiver_datalog::ast::LawPro
     }
     files.sort();
 
-    let mut out = Vec::new();
-    for path in files {
+    use rayon::prelude::*;
+    let load_one = |path: PathBuf| -> Result<(PathBuf, Vec<lawgiver_datalog::ast::LawProgram>), LawsError> {
         let raw = fs::read_to_string(&path).map_err(|source| LawsError::Io {
             path: path.to_string_lossy().to_string(),
             source,
@@ -230,6 +230,16 @@ fn load_dl_dir(dir: &Path) -> Result<Vec<(PathBuf, lawgiver_datalog::ast::LawPro
             path: path.to_string_lossy().to_string(),
             source,
         })?;
+        Ok((path, parsed))
+    };
+    let parsed_files: Result<Vec<_>, LawsError> = if files.len() >= 4 {
+        files.into_par_iter().map(load_one).collect()
+    } else {
+        files.into_iter().map(load_one).collect()
+    };
+
+    let mut out = Vec::new();
+    for (path, parsed) in parsed_files? {
         for law in parsed {
             out.push((path.clone(), law));
         }

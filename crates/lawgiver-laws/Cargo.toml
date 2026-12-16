@@ -10,6 +10,7 @@ description = "TOML configuration, multi-layer law loading, locked user laws, an
 blake3.workspace = true
 lawgiver-core.workspace = true
 lawgiver-datalog.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
