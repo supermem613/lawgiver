@@ -1285,23 +1285,26 @@ impl ExtractorRegistry {
                 });
         }
 
-        // Insert newly extracted facts and track which relations need re-sorting.
+        // Insert newly extracted facts and record each dirty relation's pre-append sorted prefix.
         let mut scratch = Vec::with_capacity(8);
-        let mut dirty_relations: HashSet<String> = HashSet::new();
+        let mut dirty_prefix_lens: BTreeMap<String, usize> = BTreeMap::new();
         for item in changed_items.iter().flatten() {
             for fact in &item.facts {
-                dirty_relations.insert(fact.relation.clone());
+                if !dirty_prefix_lens.contains_key(fact.relation.as_str()) {
+                    let prefix_len = db.relation(fact.relation.as_str()).map_or(0, |r| r.len());
+                    dirty_prefix_lens.insert(fact.relation.clone(), prefix_len);
+                }
                 db.push_raw_unsorted(fact, &mut scratch);
             }
         }
         drop(changed_items);
 
-        // Sort only the relations that received new rows.
+        // Merge only the appended tail into each dirty relation's already-sorted prefix.
         db.named_relations_mut()
             .into_par_iter()
             .for_each(|(name, rel)| {
-                if dirty_relations.contains(name) {
-                    rel.sort_and_dedup();
+                if let Some(&prefix_len) = dirty_prefix_lens.get(name) {
+                    rel.merge_sorted_tail(prefix_len);
                 }
             });
 
@@ -1367,7 +1370,7 @@ impl ExtractorRegistry {
 
         // Recompute exact scanned/skipped counts and languages_seen from the sorted `file` relation.
         let mut files_scanned = 0usize;
-        let mut lang_set = BTreeSet::new();
+        let mut lang_set: BTreeSet<&str> = BTreeSet::new();
         if let Some(file_rel) = db.relation(REL_FILE) {
             let mut prev_sym: Option<FactValue> = None;
             for row in file_rel.iter() {
@@ -1377,8 +1380,10 @@ impl ExtractorRegistry {
                         files_scanned += 1;
                         if let FactValue::Sym(sym_id) = first {
                             let rel_path = db.interner.resolve(sym_id);
-                            if let Some(ext) = self.find_for_path(rel_path) {
-                                lang_set.insert(ext.language().to_owned());
+                            if let Some((ext, _)) =
+                                self.extractors.iter().rev().find(|(e, _)| e.matches_path(rel_path))
+                            {
+                                lang_set.insert(ext.language());
                             }
                         }
                     }
@@ -1386,7 +1391,7 @@ impl ExtractorRegistry {
             }
         }
         let files_skipped = walk.files.len().saturating_sub(files_scanned);
-        let languages_seen: Vec<String> = lang_set.into_iter().collect();
+        let languages_seen: Vec<String> = lang_set.into_iter().map(str::to_owned).collect();
         if let Some(t0) = t_patch_merge {
             timings.push(ExtractPhaseSample {
                 name: "extract.patch_merge",

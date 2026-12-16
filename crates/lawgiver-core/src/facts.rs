@@ -2300,6 +2300,25 @@ impl FactRelation {
         }
     }
 
+    /// Merges a newly appended unsorted suffix (`self[prefix_len..]`) into an already-sorted and
+    /// deduplicated prefix (`self[..prefix_len]`), preserving sorted deduplicated order in `O(N)`
+    /// (and `O(log N + tail + shift)` with zero allocation when the tail lands in one contiguous
+    /// range, as in single-file incremental patches).
+    pub fn merge_sorted_tail(&mut self, prefix_len: usize) {
+        match &mut self.storage {
+            RelationStorage::Empty => {}
+            RelationStorage::Arity1(v) => merge_sorted_tail_vec(v, prefix_len),
+            RelationStorage::Arity2(v) => merge_sorted_tail_vec(v, prefix_len),
+            RelationStorage::Arity3(v) => merge_sorted_tail_vec(v, prefix_len),
+            RelationStorage::Arity4(v) => merge_sorted_tail_vec(v, prefix_len),
+            RelationStorage::Arity5(v) => merge_sorted_tail_vec(v, prefix_len),
+            RelationStorage::Arity6(v) => merge_sorted_tail_vec(v, prefix_len),
+            RelationStorage::Arity7(v) => merge_sorted_tail_vec(v, prefix_len),
+            RelationStorage::Arity8(v) => merge_sorted_tail_vec(v, prefix_len),
+            RelationStorage::General(v) => merge_sorted_tail_vec(v, prefix_len),
+        }
+    }
+
     /// Removes all rows whose column 0 appears in `evict_sorted` (which must be sorted ascending),
     /// preserving the sorted deduplicated order of the remaining rows.
     pub fn retain_col0_not_in(&mut self, evict_sorted: &[FactValue]) -> bool {
@@ -2608,6 +2627,62 @@ impl FactDatabase {
     }
 }
 
+fn merge_sorted_tail_vec<T: Ord>(v: &mut Vec<T>, prefix_len: usize) {
+    if prefix_len >= v.len() {
+        return;
+    }
+    if prefix_len == 0 {
+        v.sort_unstable();
+        v.dedup();
+        return;
+    }
+
+    v[prefix_len..].sort_unstable();
+    let mut write = prefix_len + 1;
+    for read in (prefix_len + 1)..v.len() {
+        if v[read] != v[write - 1] {
+            if write != read {
+                v.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    v.truncate(write);
+
+    let tail_len = v.len() - prefix_len;
+    if tail_len == 0 {
+        return;
+    }
+    if v[prefix_len - 1] < v[prefix_len] {
+        return;
+    }
+
+    let insert_pos = v[..prefix_len].partition_point(|row| row < &v[prefix_len]);
+    if insert_pos < prefix_len && v[v.len() - 1] < v[insert_pos] {
+        v[insert_pos..].rotate_right(tail_len);
+        return;
+    }
+
+    let tail = v.split_off(prefix_len);
+    let prefix = std::mem::take(v);
+    let mut merged = Vec::with_capacity(prefix.len() + tail.len());
+    let mut left = prefix.into_iter().peekable();
+    let mut right = tail.into_iter().peekable();
+    while let (Some(l), Some(r)) = (left.peek(), right.peek()) {
+        match l.cmp(r) {
+            std::cmp::Ordering::Less => merged.push(left.next().unwrap()),
+            std::cmp::Ordering::Greater => merged.push(right.next().unwrap()),
+            std::cmp::Ordering::Equal => {
+                merged.push(left.next().unwrap());
+                let _ = right.next();
+            }
+        }
+    }
+    merged.extend(left);
+    merged.extend(right);
+    *v = merged;
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -2716,5 +2791,30 @@ mod tests {
             .unwrap();
         assert_eq!(seen_runs.len(), 100);
         assert_eq!(seen_runs.iter().map(|(_, n)| *n).sum::<usize>(), 20_000);
+    }
+
+    #[test]
+    fn merge_sorted_tail_handles_append_contiguous_and_scattered_duplicates() {
+        // 1. Strictly greater tail (O(1) fast path after tail sort/dedup).
+        let mut v = vec![1, 3, 5, 9, 7, 9];
+        merge_sorted_tail_vec(&mut v, 3);
+        assert_eq!(v, vec![1, 3, 5, 7, 9]);
+
+        // 2. Contiguous middle insertion (single-file incremental patch fast path).
+        let mut v = vec![1, 2, 10, 11, 5, 4, 5, 6];
+        merge_sorted_tail_vec(&mut v, 4);
+        assert_eq!(v, vec![1, 2, 4, 5, 6, 10, 11]);
+
+        // 3. Scattered multi-file insertion with duplicates overlapping prefix and tail.
+        let mut v = vec![2, 4, 6, 8, 6, 1, 8, 5, 1, 9];
+        merge_sorted_tail_vec(&mut v, 4);
+        assert_eq!(v, vec![1, 2, 4, 5, 6, 8, 9]);
+
+        // 4. Empty prefix and empty tail edge cases.
+        let mut v = vec![3, 1, 2, 1];
+        merge_sorted_tail_vec(&mut v, 0);
+        assert_eq!(v, vec![1, 2, 3]);
+        merge_sorted_tail_vec(&mut v, 3);
+        assert_eq!(v, vec![1, 2, 3]);
     }
 }
