@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2
+
+Fixed:
+
+- On Windows GitHub Actions runners, `action.yml` falls back from `unzip` to PowerShell (`System.IO.Compression.FileSystem` via `pwsh`, `powershell.exe`, or `powershell` with `cygpath -w`) and then to `7z`.
+
 ## 0.4.0
 
 Added:
