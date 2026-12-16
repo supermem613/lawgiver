@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use lawgiver_core::cache::FlatCache;
 use lawgiver_core::finding::{Finding, Severity};
-use lawgiver_datalog::eval::evaluate_law;
+use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
 use lawgiver_extract::{ExtractOptions, LawDemand, RelationPathFilter};
 use lawgiver_laws::dedup::{deduplicate_findings, DedupReport};
 use lawgiver_laws::loader::{load_workspace_laws, LoadOptions};
@@ -213,13 +213,13 @@ pub fn run<W: Write>(
         .law_set
         .laws
         .par_iter()
-        .map(|loaded| {
+        .map_init(EvalCache::new, |cache, loaded| {
             let l_start = if measure_laws {
                 Some(Instant::now())
             } else {
                 None
             };
-            let result = evaluate_law(&loaded.program, &db)
+            let result = evaluate_law_with_cache(&loaded.program, &db, cache)
                 .map(|raws| {
                     raws.into_iter()
                         .map(|raw| raw_to_finding(loaded, raw))

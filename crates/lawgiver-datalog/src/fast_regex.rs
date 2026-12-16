@@ -35,6 +35,7 @@ pub(crate) enum CompiledRegex {
         tokens: Vec<String>,
         delim: String,
     },
+    AnyOf(Vec<CompiledRegex>),
     Full(Regex),
 }
 
@@ -84,6 +85,7 @@ impl CompiledRegex {
             Self::DelimTokenAny { tokens, delim } => haystack
                 .split(delim.as_str())
                 .any(|tok| tokens.iter().any(|t| tok == t)),
+            Self::AnyOf(branches) => branches.iter().any(|b| b.is_match(haystack)),
             Self::Full(re) => re.is_match(haystack),
         }
     }
@@ -92,6 +94,17 @@ impl CompiledRegex {
 fn try_compile_fast(pattern: &str) -> Option<CompiledRegex> {
     if pattern.is_empty() {
         return Some(CompiledRegex::ContainsAny(vec![String::new()]));
+    }
+
+    if let Some(parts) = split_top_level_pipes(pattern) {
+        if let Some(lits) = parse_literal_union(pattern) {
+            return Some(CompiledRegex::ContainsAny(lits));
+        }
+        let mut branches = Vec::with_capacity(parts.len());
+        for part in parts {
+            branches.push(try_compile_fast(part)?);
+        }
+        return Some(CompiledRegex::AnyOf(branches));
     }
 
     // 1. `^(.*\.)?<U>$` — common JS/TS member-call callee pattern (`^(.*\.)?ipcMain\.handle$`).
@@ -205,6 +218,7 @@ fn try_compile_fast(pattern: &str) -> Option<CompiledRegex> {
 fn has_top_level_pipe(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut depth = 0usize;
+    let mut in_class = false;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
@@ -212,14 +226,58 @@ fn has_top_level_pipe(s: &str) -> bool {
                 i += 2;
                 continue;
             }
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'|' if depth == 0 => return true,
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class => depth += 1,
+            b')' if !in_class => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 && !in_class => return true,
             _ => {}
         }
         i += 1;
     }
     false
+}
+
+/// Splits `s` on unescaped top-level `|` tokens outside `(...)` and `[...]`.
+/// Returns `None` if `s` has no top-level `|` or has unbalanced parens/brackets.
+fn split_top_level_pipes(s: &str) -> Option<Vec<&str>> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut start = 0usize;
+    let mut parts = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class => depth += 1,
+            b')' if !in_class => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b'|' if depth == 0 && !in_class => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 || in_class || parts.is_empty() {
+        return None;
+    }
+    parts.push(&s[start..]);
+    Some(parts)
 }
 
 fn ends_with_unescaped_dollar(s: &str) -> bool {
@@ -423,7 +481,48 @@ impl<'a> LitParser<'a> {
                     acc = append_atom_with_opt(self, acc, esc_char)?;
                     saw_atom = true;
                 }
-                b'.' | b'*' | b'+' | b'?' | b'[' | b']' | b'{' | b'}' | b'^' | b'$' => {
+                b'[' => {
+                    self.pos += 1;
+                    let mut chars: Vec<String> = Vec::new();
+                    let mut closed = false;
+                    while let Some(cb) = self.peek() {
+                        if cb == b']' {
+                            self.pos += 1;
+                            closed = true;
+                            break;
+                        }
+                        // Reject negated classes, ranges, escapes, or nested brackets.
+                        if (chars.is_empty() && cb == b'^')
+                            || matches!(cb, b'-' | b'\\' | b'[')
+                        {
+                            return None;
+                        }
+                        let ch = self.src[self.pos..].chars().next()?;
+                        self.pos += ch.len_utf8();
+                        let s = ch.to_string();
+                        if !chars.contains(&s) {
+                            if chars.len() >= MAX_EXPANDED_BRANCHES {
+                                return None;
+                            }
+                            chars.push(s);
+                        }
+                    }
+                    if !closed || chars.is_empty() {
+                        return None;
+                    }
+                    if self.peek() == Some(b'?') {
+                        self.pos += 1;
+                        if chars.len() + 1 > MAX_EXPANDED_BRANCHES {
+                            return None;
+                        }
+                        chars.push(String::new());
+                    } else if matches!(self.peek(), Some(b'*' | b'+' | b'{')) {
+                        return None;
+                    }
+                    acc = cartesian_concat(&acc, &chars)?;
+                    saw_atom = true;
+                }
+                b'.' | b'*' | b'+' | b'?' | b']' | b'{' | b'}' | b'^' | b'$' => {
                     return None;
                 }
                 _ => {
@@ -573,24 +672,39 @@ mod tests {
     }
 
     #[test]
-    fn mixed_anchor_top_level_alternation_falls_back_soundly() {
+    fn mixed_anchor_top_level_alternation_and_char_classes_match_std_regex() {
         let patterns = [
             r"(^|/)oracles/|\.oracle\.(ts|tsx|js)$",
+            r"\.(test|spec|stories)\.[cm]?[jt]sx?$|\.d\.ts$",
             r"^foo|bar$",
             r"^foo|bar",
             r"foo|bar$",
+            r"[a|b]x$",
         ];
         let samples = [
             "oracles/model.ts",
             "src/oracles/model.ts",
             "src/foo.oracle.ts",
+            "src/app.test.tsx",
+            "src/app.spec.mjs",
+            "src/app.stories.cjs",
+            "src/types.d.ts",
+            "src/app.ts",
             "foo_tail",
             "head_bar",
             "bar_tail",
             "head_foo",
+            "ax",
+            "|x",
+            "bx",
+            "cx",
         ];
         for pat in patterns {
             let compiled = CompiledRegex::compile(pat).expect("valid pattern");
+            assert!(
+                !matches!(compiled, CompiledRegex::Full(_)),
+                "expected fast path for pattern: {pat}"
+            );
             let std_re = Regex::new(pat).expect("std regex");
             for sample in samples {
                 assert_eq!(

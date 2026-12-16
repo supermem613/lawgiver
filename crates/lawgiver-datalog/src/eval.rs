@@ -201,6 +201,26 @@ pub fn evaluate_law_with_cache(
         }
     }
 
+    // Collect predicates defined by any clause head so we can distinguish pure-base relations.
+    let defined_preds: FastHashSet<&str> = law
+        .clauses
+        .iter()
+        .map(|c| c.head.predicate.as_str())
+        .collect();
+    let pos_referenced_preds: FastHashSet<&str> = law
+        .clauses
+        .iter()
+        .flat_map(|c| c.body.iter())
+        .filter_map(|lit| match lit {
+            Literal::Pos(atom) => Some(atom.predicate.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    let mut lazy_clauses: FastHashMap<&str, Vec<&Clause>> = FastHashMap::default();
+    let mut lazy_cache: FastHashMap<&str, LazyNegCache> = FastHashMap::default();
+    let mut sym_memos: SymMemoMap = FastHashMap::default();
+
     // Evaluate each SCC stratum in bottom-up topological order.
     for stratum in strata {
         let stratum_clauses: Vec<&Clause> = law
@@ -213,16 +233,35 @@ pub fn evaluate_law_with_cache(
         }
 
         if !stratum.recursive {
-            for clause in &stratum_clauses {
-                let produced = eval_clause(
-                    clause,
+            if stratum.preds.len() == 1 {
+                let pred = stratum_clauses[0].head.predicate.as_str();
+                if is_lazy_neg_eligible(
+                    pred,
+                    &stratum_clauses,
                     base_db,
                     &derived,
-                    None,
+                    &defined_preds,
+                    &pos_referenced_preds,
+                ) {
+                    // Validate ground regexes up front so deferring evaluation never masks
+                    // invalid regex errors.
+                    validate_clause_regexes(&stratum_clauses, cache)?;
+                    lazy_clauses.insert(pred, stratum_clauses);
+                    continue;
+                }
+            }
+            for clause in &stratum_clauses {
+                let mut ctx = EvalCtx {
+                    base_db,
+                    derived: &mut derived,
+                    lazy_clauses: &lazy_clauses,
+                    lazy_cache: &mut lazy_cache,
+                    sym_memos: &mut sym_memos,
                     cache,
-                    &mut interner,
-                    &law.id,
-                )?;
+                    interner: &mut interner,
+                    law_id: &law.id,
+                };
+                let produced = eval_clause(clause, None, None, &mut ctx)?;
                 if produced.is_empty() {
                     continue;
                 }
@@ -258,15 +297,17 @@ pub fn evaluate_law_with_cache(
                 }
 
                 let produced = if first_round || !is_recursive {
-                    eval_clause(
-                        clause,
+                    let mut ctx = EvalCtx {
                         base_db,
-                        &derived,
-                        None,
+                        derived: &mut derived,
+                        lazy_clauses: &lazy_clauses,
+                        lazy_cache: &mut lazy_cache,
+                        sym_memos: &mut sym_memos,
                         cache,
-                        &mut interner,
-                        &law.id,
-                    )?
+                        interner: &mut interner,
+                        law_id: &law.id,
+                    };
+                    eval_clause(clause, None, None, &mut ctx)?
                 } else {
                     let mut all_new = Vec::new();
                     for (lit_idx, lit) in clause.body.iter().enumerate() {
@@ -275,15 +316,18 @@ pub fn evaluate_law_with_cache(
                                 .get(&atom.predicate)
                                 .is_some_and(|rows| !rows.is_empty())
                             {
-                                let rows = eval_clause(
-                                    clause,
+                                let mut ctx = EvalCtx {
                                     base_db,
-                                    &derived,
-                                    Some((lit_idx, &delta)),
+                                    derived: &mut derived,
+                                    lazy_clauses: &lazy_clauses,
+                                    lazy_cache: &mut lazy_cache,
+                                    sym_memos: &mut sym_memos,
                                     cache,
-                                    &mut interner,
-                                    &law.id,
-                                )?;
+                                    interner: &mut interner,
+                                    law_id: &law.id,
+                                };
+                                let rows =
+                                    eval_clause(clause, Some((lit_idx, &delta)), None, &mut ctx)?;
                                 all_new.extend(rows);
                             }
                         }
@@ -385,11 +429,174 @@ type DerivedRelation = FastHashSet<Vec<FactValue>>;
 type RelationMap = BTreeMap<String, DerivedRelation>;
 type SlotEnv = Vec<Option<FactValue>>;
 
-struct EvalCtx<'a, 'b> {
+#[derive(Default)]
+struct LazyNegCache {
+    evaluated_col0: FastHashSet<FactValue>,
+    fully_materialized: bool,
+}
+
+type SymMemoKey = (StringPredOp, lawgiver_core::intern::SymbolId);
+type SymMemoMap = FastHashMap<SymMemoKey, SymPredMemo>;
+
+struct EvalCtx<'a, 'b, 'law> {
     base_db: &'a FactDatabase,
-    derived: &'a RelationMap,
+    derived: &'a mut RelationMap,
+    lazy_clauses: &'a FastHashMap<&'law str, Vec<&'law Clause>>,
+    lazy_cache: &'a mut FastHashMap<&'law str, LazyNegCache>,
+    sym_memos: &'a mut SymMemoMap,
     cache: &'a mut EvalCache,
     interner: &'a mut LocalInterner<'b>,
+    law_id: &'a str,
+}
+
+fn is_lazy_neg_eligible(
+    pred: &str,
+    clauses: &[&Clause],
+    base_db: &FactDatabase,
+    derived: &RelationMap,
+    defined_preds: &FastHashSet<&str>,
+    pos_referenced_preds: &FastHashSet<&str>,
+) -> bool {
+    if pred == "violation"
+        || base_db.relation(pred).is_some()
+        || derived.contains_key(pred)
+        || pos_referenced_preds.contains(pred)
+    {
+        return false;
+    }
+    clauses.iter().all(|clause| {
+        let Some(Term::Var(v0)) = clause.head.terms.first() else {
+            return false;
+        };
+        clause.body.iter().any(|lit| match lit {
+            Literal::Pos(atom) => {
+                atom.terms.first().is_some_and(|t| matches!(t, Term::Var(v) if v == v0))
+                    && base_db.relation(&atom.predicate).is_some()
+                    && !defined_preds.contains(atom.predicate.as_str())
+            }
+            _ => false,
+        })
+    })
+}
+
+fn validate_clause_regexes(clauses: &[&Clause], cache: &mut EvalCache) -> Result<(), DatalogError> {
+    for clause in clauses {
+        for lit in &clause.body {
+            if let Literal::StringPred {
+                op: StringPredOp::Matches,
+                right: Term::Str(pat),
+                ..
+            } = lit
+            {
+                if !cache.regex_cache.contains_key(pat.as_str()) {
+                    let compiled = CompiledRegex::compile(pat)?;
+                    cache.regex_cache.insert(pat.clone(), compiled);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const MAX_LAZY_SEED_KEYS: usize = 32;
+
+fn ensure_lazy_neg_materialized(
+    pred: &str,
+    seed_vals: Option<&[FactValue]>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
+) -> Result<(), DatalogError> {
+    let Some((&pred_key, clauses)) = ctx.lazy_clauses.get_key_value(pred) else {
+        return Ok(());
+    };
+    let entry = ctx.lazy_cache.entry(pred_key).or_default();
+    if entry.fully_materialized {
+        return Ok(());
+    }
+
+    let missing: Option<Vec<FactValue>> = match seed_vals {
+        Some(vals) => {
+            let mut unseen = Vec::new();
+            for &v in vals {
+                if entry.evaluated_col0.insert(v) {
+                    unseen.push(v);
+                }
+            }
+            if unseen.is_empty() {
+                return Ok(());
+            }
+            if unseen.len() > MAX_LAZY_SEED_KEYS {
+                // Large demand sets (e.g., whole-graph anti-joins like `!allowed_edge`) are
+                // faster when evaluated by the normal join planner than by seeding every key.
+                entry.fully_materialized = true;
+                None
+            } else {
+                Some(unseen)
+            }
+        }
+        None => {
+            entry.fully_materialized = true;
+            None
+        }
+    };
+
+    for &clause in clauses {
+        let produced = eval_clause(clause, None, missing.as_deref(), ctx)?;
+        if produced.is_empty() {
+            continue;
+        }
+        let target = ctx.derived.entry(pred.to_owned()).or_default();
+        for tuple in produced {
+            target.insert(tuple);
+        }
+    }
+    Ok(())
+}
+
+fn ensure_lazy_neg_for_envs(
+    atom: &CompiledAtom<'_>,
+    envs: &[SlotEnv],
+    ctx: &mut EvalCtx<'_, '_, '_>,
+) -> Result<(), DatalogError> {
+    if envs.is_empty() || !ctx.lazy_clauses.contains_key(atom.predicate) {
+        return Ok(());
+    }
+    match atom.terms.first().copied() {
+        Some(CompiledTerm::Ground(val)) => {
+            ensure_lazy_neg_materialized(atom.predicate, Some(&[val]), ctx)
+        }
+        Some(CompiledTerm::Var(slot)) => {
+            let mut vals = Vec::with_capacity(envs.len());
+            for env in envs {
+                if let Some(v) = env[slot] {
+                    vals.push(v);
+                } else {
+                    return ensure_lazy_neg_materialized(atom.predicate, None, ctx);
+                }
+            }
+            ensure_lazy_neg_materialized(atom.predicate, Some(&vals), ctx)
+        }
+        _ => ensure_lazy_neg_materialized(atom.predicate, None, ctx),
+    }
+}
+
+fn ensure_lazy_neg_for_single_env(
+    atom: &CompiledAtom<'_>,
+    env: &SlotEnv,
+    ctx: &mut EvalCtx<'_, '_, '_>,
+) -> Result<(), DatalogError> {
+    if !ctx.lazy_clauses.contains_key(atom.predicate) {
+        return Ok(());
+    }
+    match atom.terms.first().copied() {
+        Some(CompiledTerm::Ground(val)) => {
+            ensure_lazy_neg_materialized(atom.predicate, Some(&[val]), ctx)
+        }
+        Some(CompiledTerm::Var(slot)) => match env[slot] {
+            Some(val) => ensure_lazy_neg_materialized(atom.predicate, Some(&[val]), ctx),
+            None => ensure_lazy_neg_materialized(atom.predicate, None, ctx),
+        },
+        _ => ensure_lazy_neg_materialized(atom.predicate, None, ctx),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -551,6 +758,31 @@ fn term_is_bound(term: CompiledTerm, bound: &[bool]) -> bool {
     }
 }
 
+fn mark_terms_live(terms: &[CompiledTerm], live: &mut [bool]) {
+    for &term in terms {
+        if let CompiledTerm::Var(slot) = term {
+            live[slot] = true;
+        }
+    }
+}
+
+fn mark_filter_vars_live(filter: &CompiledFilter<'_>, live: &mut [bool]) {
+    match filter {
+        CompiledFilter::Neg(atom) => mark_terms_live(&atom.terms, live),
+        CompiledFilter::Compare { left, right, .. }
+        | CompiledFilter::StringPred { left, right, .. } => {
+            mark_terms_live(&[*left, *right], live);
+        }
+        CompiledFilter::Concat { parts, out } => {
+            mark_terms_live(parts, live);
+            mark_terms_live(&[*out], live);
+        }
+        CompiledFilter::ResolvePath { base, rel, out } => {
+            mark_terms_live(&[*base, *rel, *out], live);
+        }
+    }
+}
+
 fn filter_is_ready(filter: &CompiledFilter<'_>, bound: &[bool]) -> bool {
     match filter {
         CompiledFilter::Compare { left, right, .. }
@@ -579,7 +811,7 @@ fn select_next_atom(
     filters: &[CompiledFilter<'_>],
     filter_applied: &[bool],
     delta_override: Option<(usize, &RelationMap)>,
-    ctx: &EvalCtx<'_, '_>,
+    ctx: &EvalCtx<'_, '_, '_>,
 ) -> usize {
     if remaining.len() == 1 {
         return 0;
@@ -690,19 +922,16 @@ fn filter_depends_only_on_slot(
 
 fn eval_clause(
     clause: &Clause,
-    base_db: &FactDatabase,
-    derived: &RelationMap,
     delta_override: Option<(usize, &RelationMap)>,
-    cache: &mut EvalCache,
-    interner: &mut LocalInterner<'_>,
-    law_id: &str,
+    seed_col0: Option<&[FactValue]>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
 ) -> Result<Vec<Vec<FactValue>>, DatalogError> {
     let mut vars = VarTable::new();
     let head_terms: Vec<CompiledTerm> = clause
         .head
         .terms
         .iter()
-        .map(|t| vars.compile_term(t, interner))
+        .map(|t| vars.compile_term(t, ctx.interner))
         .collect();
 
     let mut pos_atoms: Vec<(usize, CompiledAtom<'_>)> = Vec::new();
@@ -710,12 +939,14 @@ fn eval_clause(
 
     for (idx, lit) in clause.body.iter().enumerate() {
         match lit {
-            Literal::Pos(atom) => pos_atoms.push((idx, vars.compile_atom(atom, interner))),
-            Literal::Neg(atom) => filters.push(CompiledFilter::Neg(vars.compile_atom(atom, interner))),
+            Literal::Pos(atom) => pos_atoms.push((idx, vars.compile_atom(atom, ctx.interner))),
+            Literal::Neg(atom) => {
+                filters.push(CompiledFilter::Neg(vars.compile_atom(atom, ctx.interner)))
+            }
             Literal::Compare { op, left, right } => filters.push(CompiledFilter::Compare {
                 op: *op,
-                left: vars.compile_term(left, interner),
-                right: vars.compile_term(right, interner),
+                left: vars.compile_term(left, ctx.interner),
+                right: vars.compile_term(right, ctx.interner),
             }),
             Literal::StringPred {
                 negated,
@@ -725,42 +956,54 @@ fn eval_clause(
             } => filters.push(CompiledFilter::StringPred {
                 negated: *negated,
                 op: *op,
-                left: vars.compile_term(left, interner),
-                right: vars.compile_term(right, interner),
+                left: vars.compile_term(left, ctx.interner),
+                right: vars.compile_term(right, ctx.interner),
             }),
             Literal::Concat { parts, out } => filters.push(CompiledFilter::Concat {
                 parts: parts
                     .iter()
-                    .map(|p| vars.compile_term(p, interner))
+                    .map(|p| vars.compile_term(p, ctx.interner))
                     .collect(),
-                out: vars.compile_term(out, interner),
+                out: vars.compile_term(out, ctx.interner),
             }),
             Literal::ResolvePath { base, rel, out } => filters.push(CompiledFilter::ResolvePath {
-                base: vars.compile_term(base, interner),
-                rel: vars.compile_term(rel, interner),
-                out: vars.compile_term(out, interner),
+                base: vars.compile_term(base, ctx.interner),
+                rel: vars.compile_term(rel, ctx.interner),
+                out: vars.compile_term(out, ctx.interner),
             }),
         }
     }
 
     let num_vars = vars.names.len();
     let mut bound_vars = vec![false; num_vars];
-    let mut envs: Vec<SlotEnv> = vec![vec![None; num_vars]];
-    let mut filter_applied = vec![false; filters.len()];
-    let mut ctx = EvalCtx {
-        base_db,
-        derived,
-        cache,
-        interner,
+    let mut envs: Vec<SlotEnv> = match seed_col0 {
+        Some(vals) => {
+            if vals.is_empty() {
+                return Ok(Vec::new());
+            }
+            let CompiledTerm::Var(v0_slot) = head_terms[0] else {
+                return Ok(Vec::new());
+            };
+            bound_vars[v0_slot] = true;
+            vals.iter()
+                .map(|&v| {
+                    let mut e = vec![None; num_vars];
+                    e[v0_slot] = Some(v);
+                    e
+                })
+                .collect()
+        }
+        None => vec![vec![None; num_vars]],
     };
+    let mut filter_applied = vec![false; filters.len()];
 
-    // Evaluate ground filters first if any exist.
+    // Evaluate ground (or seed-bound) filters first if any exist.
     apply_ready_filters(
         &mut envs,
         &mut bound_vars,
         &filters,
         &mut filter_applied,
-        &mut ctx,
+        ctx,
     )?;
     if envs.is_empty() {
         return Ok(Vec::new());
@@ -768,6 +1011,8 @@ fn eval_clause(
 
     // Fast fail if any positive atom has zero candidate rows, and track variables constrained
     // by at least one pure-base positive atom (all their symbols must exist in `base_db.interner`).
+    let base_interner_len = ctx.base_db.interner.len();
+    let mut domain_empty = false;
     let mut base_only_vars = vec![false; num_vars];
     for &(lit_idx, ref atom) in &pos_atoms {
         let (base_source, derived_source) = match delta_override {
@@ -786,45 +1031,69 @@ fn eval_clause(
         }
         if derived_source.is_none() {
             for &term in &atom.terms {
-                if let CompiledTerm::Var(slot) = term {
-                    base_only_vars[slot] = true;
+                match term {
+                    CompiledTerm::Var(slot) => base_only_vars[slot] = true,
+                    CompiledTerm::Ground(FactValue::Sym(id))
+                        if (id.0 as usize) >= base_interner_len =>
+                    {
+                        domain_empty = true;
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    // Pre-loop empty-domain short-circuit: if a positive `matches(Var, ExactAny)` filter constrains
-    // a variable bound by a pure-base relation and none of the exact literals exist in the base
-    // interner, the clause has provably zero solutions without scanning any relation.
+    // Pre-loop empty-domain short-circuit: if a pure-base atom constant, positive `Compare::Eq`,
+    // or positive `matches(Var, ExactAny)` filter requires a symbol absent from `base_db.interner`,
+    // the clause has provably zero solutions without scanning any relation.
     // Validate every ground regex in the clause before short-circuiting so invalid regex errors
     // are never masked.
-    let mut domain_empty = false;
     for filter in &filters {
-        if let CompiledFilter::StringPred {
-            negated,
-            op: StringPredOp::Matches,
-            left,
-            right: CompiledTerm::Ground(FactValue::Sym(pat_id)),
-        } = filter
-        {
-            let pattern = ctx.interner.resolve(*pat_id);
-            let compiled = if let Some(existing) = ctx.cache.regex_cache.get(pattern) {
-                existing.clone()
-            } else {
-                let c = CompiledRegex::compile(pattern)?;
-                ctx.cache.regex_cache.insert(pattern.to_owned(), c.clone());
-                c
-            };
-            if !*negated {
-                if let (CompiledTerm::Var(slot), CompiledRegex::ExactAny(lits)) = (left, &compiled)
-                {
-                    if base_only_vars[*slot]
-                        && lits.iter().all(|lit| ctx.base_db.interner.get(lit).is_none())
+        match filter {
+            CompiledFilter::StringPred {
+                negated,
+                op: StringPredOp::Matches,
+                left,
+                right: CompiledTerm::Ground(FactValue::Sym(pat_id)),
+            } => {
+                let pattern = ctx.interner.resolve(*pat_id);
+                let compiled = if let Some(existing) = ctx.cache.regex_cache.get(pattern) {
+                    existing.clone()
+                } else {
+                    let c = CompiledRegex::compile(pattern)?;
+                    ctx.cache.regex_cache.insert(pattern.to_owned(), c.clone());
+                    c
+                };
+                if !*negated {
+                    if let (CompiledTerm::Var(slot), CompiledRegex::ExactAny(lits)) =
+                        (left, &compiled)
                     {
-                        domain_empty = true;
+                        if base_only_vars[*slot]
+                            && lits.iter().all(|lit| ctx.base_db.interner.get(lit).is_none())
+                        {
+                            domain_empty = true;
+                        }
                     }
                 }
             }
+            CompiledFilter::Compare {
+                op: CompareOp::Eq,
+                left,
+                right,
+            } => {
+                let missing_sym = match (*left, *right) {
+                    (CompiledTerm::Var(slot), CompiledTerm::Ground(FactValue::Sym(id)))
+                    | (CompiledTerm::Ground(FactValue::Sym(id)), CompiledTerm::Var(slot)) => {
+                        base_only_vars[slot] && (id.0 as usize) >= base_interner_len
+                    }
+                    _ => false,
+                };
+                if missing_sym {
+                    domain_empty = true;
+                }
+            }
+            _ => {}
         }
     }
     if domain_empty {
@@ -841,7 +1110,7 @@ fn eval_clause(
             &filters,
             &filter_applied,
             delta_override,
-            &ctx,
+            ctx,
         );
         let (lit_idx, atom) = remaining_atoms.swap_remove(best_pos);
         let (base_source, derived_source): (Option<&FactRelation>, Option<&DerivedRelation>) =
@@ -900,15 +1169,25 @@ fn eval_clause(
                 filter_applied[idx] = true;
             }
         }
-        let mut inline_runner = InlineFilterRunner::new(&inline_filter_indices, &filters);
-        inline_runner.prepare(&filters, ctx.cache, ctx.interner)?;
+        let total_candidates: usize = base_source.map_or(0, FactRelation::len)
+            + derived_source.map_or(0, DerivedRelation::len);
+        // Memoizing per-symbol predicate results only pays back the 16-32 KB bitset allocation
+        // when the scanned relation is large enough for symbols to repeat heavily.
+        let allow_memo = total_candidates >= 512;
+        let mut inline_runner = InlineFilterRunner::new(
+            &inline_filter_indices,
+            &filters,
+            base_interner_len,
+            allow_memo,
+        );
+        inline_runner.prepare(&filters, ctx.cache, ctx.interner, ctx.sym_memos)?;
         if inline_runner.is_impossible() {
+            inline_runner.release_memos(ctx.sym_memos);
             return Ok(Vec::new());
         }
 
         let mut next_envs: Vec<SlotEnv> = Vec::new();
-        let total_candidates: usize = base_source.map_or(0, FactRelation::len)
-            + derived_source.map_or(0, DerivedRelation::len);
+        let mut kept_in_place = false;
 
         if envs.len() == 1 {
             // Fold bound join columns into constant checks for a single-env scan (including the
@@ -927,21 +1206,47 @@ fn eval_clause(
 
             if let Some(base_rows) = base_source {
                 if let Some(col0_val) = const_col0 {
-                    for tuple in base_rows.range_by_col0(col0_val) {
-                        if tuple.len() != arity
-                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                            || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
-                        {
-                            continue;
-                        }
-                        for &(col, slot) in &new_var_cols {
-                            scratch[slot] = Some(tuple[col]);
-                        }
-                        if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
-                            continue;
-                        }
-                        next_envs.push(scratch.clone());
-                    }
+                    let lead_col = inline_runner.lead_step_slot().and_then(|lead_slot| {
+                        new_var_cols
+                            .iter()
+                            .find_map(|&(c, s)| (s == lead_slot).then_some(c))
+                    });
+                    base_rows
+                        .range_run_by_col0(col0_val)
+                        .try_for_each(arity, |tuple| -> Result<(), DatalogError> {
+                            if const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                || (!dup_new_cols.is_empty()
+                                    && dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]))
+                            {
+                                return Ok(());
+                            }
+                            let start_step = if let Some(lc) = lead_col {
+                                if !inline_runner.matches_step0_val(
+                                    tuple[lc],
+                                    ctx.cache,
+                                    ctx.interner,
+                                ) {
+                                    return Ok(());
+                                }
+                                1
+                            } else {
+                                0
+                            };
+                            for &(col, slot) in &new_var_cols {
+                                scratch[slot] = Some(tuple[col]);
+                            }
+                            if !inline_runner.matches_from(
+                                start_step,
+                                &filters,
+                                &scratch,
+                                ctx.cache,
+                                ctx.interner,
+                            )? {
+                                return Ok(());
+                            }
+                            next_envs.push(scratch.clone());
+                            Ok(())
+                        })?;
                 } else if let Some(slot0) = col0_new_slot {
                     // Partition inline filters into those that depend only on col-0 (plus prior
                     // bound vars) vs the rest. When col-0 filters exist, jump over entire sorted
@@ -958,78 +1263,162 @@ fn eval_clause(
                         }
                     }
                     if !col0_filter_indices.is_empty() {
-                        let mut col0_runner =
-                            InlineFilterRunner::new(&col0_filter_indices, &filters);
-                        col0_runner.prepare(&filters, ctx.cache, ctx.interner)?;
-                        let mut rest_runner =
-                            InlineFilterRunner::new(&rest_filter_indices, &filters);
-                        rest_runner.prepare(&filters, ctx.cache, ctx.interner)?;
+                        inline_runner.release_memos(ctx.sym_memos);
+                        // Every `col0_val` visited by `for_each_col0_slice` is strictly distinct,
+                        // so memoizing `col0_runner` has a 0% hit rate; disable memoization there.
+                        let mut col0_runner = InlineFilterRunner::new(
+                            &col0_filter_indices,
+                            &filters,
+                            base_interner_len,
+                            false,
+                        );
+                        col0_runner.prepare(&filters, ctx.cache, ctx.interner, ctx.sym_memos)?;
+                        let mut rest_runner = InlineFilterRunner::new(
+                            &rest_filter_indices,
+                            &filters,
+                            base_interner_len,
+                            allow_memo,
+                        );
+                        rest_runner.prepare(&filters, ctx.cache, ctx.interner, ctx.sym_memos)?;
                         if col0_runner.is_impossible() || rest_runner.is_impossible() {
+                            col0_runner.release_memos(ctx.sym_memos);
+                            rest_runner.release_memos(ctx.sym_memos);
                             return Ok(Vec::new());
                         }
-                        base_rows.for_each_col0_run(|col0_val, run_iter| -> Result<(), DatalogError> {
+                        let lead_col = rest_runner.lead_step_slot().and_then(|lead_slot| {
+                            new_var_cols
+                                .iter()
+                                .find_map(|&(c, s)| (s == lead_slot && c != 0).then_some(c))
+                        });
+                        base_rows.for_each_col0_slice(|col0_val, run| -> Result<(), DatalogError> {
                             scratch[slot0] = Some(col0_val);
                             if !col0_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
                                 return Ok(());
                             }
-                            for tuple in run_iter {
-                                if tuple.len() != arity
-                                    || const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                                    || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                            run.try_for_each(arity, |tuple| -> Result<(), DatalogError> {
+                                if const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                    || (!dup_new_cols.is_empty()
+                                        && dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]))
                                 {
-                                    continue;
+                                    return Ok(());
                                 }
+                                let start_step = if let Some(lc) = lead_col {
+                                    if !rest_runner.matches_step0_val(
+                                        tuple[lc],
+                                        ctx.cache,
+                                        ctx.interner,
+                                    ) {
+                                        return Ok(());
+                                    }
+                                    1
+                                } else {
+                                    0
+                                };
                                 for &(col, slot) in &new_var_cols {
                                     if col != 0 {
                                         scratch[slot] = Some(tuple[col]);
                                     }
                                 }
-                                if !rest_runner.matches(
+                                if !rest_runner.matches_from(
+                                    start_step,
                                     &filters,
                                     &scratch,
                                     ctx.cache,
                                     ctx.interner,
                                 )? {
-                                    continue;
+                                    return Ok(());
                                 }
                                 next_envs.push(scratch.clone());
-                            }
-                            Ok(())
+                                Ok(())
+                            })
                         })?;
+                        col0_runner.release_memos(ctx.sym_memos);
+                        rest_runner.release_memos(ctx.sym_memos);
                     } else {
-                        for tuple in base_rows {
-                            if tuple.len() != arity
-                                || const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                                || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                        let lead_col = inline_runner.lead_step_slot().and_then(|lead_slot| {
+                            new_var_cols
+                                .iter()
+                                .find_map(|&(c, s)| (s == lead_slot).then_some(c))
+                        });
+                        base_rows.for_each_col0_slice(|_, run| -> Result<(), DatalogError> {
+                            run.try_for_each(arity, |tuple| -> Result<(), DatalogError> {
+                                if const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                    || (!dup_new_cols.is_empty()
+                                        && dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]))
+                                {
+                                    return Ok(());
+                                }
+                                let start_step = if let Some(lc) = lead_col {
+                                    if !inline_runner.matches_step0_val(
+                                        tuple[lc],
+                                        ctx.cache,
+                                        ctx.interner,
+                                    ) {
+                                        return Ok(());
+                                    }
+                                    1
+                                } else {
+                                    0
+                                };
+                                for &(col, slot) in &new_var_cols {
+                                    scratch[slot] = Some(tuple[col]);
+                                }
+                                if !inline_runner.matches_from(
+                                    start_step,
+                                    &filters,
+                                    &scratch,
+                                    ctx.cache,
+                                    ctx.interner,
+                                )? {
+                                    return Ok(());
+                                }
+                                next_envs.push(scratch.clone());
+                                Ok(())
+                            })
+                        })?;
+                    }
+                } else {
+                    let lead_col = inline_runner.lead_step_slot().and_then(|lead_slot| {
+                        new_var_cols
+                            .iter()
+                            .find_map(|&(c, s)| (s == lead_slot).then_some(c))
+                    });
+                    base_rows.for_each_col0_slice(|_, run| -> Result<(), DatalogError> {
+                        run.try_for_each(arity, |tuple| -> Result<(), DatalogError> {
+                            if const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                || (!dup_new_cols.is_empty()
+                                    && dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p]))
                             {
-                                continue;
+                                return Ok(());
                             }
+                            let start_step = if let Some(lc) = lead_col {
+                                if !inline_runner.matches_step0_val(
+                                    tuple[lc],
+                                    ctx.cache,
+                                    ctx.interner,
+                                ) {
+                                    return Ok(());
+                                }
+                                1
+                            } else {
+                                0
+                            };
                             for &(col, slot) in &new_var_cols {
                                 scratch[slot] = Some(tuple[col]);
                             }
-                            if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)?
-                            {
-                                continue;
+                            if !inline_runner.matches_from(
+                                start_step,
+                                &filters,
+                                &scratch,
+                                ctx.cache,
+                                ctx.interner,
+                            )? {
+                                return Ok(());
                             }
                             next_envs.push(scratch.clone());
-                        }
-                    }
-                } else {
-                    for tuple in base_rows {
-                        if tuple.len() != arity
-                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                            || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
-                        {
-                            continue;
-                        }
-                        for &(col, slot) in &new_var_cols {
-                            scratch[slot] = Some(tuple[col]);
-                        }
-                        if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
-                            continue;
-                        }
-                        next_envs.push(scratch.clone());
-                    }
+                            Ok(())
+                        })
+                    })?;
                 }
             }
             if let Some(derived_rows) = derived_source {
@@ -1112,51 +1501,84 @@ fn eval_clause(
                         {
                             // Hoist `env_index` lookup (and single-env copy) outside the inner
                             // col-0 range scan because every tuple in the slice shares `col0_val`.
+                            let lead_col = inline_runner.lead_step_slot().and_then(|lead_slot| {
+                                new_var_cols
+                                    .iter()
+                                    .find_map(|&(c, s)| (s == lead_slot).then_some(c))
+                            });
                             for col0_val in distinct_col0 {
                                 let Some(env_indices) = env_index.get(&JoinKey::One(col0_val))
                                 else {
                                     continue;
                                 };
+                                let run = base_rows.range_run_by_col0(col0_val);
                                 if env_indices.len() == 1 {
                                     scratch.copy_from_slice(&envs[env_indices[0]]);
-                                    for tuple in base_rows.range_by_col0(col0_val) {
-                                        if tuple.len() != arity
-                                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                                            || dup_new_cols
-                                                .iter()
-                                                .any(|&(c, p)| tuple[c] != tuple[p])
+                                    run.try_for_each(arity, |tuple| -> Result<(), DatalogError> {
+                                        if const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                            || (!dup_new_cols.is_empty()
+                                                && dup_new_cols
+                                                    .iter()
+                                                    .any(|&(c, p)| tuple[c] != tuple[p]))
                                         {
-                                            continue;
+                                            return Ok(());
                                         }
+                                        let start_step = if let Some(lc) = lead_col {
+                                            if !inline_runner.matches_step0_val(
+                                                tuple[lc],
+                                                ctx.cache,
+                                                ctx.interner,
+                                            ) {
+                                                return Ok(());
+                                            }
+                                            1
+                                        } else {
+                                            0
+                                        };
                                         for &(col, slot) in &new_var_cols {
                                             scratch[slot] = Some(tuple[col]);
                                         }
-                                        if !inline_runner.matches(
+                                        if !inline_runner.matches_from(
+                                            start_step,
                                             &filters,
                                             &scratch,
                                             ctx.cache,
                                             ctx.interner,
                                         )? {
-                                            continue;
+                                            return Ok(());
                                         }
                                         next_envs.push(scratch.clone());
-                                    }
+                                        Ok(())
+                                    })?;
                                 } else {
-                                    for tuple in base_rows.range_by_col0(col0_val) {
-                                        if tuple.len() != arity
-                                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                                            || dup_new_cols
-                                                .iter()
-                                                .any(|&(c, p)| tuple[c] != tuple[p])
+                                    run.try_for_each(arity, |tuple| -> Result<(), DatalogError> {
+                                        if const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                            || (!dup_new_cols.is_empty()
+                                                && dup_new_cols
+                                                    .iter()
+                                                    .any(|&(c, p)| tuple[c] != tuple[p]))
                                         {
-                                            continue;
+                                            return Ok(());
                                         }
+                                        let start_step = if let Some(lc) = lead_col {
+                                            if !inline_runner.matches_step0_val(
+                                                tuple[lc],
+                                                ctx.cache,
+                                                ctx.interner,
+                                            ) {
+                                                return Ok(());
+                                            }
+                                            1
+                                        } else {
+                                            0
+                                        };
                                         for &env_idx in env_indices {
                                             scratch.copy_from_slice(&envs[env_idx]);
                                             for &(col, slot) in &new_var_cols {
                                                 scratch[slot] = Some(tuple[col]);
                                             }
-                                            if !inline_runner.matches(
+                                            if !inline_runner.matches_from(
+                                                start_step,
                                                 &filters,
                                                 &scratch,
                                                 ctx.cache,
@@ -1166,7 +1588,8 @@ fn eval_clause(
                                             }
                                             next_envs.push(scratch.clone());
                                         }
-                                    }
+                                        Ok(())
+                                    })?;
                                 }
                             }
                         } else if distinct_col0.len().saturating_mul(16) < base_rows.len() {
@@ -1199,51 +1622,83 @@ fn eval_clause(
                                 }
                             }
                         } else if single_col0_join {
-                            base_rows.for_each_col0_run(|col0_val, run_iter| -> Result<(), DatalogError> {
+                            let lead_col = inline_runner.lead_step_slot().and_then(|lead_slot| {
+                                new_var_cols
+                                    .iter()
+                                    .find_map(|&(c, s)| (s == lead_slot).then_some(c))
+                            });
+                            base_rows.for_each_col0_slice(|col0_val, run| -> Result<(), DatalogError> {
                                 let Some(env_indices) = env_index.get(&JoinKey::One(col0_val))
                                 else {
                                     return Ok(());
                                 };
                                 if env_indices.len() == 1 {
                                     scratch.copy_from_slice(&envs[env_indices[0]]);
-                                    for tuple in run_iter {
-                                        if tuple.len() != arity
-                                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                                            || dup_new_cols
-                                                .iter()
-                                                .any(|&(c, p)| tuple[c] != tuple[p])
+                                    run.try_for_each(arity, |tuple| -> Result<(), DatalogError> {
+                                        if const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                            || (!dup_new_cols.is_empty()
+                                                && dup_new_cols
+                                                    .iter()
+                                                    .any(|&(c, p)| tuple[c] != tuple[p]))
                                         {
-                                            continue;
+                                            return Ok(());
                                         }
+                                        let start_step = if let Some(lc) = lead_col {
+                                            if !inline_runner.matches_step0_val(
+                                                tuple[lc],
+                                                ctx.cache,
+                                                ctx.interner,
+                                            ) {
+                                                return Ok(());
+                                            }
+                                            1
+                                        } else {
+                                            0
+                                        };
                                         for &(col, slot) in &new_var_cols {
                                             scratch[slot] = Some(tuple[col]);
                                         }
-                                        if !inline_runner.matches(
+                                        if !inline_runner.matches_from(
+                                            start_step,
                                             &filters,
                                             &scratch,
                                             ctx.cache,
                                             ctx.interner,
                                         )? {
-                                            continue;
+                                            return Ok(());
                                         }
                                         next_envs.push(scratch.clone());
-                                    }
+                                        Ok(())
+                                    })
                                 } else {
-                                    for tuple in run_iter {
-                                        if tuple.len() != arity
-                                            || const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                                            || dup_new_cols
-                                                .iter()
-                                                .any(|&(c, p)| tuple[c] != tuple[p])
+                                    run.try_for_each(arity, |tuple| -> Result<(), DatalogError> {
+                                        if const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                                            || (!dup_new_cols.is_empty()
+                                                && dup_new_cols
+                                                    .iter()
+                                                    .any(|&(c, p)| tuple[c] != tuple[p]))
                                         {
-                                            continue;
+                                            return Ok(());
                                         }
+                                        let start_step = if let Some(lc) = lead_col {
+                                            if !inline_runner.matches_step0_val(
+                                                tuple[lc],
+                                                ctx.cache,
+                                                ctx.interner,
+                                            ) {
+                                                return Ok(());
+                                            }
+                                            1
+                                        } else {
+                                            0
+                                        };
                                         for &env_idx in env_indices {
                                             scratch.copy_from_slice(&envs[env_idx]);
                                             for &(col, slot) in &new_var_cols {
                                                 scratch[slot] = Some(tuple[col]);
                                             }
-                                            if !inline_runner.matches(
+                                            if !inline_runner.matches_from(
+                                                start_step,
                                                 &filters,
                                                 &scratch,
                                                 ctx.cache,
@@ -1253,9 +1708,9 @@ fn eval_clause(
                                             }
                                             next_envs.push(scratch.clone());
                                         }
-                                    }
+                                        Ok(())
+                                    })
                                 }
-                                Ok(())
                             })?;
                         } else {
                             for tuple in base_rows {
@@ -1364,21 +1819,54 @@ fn eval_clause(
                     }
                 }
                 let has_atom_local = !atom_local_indices.is_empty();
-                let mut atom_local_runner = InlineFilterRunner::new(&atom_local_indices, &filters);
+                let mut atom_local_runner = InlineFilterRunner::new(
+                    &atom_local_indices,
+                    &filters,
+                    base_interner_len,
+                    allow_memo,
+                );
                 let mut cross_runner = if has_atom_local {
-                    let mut r = InlineFilterRunner::new(&cross_indices, &filters);
-                    atom_local_runner.prepare(&filters, ctx.cache, ctx.interner)?;
-                    r.prepare(&filters, ctx.cache, ctx.interner)?;
+                    inline_runner.release_memos(ctx.sym_memos);
+                    let mut r = InlineFilterRunner::new(
+                        &cross_indices,
+                        &filters,
+                        base_interner_len,
+                        allow_memo,
+                    );
+                    atom_local_runner.prepare(&filters, ctx.cache, ctx.interner, ctx.sym_memos)?;
+                    r.prepare(&filters, ctx.cache, ctx.interner, ctx.sym_memos)?;
                     if atom_local_runner.is_impossible() || r.is_impossible() {
+                        atom_local_runner.release_memos(ctx.sym_memos);
+                        r.release_memos(ctx.sym_memos);
                         return Ok(Vec::new());
                     }
                     r
                 } else {
-                    inline_runner
+                    std::mem::replace(
+                        &mut inline_runner,
+                        InlineFilterRunner::new(&[], &filters, base_interner_len, false),
+                    )
                 };
 
-                let mut rel_index: FastHashMap<JoinKey, Vec<&[FactValue]>> =
-                    FastHashMap::with_capacity_and_hasher(total_candidates, Default::default());
+                // Detect pure semi-join: no cross-env filters and none of this atom's newly bound
+                // variables are referenced by the head, remaining atoms, or remaining filters.
+                // Semi-joins filter `envs` in place against a flat `FastHashSet<JoinKey>`, avoiding
+                // per-key `Vec` allocations and `SlotEnv` clones.
+                let is_semi_join = cross_indices.is_empty()
+                    && (new_var_cols.is_empty() || {
+                        let mut live = vec![false; num_vars];
+                        mark_terms_live(&head_terms, &mut live);
+                        for (_, rem) in &remaining_atoms {
+                            mark_terms_live(&rem.terms, &mut live);
+                        }
+                        for (idx, filter) in filters.iter().enumerate() {
+                            if !filter_applied[idx] {
+                                mark_filter_vars_live(filter, &mut live);
+                            }
+                        }
+                        new_var_cols.iter().all(|&(_, slot)| !live[slot])
+                    });
+
                 let mut rel_scratch = vec![None; num_vars];
                 let mut accept_tuple = |tuple: &[FactValue]| -> Result<bool, DatalogError> {
                     if tuple.len() != arity
@@ -1414,55 +1902,94 @@ fn eval_clause(
                     }
                     Ok(true)
                 };
-                if let Some(base_rows) = base_source {
-                    if let Some(col0_val) = const_col0 {
-                        for tuple in base_rows.range_by_col0(col0_val) {
-                            if accept_tuple(tuple)? {
-                                let key = JoinKey::from_tuple(&join_cols, tuple);
-                                rel_index.entry(key).or_default().push(tuple);
+
+                if is_semi_join {
+                    let mut rel_set: FastHashSet<JoinKey> =
+                        FastHashSet::with_capacity_and_hasher(total_candidates, Default::default());
+                    if let Some(base_rows) = base_source {
+                        if let Some(col0_val) = const_col0 {
+                            for tuple in base_rows.range_by_col0(col0_val) {
+                                if accept_tuple(tuple)? {
+                                    rel_set.insert(JoinKey::from_tuple(&join_cols, tuple));
+                                }
+                            }
+                        } else {
+                            for tuple in base_rows {
+                                if accept_tuple(tuple)? {
+                                    rel_set.insert(JoinKey::from_tuple(&join_cols, tuple));
+                                }
                             }
                         }
+                    }
+                    if let Some(derived_rows) = derived_source {
+                        for tuple in derived_rows {
+                            let slice = tuple.as_slice();
+                            if accept_tuple(slice)? {
+                                rel_set.insert(JoinKey::from_tuple(&join_cols, slice));
+                            }
+                        }
+                    }
+                    if rel_set.is_empty() {
+                        envs.clear();
                     } else {
-                        for tuple in base_rows {
-                            if accept_tuple(tuple)? {
-                                let key = JoinKey::from_tuple(&join_cols, tuple);
-                                rel_index.entry(key).or_default().push(tuple);
+                        envs.retain(|env| rel_set.contains(&JoinKey::from_env(&join_cols, env)));
+                    }
+                    kept_in_place = true;
+                } else {
+                    let mut rel_index: FastHashMap<JoinKey, Vec<&[FactValue]>> =
+                        FastHashMap::with_capacity_and_hasher(total_candidates, Default::default());
+                    if let Some(base_rows) = base_source {
+                        if let Some(col0_val) = const_col0 {
+                            for tuple in base_rows.range_by_col0(col0_val) {
+                                if accept_tuple(tuple)? {
+                                    let key = JoinKey::from_tuple(&join_cols, tuple);
+                                    rel_index.entry(key).or_default().push(tuple);
+                                }
+                            }
+                        } else {
+                            for tuple in base_rows {
+                                if accept_tuple(tuple)? {
+                                    let key = JoinKey::from_tuple(&join_cols, tuple);
+                                    rel_index.entry(key).or_default().push(tuple);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(derived_rows) = derived_source {
+                        for tuple in derived_rows {
+                            let slice = tuple.as_slice();
+                            if accept_tuple(slice)? {
+                                let key = JoinKey::from_tuple(&join_cols, slice);
+                                rel_index.entry(key).or_default().push(slice);
+                            }
+                        }
+                    }
+                    if !rel_index.is_empty() {
+                        let mut scratch = vec![None; num_vars];
+                        for env in &envs {
+                            let key = JoinKey::from_env(&join_cols, env);
+                            if let Some(matching) = rel_index.get(&key) {
+                                for tuple in matching {
+                                    scratch.copy_from_slice(env);
+                                    for &(col, slot) in &new_var_cols {
+                                        scratch[slot] = Some(tuple[col]);
+                                    }
+                                    if !cross_runner.matches(
+                                        &filters,
+                                        &scratch,
+                                        ctx.cache,
+                                        ctx.interner,
+                                    )? {
+                                        continue;
+                                    }
+                                    next_envs.push(scratch.clone());
+                                }
                             }
                         }
                     }
                 }
-                if let Some(derived_rows) = derived_source {
-                    for tuple in derived_rows {
-                        let slice = tuple.as_slice();
-                        if accept_tuple(slice)? {
-                            let key = JoinKey::from_tuple(&join_cols, slice);
-                            rel_index.entry(key).or_default().push(slice);
-                        }
-                    }
-                }
-                if !rel_index.is_empty() {
-                    let mut scratch = vec![None; num_vars];
-                    for env in &envs {
-                        let key = JoinKey::from_env(&join_cols, env);
-                        if let Some(matching) = rel_index.get(&key) {
-                            for tuple in matching {
-                                scratch.copy_from_slice(env);
-                                for &(col, slot) in &new_var_cols {
-                                    scratch[slot] = Some(tuple[col]);
-                                }
-                                if !cross_runner.matches(
-                                    &filters,
-                                    &scratch,
-                                    ctx.cache,
-                                    ctx.interner,
-                                )? {
-                                    continue;
-                                }
-                                next_envs.push(scratch.clone());
-                            }
-                        }
-                    }
-                }
+                atom_local_runner.release_memos(ctx.sym_memos);
+                cross_runner.release_memos(ctx.sym_memos);
             }
         } else {
             // Cartesian product (no shared join columns with previous atoms).
@@ -1510,8 +2037,11 @@ fn eval_clause(
             }
         }
 
-        bound_vars = post_bound;
-        envs = next_envs;
+        inline_runner.release_memos(ctx.sym_memos);
+        if !kept_in_place {
+            bound_vars = post_bound;
+            envs = next_envs;
+        }
         if envs.is_empty() {
             return Ok(Vec::new());
         }
@@ -1523,7 +2053,7 @@ fn eval_clause(
             &mut bound_vars,
             &filters,
             &mut filter_applied,
-            &mut ctx,
+            ctx,
         )?;
         if envs.is_empty() {
             return Ok(Vec::new());
@@ -1549,7 +2079,7 @@ fn eval_clause(
                             _ => None,
                         }) {
                             return Err(DatalogError::UnsafeVariable {
-                                law_id: law_id.to_owned(),
+                                law_id: ctx.law_id.to_owned(),
                                 var: vars.names[slot].to_owned(),
                             });
                         }
@@ -1563,7 +2093,7 @@ fn eval_clause(
                             _ => None,
                         }) {
                             return Err(DatalogError::UnsafeVariable {
-                                law_id: law_id.to_owned(),
+                                law_id: ctx.law_id.to_owned(),
                                 var: vars.names[slot].to_owned(),
                             });
                         }
@@ -1572,6 +2102,7 @@ fn eval_clause(
                         }
                     }
                     CompiledFilter::Neg(atom) => {
+                        ensure_lazy_neg_for_single_env(atom, &env, ctx)?;
                         if !eval_neg_existential(atom, &env, num_vars, ctx.base_db, ctx.derived) {
                             continue 'env_loop;
                         }
@@ -1598,7 +2129,7 @@ fn eval_clause(
                     _ => "_".into(),
                 };
                 DatalogError::UnsafeVariable {
-                    law_id: law_id.to_owned(),
+                    law_id: ctx.law_id.to_owned(),
                     var,
                 }
             })?;
@@ -1610,8 +2141,86 @@ fn eval_clause(
     Ok(results)
 }
 
-const INLINE_MEMO_SLOTS: usize = 4096;
-const INLINE_MEMO_SHIFT: u32 = 20;
+// 8,192 packed `u32` slots = 32 KB fallback when `base_interner_len` exceeds dense bitset cap.
+const INLINE_MEMO_SLOTS: usize = 8192;
+const INLINE_MEMO_SHIFT: u32 = 19;
+// Up to 131,072 symbols * 2 bits = 32 KB dense L1-resident bitset (zero hash collisions).
+const MAX_DENSE_BITSET_SYMS: usize = 131_072;
+
+#[derive(Default)]
+enum SymPredMemo {
+    #[default]
+    Empty,
+    /// Two bits per `SymbolId` in `0..base_interner_len`: `0b00` = unknown, `0b10` = false, `0b11` = true.
+    /// Stores the positive predicate outcome so positive and negated checks share one bitset.
+    Dense {
+        base_len: usize,
+        words: Vec<u64>,
+    },
+    /// Packed direct-mapped fallback storing `(sym_id + 1) << 1 | positive_res`.
+    Hashed(Vec<u32>),
+}
+
+impl SymPredMemo {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn get_or_eval(
+        &mut self,
+        l_id: lawgiver_core::intern::SymbolId,
+        base_interner_len: usize,
+        eval_positive: impl FnOnce() -> bool,
+    ) -> bool {
+        if matches!(self, Self::Empty) {
+            if base_interner_len <= MAX_DENSE_BITSET_SYMS {
+                let word_count = (base_interner_len * 2).div_ceil(64).max(1);
+                *self = Self::Dense {
+                    base_len: base_interner_len,
+                    words: vec![0u64; word_count],
+                };
+            } else {
+                *self = Self::Hashed(vec![0u32; INLINE_MEMO_SLOTS]);
+            }
+        }
+        match self {
+            Self::Dense { base_len, words } => {
+                let idx = l_id.0 as usize;
+                if idx < *base_len {
+                    let bit = idx << 1;
+                    let word_idx = bit >> 6;
+                    let shift = bit & 63;
+                    let state = (words[word_idx] >> shift) & 3;
+                    if state != 0 {
+                        return (state & 1) != 0;
+                    }
+                    let matched = eval_positive();
+                    words[word_idx] |= (2u64 | u64::from(matched)) << shift;
+                    matched
+                } else {
+                    eval_positive()
+                }
+            }
+            Self::Hashed(table) => {
+                let can_cache = l_id.0 < ((u32::MAX >> 1) - 1);
+                let tag_bits = l_id.0.wrapping_add(1) << 1;
+                let bucket = (l_id.0.wrapping_mul(0x9E37_79B9) >> INLINE_MEMO_SHIFT) as usize;
+                let entry = table[bucket];
+                if can_cache && (entry & !1u32) == tag_bits {
+                    return (entry & 1u32) != 0;
+                }
+                let matched = eval_positive();
+                if can_cache {
+                    table[bucket] = tag_bits | u32::from(matched);
+                }
+                matched
+            }
+            Self::Empty => unreachable!(),
+        }
+    }
+}
 
 enum InlineFilterStep {
     SymInSet {
@@ -1625,19 +2234,93 @@ enum InlineFilterStep {
         left_slot: usize,
         needle_id: lawgiver_core::intern::SymbolId,
         regex: Option<CompiledRegex>,
-        memo: Vec<(u32, bool)>,
+        memo: SymPredMemo,
     },
     Generic(usize),
 }
 
+impl InlineFilterStep {
+    #[inline]
+    fn eval_value(
+        &mut self,
+        val: FactValue,
+        base_interner_len: usize,
+        use_memo: bool,
+        cache: &mut EvalCache,
+        interner: &LocalInterner<'_>,
+    ) -> bool {
+        match self {
+            Self::SymInSet { negated, syms, .. } => {
+                let FactValue::Sym(l_id) = val else {
+                    return *negated;
+                };
+                let matched = syms.contains(&l_id);
+                if *negated { !matched } else { matched }
+            }
+            Self::GroundStringPred {
+                negated,
+                op,
+                needle_id,
+                regex,
+                memo,
+                ..
+            } => {
+                let FactValue::Sym(l_id) = val else {
+                    return *negated;
+                };
+                let mut eval_positive = || {
+                    let haystack = interner.resolve(l_id);
+                    match op {
+                        StringPredOp::Contains => haystack.contains(interner.resolve(*needle_id)),
+                        StringPredOp::ContainsCi => {
+                            contains_ascii_ci(haystack, interner.resolve(*needle_id))
+                        }
+                        StringPredOp::StartsWith => {
+                            haystack.starts_with(interner.resolve(*needle_id))
+                        }
+                        StringPredOp::EndsWith => haystack.ends_with(interner.resolve(*needle_id)),
+                        StringPredOp::Matches => {
+                            regex.as_ref().is_some_and(|re| re.is_match(haystack))
+                        }
+                        StringPredOp::GlobMatch => {
+                            glob_matches(haystack, interner.resolve(*needle_id))
+                        }
+                        StringPredOp::AncestorHas => check_ancestor_has(
+                            haystack,
+                            interner.resolve(*needle_id),
+                            &mut cache.ancestor_cache,
+                        ),
+                    }
+                };
+                let matched =
+                    if use_memo && !matches!(op, StringPredOp::StartsWith | StringPredOp::EndsWith)
+                    {
+                        memo.get_or_eval(l_id, base_interner_len, eval_positive)
+                    } else {
+                        eval_positive()
+                    };
+                if *negated { !matched } else { matched }
+            }
+            Self::Generic(_) => unreachable!("eval_value only valid for non-Generic steps"),
+        }
+    }
+}
+
 struct InlineFilterRunner {
     steps: Vec<InlineFilterStep>,
+    base_interner_len: usize,
+    use_memo: bool,
     compiled: bool,
     impossible: bool,
 }
 
 impl InlineFilterRunner {
-    fn new(indices: &[usize], filters: &[CompiledFilter<'_>]) -> Self {
+    fn new(
+        indices: &[usize],
+        filters: &[CompiledFilter<'_>],
+        base_interner_len: usize,
+        use_memo: bool,
+    ) -> Self {
         let mut ranked: Vec<(u8, InlineFilterStep)> = Vec::with_capacity(indices.len());
         for &idx in indices {
             match &filters[idx] {
@@ -1667,7 +2350,7 @@ impl InlineFilterRunner {
                             left_slot: *left_slot,
                             needle_id: *needle_id,
                             regex: None,
-                            memo: Vec::new(),
+                            memo: SymPredMemo::Empty,
                         },
                     ));
                 }
@@ -1678,6 +2361,8 @@ impl InlineFilterRunner {
         let steps = ranked.into_iter().map(|(_, step)| step).collect();
         Self {
             steps,
+            base_interner_len,
+            use_memo,
             compiled: false,
             impossible: false,
         }
@@ -1688,16 +2373,25 @@ impl InlineFilterRunner {
         self.impossible
     }
 
+    #[inline]
+    fn lead_step_slot(&self) -> Option<usize> {
+        match self.steps.first()? {
+            InlineFilterStep::SymInSet { left_slot, .. }
+            | InlineFilterStep::GroundStringPred { left_slot, .. } => Some(*left_slot),
+            InlineFilterStep::Generic(_) => None,
+        }
+    }
+
     fn prepare(
         &mut self,
         _filters: &[CompiledFilter<'_>],
         cache: &mut EvalCache,
         interner: &LocalInterner<'_>,
+        sym_memos: &mut SymMemoMap,
     ) -> Result<(), DatalogError> {
         if self.compiled {
             return Ok(());
         }
-        let mut lowered_any = false;
         let mut new_steps = Vec::with_capacity(self.steps.len());
         for step in self.steps.drain(..) {
             match step {
@@ -1738,37 +2432,124 @@ impl InlineFilterRunner {
                             // interner is vacuously true for every value.
                             continue;
                         }
-                        lowered_any = true;
                         new_steps.push(InlineFilterStep::SymInSet {
                             negated,
                             left_slot,
                             syms,
                         });
                     } else {
+                        let memo = if self.use_memo {
+                            sym_memos
+                                .remove(&(StringPredOp::Matches, needle_id))
+                                .unwrap_or_default()
+                        } else {
+                            SymPredMemo::Empty
+                        };
                         new_steps.push(InlineFilterStep::GroundStringPred {
                             negated,
                             op: StringPredOp::Matches,
                             left_slot,
                             needle_id,
                             regex: Some(compiled),
-                            memo: Vec::new(),
+                            memo,
                         });
                     }
+                }
+                InlineFilterStep::GroundStringPred {
+                    negated,
+                    op,
+                    left_slot,
+                    needle_id,
+                    regex,
+                    ..
+                } => {
+                    let memo = if self.use_memo
+                        && !matches!(op, StringPredOp::StartsWith | StringPredOp::EndsWith)
+                    {
+                        sym_memos.remove(&(op, needle_id)).unwrap_or_default()
+                    } else {
+                        SymPredMemo::Empty
+                    };
+                    new_steps.push(InlineFilterStep::GroundStringPred {
+                        negated,
+                        op,
+                        left_slot,
+                        needle_id,
+                        regex,
+                        memo,
+                    });
                 }
                 other => new_steps.push(other),
             }
         }
-        if lowered_any {
-            // Run O(1) integer SymInSet checks before slower string/regex predicates.
-            new_steps.sort_by_key(|s| match s {
-                InlineFilterStep::SymInSet { .. } => 0u8,
-                InlineFilterStep::Generic(_) => 1u8,
-                InlineFilterStep::GroundStringPred { .. } => 2u8,
-            });
-        }
+        // Order steps so cheap, selective checks run before expensive substring/regex scans:
+        // 0: positive O(1) SymbolId set membership (`SymInSet`)
+        // 1: generic comparisons (`Compare`, etc.)
+        // 2: positive O(1) slice-anchored predicates (`StartsWith`/`EndsWith` or anchored fast regex)
+        // 3: positive substring / general regex predicates
+        // 4: negated predicates (typically low selectivity)
+        new_steps.sort_by_key(|s| match s {
+            InlineFilterStep::SymInSet { negated: false, .. } => 0u8,
+            InlineFilterStep::Generic(_) => 1u8,
+            InlineFilterStep::GroundStringPred {
+                negated: false,
+                op: StringPredOp::StartsWith | StringPredOp::EndsWith,
+                ..
+            } => 2u8,
+            InlineFilterStep::GroundStringPred {
+                negated: false,
+                op: StringPredOp::Matches,
+                regex:
+                    Some(
+                        CompiledRegex::ExactAny(_)
+                        | CompiledRegex::PrefixAny(_)
+                        | CompiledRegex::SuffixAny(_)
+                        | CompiledRegex::PrefixOrDelim { .. }
+                        | CompiledRegex::SuffixOrDelim { .. },
+                    ),
+                ..
+            } => 2u8,
+            InlineFilterStep::GroundStringPred { negated: false, .. } => 3u8,
+            InlineFilterStep::SymInSet { negated: true, .. }
+            | InlineFilterStep::GroundStringPred { negated: true, .. } => 4u8,
+        });
         self.steps = new_steps;
         self.compiled = true;
         Ok(())
+    }
+
+    fn release_memos(&mut self, sym_memos: &mut SymMemoMap) {
+        for step in &mut self.steps {
+            if let InlineFilterStep::GroundStringPred {
+                op,
+                needle_id,
+                memo,
+                ..
+            } = step
+            {
+                if !memo.is_empty() {
+                    let taken = std::mem::take(memo);
+                    sym_memos.insert((*op, *needle_id), taken);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_step0_val(
+        &mut self,
+        val: FactValue,
+        cache: &mut EvalCache,
+        interner: &LocalInterner<'_>,
+    ) -> bool {
+        debug_assert!(self.compiled && !self.impossible);
+        self.steps[0].eval_value(
+            val,
+            self.base_interner_len,
+            self.use_memo,
+            cache,
+            interner,
+        )
     }
 
     #[inline]
@@ -1779,99 +2560,35 @@ impl InlineFilterRunner {
         cache: &mut EvalCache,
         interner: &LocalInterner<'_>,
     ) -> Result<bool, DatalogError> {
+        self.matches_from(0, filters, env, cache, interner)
+    }
+
+    #[inline]
+    fn matches_from(
+        &mut self,
+        start_step: usize,
+        filters: &[CompiledFilter<'_>],
+        env: &[Option<FactValue>],
+        cache: &mut EvalCache,
+        interner: &LocalInterner<'_>,
+    ) -> Result<bool, DatalogError> {
         if self.impossible {
             return Ok(false);
         }
-        if self.steps.is_empty() {
+        if start_step >= self.steps.len() {
             return Ok(true);
         }
-        if !self.compiled {
-            self.prepare(filters, cache, interner)?;
-            if self.impossible {
-                return Ok(false);
-            }
-        }
-        for step in &mut self.steps {
+        debug_assert!(self.compiled);
+        let base_len = self.base_interner_len;
+        let use_memo = self.use_memo;
+        for step in &mut self.steps[start_step..] {
             match step {
-                InlineFilterStep::SymInSet {
-                    negated,
-                    left_slot,
-                    syms,
-                } => {
+                InlineFilterStep::SymInSet { left_slot, .. }
+                | InlineFilterStep::GroundStringPred { left_slot, .. } => {
                     let Some(val) = env[*left_slot] else {
                         return Ok(false);
                     };
-                    let FactValue::Sym(l_id) = val else {
-                        if *negated {
-                            continue;
-                        }
-                        return Ok(false);
-                    };
-                    let matched = syms.contains(&l_id);
-                    if *negated {
-                        if matched {
-                            return Ok(false);
-                        }
-                    } else if !matched {
-                        return Ok(false);
-                    }
-                }
-                InlineFilterStep::GroundStringPred {
-                    negated,
-                    op,
-                    left_slot,
-                    needle_id,
-                    regex,
-                    memo,
-                } => {
-                    let Some(val) = env[*left_slot] else {
-                        return Ok(false);
-                    };
-                    let FactValue::Sym(l_id) = val else {
-                        if *negated {
-                            continue;
-                        }
-                        return Ok(false);
-                    };
-                    if memo.is_empty() {
-                        *memo = vec![(0u32, false); INLINE_MEMO_SLOTS];
-                    }
-                    let tag = l_id.0.wrapping_add(1);
-                    let bucket = (l_id.0.wrapping_mul(0x9E37_79B9) >> INLINE_MEMO_SHIFT) as usize;
-                    let ok = if tag != 0 && memo[bucket].0 == tag {
-                        memo[bucket].1
-                    } else {
-                        let haystack = interner.resolve(l_id);
-                        let matched = match op {
-                            StringPredOp::Contains => haystack.contains(interner.resolve(*needle_id)),
-                            StringPredOp::ContainsCi => {
-                                contains_ascii_ci(haystack, interner.resolve(*needle_id))
-                            }
-                            StringPredOp::StartsWith => {
-                                haystack.starts_with(interner.resolve(*needle_id))
-                            }
-                            StringPredOp::EndsWith => {
-                                haystack.ends_with(interner.resolve(*needle_id))
-                            }
-                            StringPredOp::Matches => {
-                                regex.as_ref().is_some_and(|re| re.is_match(haystack))
-                            }
-                            StringPredOp::GlobMatch => {
-                                glob_matches(haystack, interner.resolve(*needle_id))
-                            }
-                            StringPredOp::AncestorHas => check_ancestor_has(
-                                haystack,
-                                interner.resolve(*needle_id),
-                                &mut cache.ancestor_cache,
-                            ),
-                        };
-                        let res = if *negated { !matched } else { matched };
-                        if tag != 0 {
-                            memo[bucket] = (tag, res);
-                        }
-                        res
-                    };
-                    if !ok {
+                    if !step.eval_value(val, base_len, use_memo, cache, interner) {
                         return Ok(false);
                     }
                 }
@@ -1992,7 +2709,7 @@ fn apply_ready_filters(
     bound_vars: &mut [bool],
     filters: &[CompiledFilter<'_>],
     applied: &mut [bool],
-    ctx: &mut EvalCtx<'_, '_>,
+    ctx: &mut EvalCtx<'_, '_, '_>,
 ) -> Result<(), DatalogError> {
     loop {
         if envs.is_empty() {
@@ -2028,6 +2745,7 @@ fn apply_ready_filters(
         // before running string/concat work.
         for &idx in &ready_indices {
             if let CompiledFilter::Neg(atom) = &filters[idx] {
+                ensure_lazy_neg_for_envs(atom, envs, ctx)?;
                 apply_neg_batch(envs, atom, ctx.base_db, ctx.derived);
                 if envs.is_empty() {
                     return Ok(());

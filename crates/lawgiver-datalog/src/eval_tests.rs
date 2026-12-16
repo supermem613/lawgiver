@@ -702,3 +702,171 @@ violation(From, 1, 1, Target) :-
         .collect();
     assert_eq!(pairs, vec![("a.ts", "t2.ts"), ("b.ts", "t2.ts"), ("c.ts", "t2.ts")]);
 }
+
+#[test]
+fn lazy_negated_helper_preserves_selective_fallback_and_regex_errors() {
+    let mut db = FactDatabase::new();
+    for i in 0..40 {
+        let file = format!("src/f{i}.ts");
+        db.insert_raw(&RawFact::new(
+            "call",
+            vec![
+                RawValue::str(file.as_str()),
+                RawValue::int(10),
+                RawValue::int(1),
+                RawValue::str(if i % 2 == 0 { "sink" } else { "ok" }),
+            ],
+        ));
+        if i % 4 == 0 {
+            db.insert_raw(&RawFact::new(
+                "guard",
+                vec![RawValue::str(file.as_str()), RawValue::str("allow")],
+            ));
+        }
+    }
+
+    // Selective (`<= MAX_LAZY_SEED_KEYS`) negated helper: only 2 candidate files hit `sink`.
+    let selective = parse_laws(
+        r#"
+@law test/lazy-neg-selective
+@severity error
+guarded(F) :- guard(F, "allow").
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    Callee == "sink",
+    matches(F, "^src/f(0|2)\\.ts$"),
+    !guarded(F).
+"#,
+    )
+    .expect("parse");
+    let hits = evaluate_law(&selective[0], &db).expect("eval");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].file, "src/f2.ts");
+
+    // Large candidate set (`> 32` keys) exercises full fallback materialization.
+    let broad = parse_laws(
+        r#"
+@law test/lazy-neg-broad
+@severity error
+guarded(F) :- guard(F, "allow").
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    !guarded(F).
+"#,
+    )
+    .expect("parse");
+    let broad_hits = evaluate_law(&broad[0], &db).expect("eval");
+    assert_eq!(broad_hits.len(), 30);
+
+    // Invalid regex inside a skipped lazy-neg helper must still surface InvalidRegex.
+    let invalid = parse_laws(
+        r#"
+@law test/lazy-neg-invalid-regex
+@severity error
+guarded(F) :- guard(F, "allow"), matches(F, "[unclosed").
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    Callee == "absent_callee",
+    !guarded(F).
+"#,
+    )
+    .expect("parse");
+    assert!(matches!(
+        evaluate_law(&invalid[0], &db),
+        Err(DatalogError::InvalidRegex { .. })
+    ));
+}
+
+#[test]
+fn dead_var_in_place_semi_join_and_sym_memo_reuse_preserve_semantics() {
+    let mut db = FactDatabase::new();
+    // 600 rows so `allow_memo` (>= 512) activates `SymPredMemo::Dense` and shares positive/negated
+    // predicate results across clauses in the same law.
+    for i in 0..600 {
+        let file = format!("src/mod_{}.ts", i % 10);
+        let callee = if i == 5 { "writeFileSync" } else { "readFileSync" };
+        db.insert_raw(&RawFact::new(
+            "call",
+            vec![
+                RawValue::str(file.as_str()),
+                RawValue::int(i + 1),
+                RawValue::int(1),
+                RawValue::str(callee),
+            ],
+        ));
+    }
+    for (from, target) in [
+        ("a.ts", "t1.ts"),
+        ("a.ts", "t2.ts"),
+        ("b.ts", "t1.ts"),
+        ("b.ts", "t2.ts"),
+        ("c.ts", "t1.ts"),
+        ("c.ts", "t2.ts"),
+    ] {
+        db.insert_raw(&RawFact::new(
+            "edge",
+            vec![RawValue::str(from), RawValue::str(target)],
+        ));
+    }
+    db.insert_raw(&RawFact::new(
+        "tag",
+        vec![RawValue::str("t1.ts"), RawValue::str("allowed")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "tag",
+        vec![RawValue::str("t2.ts"), RawValue::str("blocked")],
+    ));
+
+    // Dead `ToZ` variable triggers the in-place semi-join path (no cross-atom filter).
+    let semi = parse_laws(
+        r#"
+@law test/in-place-semi-join
+@severity error
+z(File, Zone) :- tag(File, Zone).
+violation(From, 1, 1, Target) :-
+    edge(From, Target),
+    z(Target, ToZ),
+    matches(ToZ, "^blocked$").
+"#,
+    )
+    .expect("parse");
+    let semi_hits = evaluate_law(&semi[0], &db).expect("eval");
+    assert_eq!(semi_hits.len(), 3);
+    assert!(semi_hits.iter().all(|h| h.symbol == "t2.ts"));
+
+    // Positive + negated regex on the same needle share `SymPredMemo` across clauses.
+    let shared_memo = parse_laws(
+        r#"
+@law test/shared-sym-memo
+@severity error
+matched_call(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    matches(Callee, "(^|\\.)writeFileSync$").
+violation(F, L, C, Callee) :-
+    matched_call(F, L, C, Callee),
+    !matches(Callee, "(^|\\.)writeFileSync$").
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    matches(Callee, "(^|\\.)writeFileSync$"),
+    F == "src/mod_5.ts".
+"#,
+    )
+    .expect("parse");
+    let memo_hits = evaluate_law(&shared_memo[0], &db).expect("eval");
+    assert_eq!(memo_hits.len(), 1);
+    assert_eq!(memo_hits[0].line, 6);
+    assert_eq!(memo_hits[0].symbol, "writeFileSync");
+
+    // Absent equality literal short-circuits cleanly without false positives.
+    let absent_eq = parse_laws(
+        r#"
+@law test/absent-eq
+@severity error
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    Callee == "never_interned_symbol".
+"#,
+    )
+    .expect("parse");
+    assert!(evaluate_law(&absent_eq[0], &db).expect("eval").is_empty());
+}

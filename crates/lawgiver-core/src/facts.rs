@@ -1494,7 +1494,152 @@ impl FactRelation {
     pub fn range_len_by_col0(&self, col0: FactValue) -> usize {
         self.range_by_col0(col0).len()
     }
+}
 
+/// Contiguous slice of tuples sharing the same column-0 value, preserving fixed arity so
+/// inner scan loops hoist storage dispatch out of per-tuple iteration.
+pub enum FactRun<'a> {
+    Empty,
+    Arity1(&'a [[FactValue; 1]]),
+    Arity2(&'a [[FactValue; 2]]),
+    Arity3(&'a [[FactValue; 3]]),
+    Arity4(&'a [[FactValue; 4]]),
+    Arity5(&'a [[FactValue; 5]]),
+    Arity6(&'a [[FactValue; 6]]),
+    Arity7(&'a [[FactValue; 7]]),
+    Arity8(&'a [[FactValue; 8]]),
+    General(&'a [Vec<FactValue>]),
+}
+
+impl<'a> FactRun<'a> {
+    #[inline]
+    pub fn try_for_each<E, F>(&self, expected_arity: usize, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(&'a [FactValue]) -> Result<(), E>,
+    {
+        macro_rules! walk_fixed {
+            ($slice:expr, $arity:literal) => {{
+                if expected_arity == $arity {
+                    for row in *$slice {
+                        f(row.as_slice())?;
+                    }
+                }
+                Ok(())
+            }};
+        }
+
+        match self {
+            Self::Empty => Ok(()),
+            Self::Arity1(s) => walk_fixed!(s, 1),
+            Self::Arity2(s) => walk_fixed!(s, 2),
+            Self::Arity3(s) => walk_fixed!(s, 3),
+            Self::Arity4(s) => walk_fixed!(s, 4),
+            Self::Arity5(s) => walk_fixed!(s, 5),
+            Self::Arity6(s) => walk_fixed!(s, 6),
+            Self::Arity7(s) => walk_fixed!(s, 7),
+            Self::Arity8(s) => walk_fixed!(s, 8),
+            Self::General(s) => {
+                for row in *s {
+                    if row.len() == expected_arity {
+                        f(row.as_slice())?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl FactRelation {
+    /// Returns the contiguous typed slice of tuples whose column 0 equals `col0` in O(log N).
+    #[inline]
+    pub fn range_run_by_col0(&self, col0: FactValue) -> FactRun<'_> {
+        macro_rules! slice_fixed {
+            ($v:expr, $variant:ident) => {{
+                let start = $v.partition_point(|row| row[0] < col0);
+                if start == $v.len() || $v[start][0] != col0 {
+                    FactRun::Empty
+                } else {
+                    let end = gallop_col0_end($v, start);
+                    FactRun::$variant(&$v[start..end])
+                }
+            }};
+        }
+
+        match &self.storage {
+            RelationStorage::Empty => FactRun::Empty,
+            RelationStorage::Arity1(v) => slice_fixed!(v, Arity1),
+            RelationStorage::Arity2(v) => slice_fixed!(v, Arity2),
+            RelationStorage::Arity3(v) => slice_fixed!(v, Arity3),
+            RelationStorage::Arity4(v) => slice_fixed!(v, Arity4),
+            RelationStorage::Arity5(v) => slice_fixed!(v, Arity5),
+            RelationStorage::Arity6(v) => slice_fixed!(v, Arity6),
+            RelationStorage::Arity7(v) => slice_fixed!(v, Arity7),
+            RelationStorage::Arity8(v) => slice_fixed!(v, Arity8),
+            RelationStorage::General(v) => {
+                let start = v.partition_point(|row| row.first().is_none_or(|&c| c < col0));
+                let end = start
+                    + v[start..].partition_point(|row| row.first().is_some_and(|&c| c == col0));
+                if start == end {
+                    FactRun::Empty
+                } else {
+                    FactRun::General(&v[start..end])
+                }
+            }
+        }
+    }
+
+    /// Invokes `f(col0_val, run)` once for each distinct column-0 value in sorted order,
+    /// exposing the contiguous typed slice for zero-dispatch per-tuple scanning.
+    #[inline]
+    pub fn for_each_col0_slice<E, F>(&self, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(FactValue, FactRun<'_>) -> Result<(), E>,
+    {
+        macro_rules! walk_slices_fixed {
+            ($rows:expr, $variant:ident) => {{
+                let mut start = 0usize;
+                let len = $rows.len();
+                while start < len {
+                    let col0 = $rows[start][0];
+                    let end = gallop_col0_end($rows, start);
+                    f(col0, FactRun::$variant(&$rows[start..end]))?;
+                    start = end;
+                }
+                Ok(())
+            }};
+        }
+
+        match &self.storage {
+            RelationStorage::Empty => Ok(()),
+            RelationStorage::Arity1(v) => walk_slices_fixed!(v, Arity1),
+            RelationStorage::Arity2(v) => walk_slices_fixed!(v, Arity2),
+            RelationStorage::Arity3(v) => walk_slices_fixed!(v, Arity3),
+            RelationStorage::Arity4(v) => walk_slices_fixed!(v, Arity4),
+            RelationStorage::Arity5(v) => walk_slices_fixed!(v, Arity5),
+            RelationStorage::Arity6(v) => walk_slices_fixed!(v, Arity6),
+            RelationStorage::Arity7(v) => walk_slices_fixed!(v, Arity7),
+            RelationStorage::Arity8(v) => walk_slices_fixed!(v, Arity8),
+            RelationStorage::General(v) => {
+                let mut start = 0usize;
+                let len = v.len();
+                while start < len {
+                    let Some(&col0) = v[start].first() else {
+                        start += 1;
+                        continue;
+                    };
+                    let end = start
+                        + v[start..].partition_point(|r| r.first().is_some_and(|&c| c == col0));
+                    f(col0, FactRun::General(&v[start..end]))?;
+                    start = end;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl FactRelation {
     /// Invokes `f(col0_val, run_iter)` once for each distinct column-0 value in sorted order,
     /// using exponential galloping + binary search to jump over contiguous runs in O(log run_len).
     #[inline]
