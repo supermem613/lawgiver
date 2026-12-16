@@ -797,11 +797,16 @@ impl ExtractorRegistry {
                 scope.spawn(move || collect_git_diff_raw(repo_root, base_ref, need_git_changed_line))
             });
 
+            let racy_cutoff_secs = snapshot_started
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs().saturating_sub(1))
+                .unwrap_or(0);
             let single_ctx = SingleFileExtractCtx {
                 cache,
                 options,
                 demanded_relations: demanded_relations.as_ref(),
                 need_scc,
+                snapshot_racy_cutoff_secs: snapshot_key.is_some().then_some(racy_cutoff_secs),
                 hits: &hits,
                 misses: &misses,
                 writes: &writes,
@@ -991,11 +996,16 @@ impl ExtractorRegistry {
         let misses = AtomicUsize::new(0);
         let writes = AtomicUsize::new(0);
         let skipped = AtomicUsize::new(0);
+        let racy_cutoff_secs = snapshot_started
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs().saturating_sub(1))
+            .unwrap_or(0);
         let single_ctx = SingleFileExtractCtx {
             cache,
             options,
             demanded_relations,
             need_scc,
+            snapshot_racy_cutoff_secs: snapshot_key.is_some().then_some(racy_cutoff_secs),
             hits: &hits,
             misses: &misses,
             writes: &writes,
@@ -1293,9 +1303,21 @@ impl ExtractorRegistry {
         }
 
         let bytes = fs::read(abs_path)?;
-        let content_hash = hash_bytes(&bytes);
+        // Whole-workspace snapshot builds already persist all extracted facts in one LGWS file,
+        // so skip per-file `.bin` lookups/writes and BLAKE3 hashing for settled files; keep
+        // per-file caching for targeted runs and for files modified within the 1s racy window.
+        let use_per_file_cache = options.use_cache
+            && cache.is_some()
+            && ctx
+                .snapshot_racy_cutoff_secs
+                .is_none_or(|cutoff| candidate.stat.mtime_secs >= cutoff);
+        let content_hash = if use_per_file_cache {
+            hash_bytes(&bytes)
+        } else {
+            String::new()
+        };
 
-        if options.use_cache {
+        if use_per_file_cache {
             if let Some(cache) = cache {
                 if let Some(mut cached) = cache.get(
                     &content_hash,
@@ -1343,7 +1365,7 @@ impl ExtractorRegistry {
             content_hash,
             facts,
         };
-        if options.use_cache {
+        if use_per_file_cache {
             if let Some(cache) = cache {
                 if cache.put(&file_facts).is_ok() {
                     writes.fetch_add(1, Ordering::Relaxed);
@@ -1705,6 +1727,9 @@ struct SingleFileExtractCtx<'a> {
     options: &'a ExtractOptions,
     demanded_relations: Option<&'a HashSet<&'a str>>,
     need_scc: bool,
+    /// When building or patching a workspace snapshot, only files with `mtime_secs >= cutoff`
+    /// use the per-file `.bin` cache so settled files avoid redundant per-file NTFS writes.
+    snapshot_racy_cutoff_secs: Option<u64>,
     hits: &'a AtomicUsize,
     misses: &'a AtomicUsize,
     writes: &'a AtomicUsize,
