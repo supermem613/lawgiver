@@ -26,10 +26,10 @@ use lawgiver_core::cache::{
 };
 use lawgiver_core::extractor::{ExtractInput, Extractor};
 use lawgiver_core::facts::{
-    ColumnSpec, FactDatabase, FactRelation, FactValue, FileFacts, RawFact, RawValue,
-    RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
-    ENGINE_RELATIONS, RELATION_CATALOG, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT, REL_FILE,
-    REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT,
+    relation_has_file_col0, ColumnSpec, FactDatabase, FactRelation, FactValue, FileFacts, RawFact,
+    RawValue, RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
+    ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL_EDGE, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT,
+    REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT,
     REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
 };
 use lawgiver_core::graph::{
@@ -557,125 +557,160 @@ impl ExtractorRegistry {
                     (walk_res, snap_handle.join().ok().flatten())
                 });
                 let walk = walk_res?;
-                let validated_snap = preloaded_snap.and_then(|(bytes, header)| {
-                    validate_preloaded_snapshot(bytes, header, repo_root, &walk.files)
-                });
+                let need_call_edge = demanded_relations
+                    .as_ref()
+                    .is_none_or(|s| s.contains(REL_CALL_EDGE));
+                let snap_outcome = match preloaded_snap {
+                    Some((bytes, header)) => classify_preloaded_snapshot(
+                        bytes,
+                        header,
+                        repo_root,
+                        &walk.files,
+                        !need_call_edge,
+                    ),
+                    None => PreloadedSnapshotOutcome::FullRebuild,
+                };
 
-                if let Some(snap) = validated_snap {
-                    if !need_git_diff {
-                        if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                            decode_workspace_snapshot_body(snap)
-                        {
-                            if need_base_data {
-                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
-                            }
-                            return Ok(ExtractOutput {
-                                db,
-                                files_scanned,
-                                files_skipped,
-                                cache_stats: CacheStats {
-                                    hits: files_scanned,
-                                    misses: 0,
-                                    writes: 0,
-                                },
-                                languages_seen,
-                            });
-                        }
-                    } else if let Some(cached_git) = snap.header.git_status.as_ref().filter(|g| {
-                        git_index::validate_cached_git_status(
-                            repo_root,
-                            g,
-                            &walk,
-                            need_git_changed_line,
-                            snap.safe_cutoff,
-                        )
-                    }) {
-                        let collected = CollectedGitDiff {
-                            name_status_nul: None,
-                            porcelain_nul: Some((cached_git.porcelain_nul.clone(), false)),
-                            unified_diff: need_git_changed_line
-                                .then(|| cached_git.unified_diff.clone()),
-                        };
-                        if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                            decode_workspace_snapshot_body(snap)
-                        {
-                            apply_collected_git_diff(&options.changed_files, &collected, &mut db);
-                            if need_base_data {
-                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
-                            }
-                            return Ok(ExtractOutput {
-                                db,
-                                files_scanned,
-                                files_skipped,
-                                cache_stats: CacheStats {
-                                    hits: files_scanned,
-                                    misses: 0,
-                                    writes: 0,
-                                },
-                                languages_seen,
-                            });
-                        }
-                    } else {
-                        // Workspace FactDatabase is fresh, only git status needs refreshing:
-                        // overlap snapshot body decode with live git status/diff, then persist
-                        // the refreshed CachedGitStatus so subsequent runs skip `git.exe`.
-                        let refresh_manifest = snap.header.file_manifest.clone();
-                        let refresh_extra = snap.header.extra_manifest.clone();
-                        let (decoded_opt, git_res) = std::thread::scope(|scope| {
-                            let git_handle = scope.spawn(|| {
-                                collect_git_diff_raw(repo_root, None, need_git_changed_line)
-                            });
-                            let decoded = decode_workspace_snapshot_body(snap);
-                            let git_res = match git_handle.join() {
-                                Ok(res) => res,
-                                Err(_) => Ok(CollectedGitDiff::default()),
-                            };
-                            (decoded, git_res)
-                        });
-                        let collected = git_res?;
-                        if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                            decoded_opt
-                        {
-                            if let (Some(cache), Some(ref snap_key)) = (cache, &snapshot_key) {
-                                let fresh_git = build_git_status_for_snapshot(
-                                    repo_root,
-                                    &walk,
-                                    need_git_changed_line,
-                                    &collected,
-                                );
-                                if let Some(ref cached_git) = fresh_git {
-                                    let encoded = encode_workspace_snapshot_with_git(
-                                        WorkspaceSnapshotInput {
-                                            written_at: snapshot_started,
-                                            files_scanned,
-                                            files_skipped,
-                                            languages_seen: &languages_seen,
-                                            file_manifest: &refresh_manifest,
-                                            extra_manifest: &refresh_extra,
-                                            git_status: Some(cached_git),
-                                        },
-                                        &db,
-                                    );
-                                    let _ = cache.write_snapshot_bytes(snap_key, &encoded);
+                match snap_outcome {
+                    PreloadedSnapshotOutcome::ExactHit(snap) => {
+                        if !need_git_diff {
+                            if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
+                                decode_workspace_snapshot_body(snap)
+                            {
+                                if need_base_data {
+                                    self.extract_git_base_data_facts(repo_root, None, &mut db)?;
                                 }
+                                return Ok(ExtractOutput {
+                                    db,
+                                    files_scanned,
+                                    files_skipped,
+                                    cache_stats: CacheStats {
+                                        hits: files_scanned,
+                                        misses: 0,
+                                        writes: 0,
+                                    },
+                                    languages_seen,
+                                });
                             }
-                            apply_collected_git_diff(&options.changed_files, &collected, &mut db);
-                            if need_base_data {
-                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
+                        } else if let Some(cached_git) = snap.header.git_status.as_ref().filter(|g| {
+                            git_index::validate_cached_git_status(
+                                repo_root,
+                                g,
+                                &walk,
+                                need_git_changed_line,
+                                snap.safe_cutoff,
+                            )
+                        }) {
+                            let collected = CollectedGitDiff {
+                                name_status_nul: None,
+                                porcelain_nul: Some((cached_git.porcelain_nul.clone(), false)),
+                                unified_diff: need_git_changed_line
+                                    .then(|| cached_git.unified_diff.clone()),
+                            };
+                            if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
+                                decode_workspace_snapshot_body(snap)
+                            {
+                                apply_collected_git_diff(&options.changed_files, &collected, &mut db);
+                                if need_base_data {
+                                    self.extract_git_base_data_facts(repo_root, None, &mut db)?;
+                                }
+                                return Ok(ExtractOutput {
+                                    db,
+                                    files_scanned,
+                                    files_skipped,
+                                    cache_stats: CacheStats {
+                                        hits: files_scanned,
+                                        misses: 0,
+                                        writes: 0,
+                                    },
+                                    languages_seen,
+                                });
                             }
-                            return Ok(ExtractOutput {
-                                db,
-                                files_scanned,
-                                files_skipped,
-                                cache_stats: CacheStats {
-                                    hits: files_scanned,
-                                    misses: 0,
-                                    writes: 0,
-                                },
-                                languages_seen,
+                        } else {
+                            // Workspace FactDatabase is fresh, only git status needs refreshing:
+                            // overlap snapshot body decode with live git status/diff, then persist
+                            // the refreshed CachedGitStatus so subsequent runs skip `git.exe`.
+                            let refresh_manifest = snap.header.file_manifest.clone();
+                            let refresh_extra = snap.header.extra_manifest.clone();
+                            let (decoded_opt, git_res) = std::thread::scope(|scope| {
+                                let git_handle = scope.spawn(|| {
+                                    collect_git_diff_raw(repo_root, None, need_git_changed_line)
+                                });
+                                let decoded = decode_workspace_snapshot_body(snap);
+                                let git_res = match git_handle.join() {
+                                    Ok(res) => res,
+                                    Err(_) => Ok(CollectedGitDiff::default()),
+                                };
+                                (decoded, git_res)
                             });
+                            let collected = git_res?;
+                            if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
+                                decoded_opt
+                            {
+                                if let (Some(cache), Some(ref snap_key)) = (cache, &snapshot_key) {
+                                    let fresh_git = build_git_status_for_snapshot(
+                                        repo_root,
+                                        &walk,
+                                        need_git_changed_line,
+                                        &collected,
+                                    );
+                                    if let Some(ref cached_git) = fresh_git {
+                                        let encoded = encode_workspace_snapshot_with_git(
+                                            WorkspaceSnapshotInput {
+                                                written_at: snapshot_started,
+                                                files_scanned,
+                                                files_skipped,
+                                                languages_seen: &languages_seen,
+                                                file_manifest: &refresh_manifest,
+                                                extra_manifest: &refresh_extra,
+                                                git_status: Some(cached_git),
+                                            },
+                                            &db,
+                                        );
+                                        let _ = cache.write_snapshot_bytes(snap_key, &encoded);
+                                    }
+                                }
+                                apply_collected_git_diff(&options.changed_files, &collected, &mut db);
+                                if need_base_data {
+                                    self.extract_git_base_data_facts(repo_root, None, &mut db)?;
+                                }
+                                return Ok(ExtractOutput {
+                                    db,
+                                    files_scanned,
+                                    files_skipped,
+                                    cache_stats: CacheStats {
+                                        hits: files_scanned,
+                                        misses: 0,
+                                        writes: 0,
+                                    },
+                                    languages_seen,
+                                });
+                            }
                         }
                     }
+                    PreloadedSnapshotOutcome::Patchable(patch) => {
+                        let patch_ctx = PatchExtractCtx {
+                            repo_root,
+                            walk: &walk,
+                            cache,
+                            snapshot_key: snapshot_key.as_deref(),
+                            snapshot_started,
+                            options,
+                            demanded_relations: demanded_relations.as_ref(),
+                            need_scc,
+                            need_repo_file,
+                            need_dir_entry_count,
+                            need_git_diff,
+                            need_git_changed_line,
+                            need_base_data,
+                        };
+                        if let Some(output) =
+                            self.apply_incremental_snapshot_patch(&patch_ctx, patch)?
+                        {
+                            return Ok(output);
+                        }
+                    }
+                    PreloadedSnapshotOutcome::FullRebuild => {}
                 }
 
                 (walk, None)
@@ -762,136 +797,23 @@ impl ExtractorRegistry {
                 scope.spawn(move || collect_git_diff_raw(repo_root, base_ref, need_git_changed_line))
             });
 
+            let single_ctx = SingleFileExtractCtx {
+                cache,
+                options,
+                demanded_relations: demanded_relations.as_ref(),
+                need_scc,
+                hits: &hits,
+                misses: &misses,
+                writes: &writes,
+                skipped: &skipped,
+            };
             let per_file: Result<Vec<PerFileExtract>, CoreError> = candidate_files
                 .par_iter()
                 .map(|candidate| {
-                    let abs_path = &candidate.abs_path;
-                    let rel_path = &candidate.rel_path;
                     let record_stat = snapshot_key.is_some();
                     let stat = record_stat.then(|| candidate.stat.clone());
-
-                    if !candidate.stat.exists {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok((stat, None));
-                    }
-
-                    let Some(extractor) = self.find_for_path(rel_path) else {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok((stat, None));
-                    };
-
-                    let path_need = match &options.law_demands {
-                        Some(demands) => {
-                            extractor_path_need(extractor.as_ref(), rel_path, demands)
-                        }
-                        None => ExtractorPathNeed::Full,
-                    };
-                    if path_need == ExtractorPathNeed::Skip {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok((stat, None));
-                    }
-
-                    if candidate.stat.len > options.max_file_bytes {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok((stat, None));
-                    }
-
-                    if path_need == ExtractorPathNeed::FileFactOnly {
-                        let facts = extractor
-                            .languages_for_path(rel_path)
-                            .iter()
-                            .map(|lang| {
-                                RawFact::new(
-                                    REL_FILE,
-                                    vec![RawValue::str(rel_path.clone()), RawValue::str(*lang)],
-                                )
-                            })
-                            .collect();
-                        return Ok((
-                            stat,
-                            Some(FileFacts {
-                                path: rel_path.clone(),
-                                language: extractor.language().to_owned(),
-                                extractor_id: extractor.id().to_owned(),
-                                extractor_version: extractor.version().to_owned(),
-                                content_hash: String::new(),
-                                facts,
-                            }),
-                        ));
-                    }
-
-                    let bytes = fs::read(abs_path)?;
-                    let content_hash = hash_bytes(&bytes);
-
-                    if options.use_cache {
-                        if let Some(cache) = cache {
-                            if let Some(mut cached) = cache.get(
-                                &content_hash,
-                                extractor.id(),
-                                extractor.version(),
-                                rel_path,
-                            ) {
-                                hits.fetch_add(1, Ordering::Relaxed);
-                                if demanded_relations.is_some() || options.law_demands.is_some() {
-                                    let demands_slice = options.law_demands.as_deref();
-                                    let allowed_ref = demanded_relations.as_ref();
-                                    cached.facts.retain(|fact| {
-                                        fact_needed_for_path(
-                                            fact.relation.as_str(),
-                                            rel_path,
-                                            demands_slice,
-                                            allowed_ref,
-                                            need_scc,
-                                        )
-                                    });
-                                }
-                                return Ok((stat, Some(cached)));
-                            }
-                        }
-                    }
-
-                    let Ok(source) = String::from_utf8(bytes) else {
-                        skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok((stat, None));
-                    };
-
-                    misses.fetch_add(1, Ordering::Relaxed);
-                    let input = ExtractInput {
-                        rel_path,
-                        abs_path,
-                        source: &source,
-                        content_hash: &content_hash,
-                    };
-                    let facts = extractor.extract(&input)?;
-                    let mut file_facts = FileFacts {
-                        path: rel_path.clone(),
-                        language: extractor.language().to_owned(),
-                        extractor_id: extractor.id().to_owned(),
-                        extractor_version: extractor.version().to_owned(),
-                        content_hash,
-                        facts,
-                    };
-                    if options.use_cache {
-                        if let Some(cache) = cache {
-                            if cache.put(&file_facts).is_ok() {
-                                writes.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    if demanded_relations.is_some() || options.law_demands.is_some() {
-                        let demands_slice = options.law_demands.as_deref();
-                        let allowed_ref = demanded_relations.as_ref();
-                        file_facts.facts.retain(|fact| {
-                            fact_needed_for_path(
-                                fact.relation.as_str(),
-                                rel_path,
-                                demands_slice,
-                                allowed_ref,
-                                need_scc,
-                            )
-                        });
-                    }
-                    Ok((stat, Some(file_facts)))
+                    let file_facts = self.extract_single_candidate(candidate, &single_ctx)?;
+                    Ok((stat, file_facts))
                 })
                 .collect();
 
@@ -1031,6 +953,417 @@ impl ExtractorRegistry {
             },
             languages_seen,
         })
+    }
+
+    fn apply_incremental_snapshot_patch(
+        &self,
+        ctx: &PatchExtractCtx<'_>,
+        patch: PatchableSnapshot,
+    ) -> Result<Option<ExtractOutput>, CoreError> {
+        let repo_root = ctx.repo_root;
+        let walk = ctx.walk;
+        let cache = ctx.cache;
+        let snapshot_key = ctx.snapshot_key;
+        let snapshot_started = ctx.snapshot_started;
+        let options = ctx.options;
+        let demanded_relations = ctx.demanded_relations;
+        let need_scc = ctx.need_scc;
+        let need_repo_file = ctx.need_repo_file;
+        let need_dir_entry_count = ctx.need_dir_entry_count;
+        let need_git_diff = ctx.need_git_diff;
+        let need_git_changed_line = ctx.need_git_changed_line;
+        let need_base_data = ctx.need_base_data;
+        let PatchableSnapshot {
+            bytes,
+            header,
+            removed_paths,
+            added_indices,
+            modified_indices,
+            extras_valid,
+        } = patch;
+
+        let changed_indices: Vec<usize> = added_indices
+            .iter()
+            .chain(modified_indices.iter())
+            .copied()
+            .collect();
+        let hits = AtomicUsize::new(0);
+        let misses = AtomicUsize::new(0);
+        let writes = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
+        let single_ctx = SingleFileExtractCtx {
+            cache,
+            options,
+            demanded_relations,
+            need_scc,
+            hits: &hits,
+            misses: &misses,
+            writes: &writes,
+            skipped: &skipped,
+        };
+
+        let ((decoded_opt, changed_extracted), git_res) = std::thread::scope(|scope| {
+            let git_handle = need_git_diff.then(|| {
+                scope.spawn(|| collect_git_diff_raw(repo_root, None, need_git_changed_line))
+            });
+
+            let snap = ValidatedSnapshot {
+                bytes,
+                header,
+                safe_cutoff: 0,
+            };
+            let prev_extra_manifest = snap.header.extra_manifest.clone();
+            let decoded =
+                decode_workspace_snapshot_body(snap).map(|(db, _, _, _)| (db, prev_extra_manifest));
+
+            let changed_res: Result<Vec<Option<FileFacts>>, CoreError> = changed_indices
+                .par_iter()
+                .map(|&idx| {
+                    let candidate = &walk.files[idx];
+                    self.extract_single_candidate(candidate, &single_ctx)
+                })
+                .collect();
+
+            let git_res = git_handle.map(|h| match h.join() {
+                Ok(res) => res,
+                Err(_) => Ok(CollectedGitDiff::default()),
+            });
+
+            ((decoded, changed_res), git_res)
+        });
+
+        let collected_git_diff = match git_res {
+            Some(res) => Some(res?),
+            None => None,
+        };
+        let Some((mut db, prev_extra_manifest)) = decoded_opt else {
+            return Ok(None);
+        };
+        let changed_items = changed_extracted?;
+
+        // Build sorted SymbolId eviction list for removed and modified paths.
+        let mut evict_syms: Vec<FactValue> = Vec::with_capacity(removed_paths.len() + modified_indices.len());
+        for rel in &removed_paths {
+            if let Some(sym) = db.interner.get(rel) {
+                evict_syms.push(FactValue::Sym(sym));
+            }
+        }
+        for &idx in &modified_indices {
+            if let Some(sym) = db.interner.get(&walk.files[idx].rel_path) {
+                evict_syms.push(FactValue::Sym(sym));
+            }
+        }
+        evict_syms.sort_unstable();
+        evict_syms.dedup();
+
+        // Snapshot prior import specs for modified files when SCC might be reusable.
+        let can_reuse_scc = need_scc && extras_valid && removed_paths.is_empty() && added_indices.is_empty();
+        let old_imports = if can_reuse_scc {
+            Some(collect_file_imports_from_db(&db, &evict_syms))
+        } else {
+            None
+        };
+
+        // Evict stale per-file rows in parallel across all file-keyed relations.
+        if !evict_syms.is_empty() {
+            db.named_relations_mut()
+                .into_par_iter()
+                .for_each(|(name, rel)| {
+                    if !is_workspace_derived_relation(name) && relation_has_file_col0(name) {
+                        rel.retain_col0_not_in(&evict_syms);
+                    }
+                });
+        }
+
+        // Insert newly extracted facts and track which relations need re-sorting.
+        let mut scratch = Vec::with_capacity(8);
+        let mut dirty_relations: HashSet<String> = HashSet::new();
+        for item in changed_items.iter().flatten() {
+            for fact in &item.facts {
+                dirty_relations.insert(fact.relation.clone());
+                db.push_raw_unsorted(fact, &mut scratch);
+            }
+        }
+        drop(changed_items);
+
+        // Sort only the relations that received new rows.
+        db.named_relations_mut()
+            .into_par_iter()
+            .for_each(|(name, rel)| {
+                if dirty_relations.contains(name) {
+                    rel.sort_and_dedup();
+                }
+            });
+
+        // Update workspace-wide file/dir relations only when the file list changed.
+        let file_set_changed = !removed_paths.is_empty() || !added_indices.is_empty();
+        if file_set_changed {
+            if need_repo_file {
+                db.remove_relation(REL_REPO_FILE);
+                let repo_tuples: Vec<Vec<FactValue>> = walk
+                    .files
+                    .iter()
+                    .map(|c| vec![FactValue::Sym(db.interner.intern(&c.rel_path))])
+                    .collect();
+                db.insert_tuples_bulk(REL_REPO_FILE, repo_tuples);
+            }
+            if need_dir_entry_count {
+                db.remove_relation(REL_DIR_ENTRY_COUNT);
+                let files_with_lang: Vec<(String, String)> = walk
+                    .files
+                    .iter()
+                    .filter_map(|c| {
+                        self.find_for_path(&c.rel_path)
+                            .map(|ext| (c.rel_path.clone(), ext.language().to_owned()))
+                    })
+                    .collect();
+                let refs: Vec<(&str, &str)> = files_with_lang
+                    .iter()
+                    .map(|(p, l)| (p.as_str(), l.as_str()))
+                    .collect();
+                compute_dir_entry_counts(&mut db, &refs);
+            }
+        }
+
+        // Recompute import resolution and SCCs only when imports, file set, or tsconfig changed.
+        let mut extra_manifest = prev_extra_manifest;
+        let recompute_scc = if !need_scc {
+            false
+        } else if let Some(prev_imports) = old_imports {
+            let mut new_syms: Vec<FactValue> = Vec::with_capacity(modified_indices.len());
+            for &idx in &modified_indices {
+                if let Some(sym) = db.interner.get(&walk.files[idx].rel_path) {
+                    new_syms.push(FactValue::Sym(sym));
+                }
+            }
+            new_syms.sort_unstable();
+            new_syms.dedup();
+            let new_imports = collect_file_imports_from_db(&db, &new_syms);
+            prev_imports != new_imports
+        } else {
+            true
+        };
+        if recompute_scc {
+            db.remove_relation(REL_IMPORT_RESOLVED);
+            db.remove_relation(REL_IMPORT_CYCLE);
+            db.remove_relation(REL_SCC);
+            let (aliases, visited_tsconfigs) = load_tsconfig_aliases_from_disk(repo_root);
+            extra_manifest = visited_tsconfigs
+                .into_iter()
+                .map(|rel| stat_snapshot_path(&repo_root.join(&rel), rel))
+                .collect();
+            compute_import_sccs_with_aliases(&mut db, &aliases);
+        }
+
+        // Recompute exact scanned/skipped counts and languages_seen from the sorted `file` relation.
+        let mut files_scanned = 0usize;
+        let mut lang_set = BTreeSet::new();
+        if let Some(file_rel) = db.relation(REL_FILE) {
+            let mut prev_sym: Option<FactValue> = None;
+            for row in file_rel.iter() {
+                if let Some(&first) = row.first() {
+                    if prev_sym != Some(first) {
+                        prev_sym = Some(first);
+                        files_scanned += 1;
+                        if let FactValue::Sym(sym_id) = first {
+                            let rel_path = db.interner.resolve(sym_id);
+                            if let Some(ext) = self.find_for_path(rel_path) {
+                                lang_set.insert(ext.language().to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let files_skipped = walk.files.len().saturating_sub(files_scanned);
+        let languages_seen: Vec<String> = lang_set.into_iter().collect();
+
+        if let (Some(cache), Some(snap_key)) = (cache, snapshot_key) {
+            let file_manifest: Vec<SnapshotFileStat> =
+                walk.files.iter().map(|c| c.stat.clone()).collect();
+            let cached_git_status = if options.git_base_ref.is_none() {
+                collected_git_diff.as_ref().and_then(|collected| {
+                    build_git_status_for_snapshot(
+                        repo_root,
+                        walk,
+                        need_git_changed_line,
+                        collected,
+                    )
+                })
+            } else {
+                None
+            };
+            let encoded = encode_workspace_snapshot_with_git(
+                WorkspaceSnapshotInput {
+                    written_at: snapshot_started,
+                    files_scanned,
+                    files_skipped,
+                    languages_seen: &languages_seen,
+                    file_manifest: &file_manifest,
+                    extra_manifest: &extra_manifest,
+                    git_status: cached_git_status.as_ref(),
+                },
+                &db,
+            );
+            let _ = cache.write_snapshot_bytes(snap_key, &encoded);
+        }
+
+        if let Some(ref collected) = collected_git_diff {
+            apply_collected_git_diff(&options.changed_files, collected, &mut db);
+        }
+        if need_base_data {
+            self.extract_git_base_data_facts(repo_root, options.git_base_ref.as_deref(), &mut db)?;
+        }
+
+        let per_file_misses = misses.load(Ordering::Relaxed);
+        let per_file_writes = writes.load(Ordering::Relaxed);
+        let total_hits = files_scanned.saturating_sub(per_file_misses);
+        Ok(Some(ExtractOutput {
+            db,
+            files_scanned,
+            files_skipped,
+            cache_stats: CacheStats {
+                hits: total_hits,
+                misses: per_file_misses,
+                writes: per_file_writes,
+            },
+            languages_seen,
+        }))
+    }
+
+    fn extract_single_candidate(
+        &self,
+        candidate: &CandidateFile,
+        ctx: &SingleFileExtractCtx<'_>,
+    ) -> Result<Option<FileFacts>, CoreError> {
+        let cache = ctx.cache;
+        let options = ctx.options;
+        let demanded_relations = ctx.demanded_relations;
+        let need_scc = ctx.need_scc;
+        let hits = ctx.hits;
+        let misses = ctx.misses;
+        let writes = ctx.writes;
+        let skipped = ctx.skipped;
+        let abs_path = &candidate.abs_path;
+        let rel_path = &candidate.rel_path;
+
+        if !candidate.stat.exists {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+
+        let Some(extractor) = self.find_for_path(rel_path) else {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        };
+
+        let path_need = match &options.law_demands {
+            Some(demands) => extractor_path_need(extractor.as_ref(), rel_path, demands),
+            None => ExtractorPathNeed::Full,
+        };
+        if path_need == ExtractorPathNeed::Skip {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+
+        if candidate.stat.len > options.max_file_bytes {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+
+        if path_need == ExtractorPathNeed::FileFactOnly {
+            let facts = extractor
+                .languages_for_path(rel_path)
+                .iter()
+                .map(|lang| {
+                    RawFact::new(
+                        REL_FILE,
+                        vec![RawValue::str(rel_path.clone()), RawValue::str(*lang)],
+                    )
+                })
+                .collect();
+            return Ok(Some(FileFacts {
+                path: rel_path.clone(),
+                language: extractor.language().to_owned(),
+                extractor_id: extractor.id().to_owned(),
+                extractor_version: extractor.version().to_owned(),
+                content_hash: String::new(),
+                facts,
+            }));
+        }
+
+        let bytes = fs::read(abs_path)?;
+        let content_hash = hash_bytes(&bytes);
+
+        if options.use_cache {
+            if let Some(cache) = cache {
+                if let Some(mut cached) = cache.get(
+                    &content_hash,
+                    extractor.id(),
+                    extractor.version(),
+                    rel_path,
+                ) {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    if demanded_relations.is_some() || options.law_demands.is_some() {
+                        let demands_slice = options.law_demands.as_deref();
+                        let allowed_ref = demanded_relations;
+                        cached.facts.retain(|fact| {
+                            fact_needed_for_path(
+                                fact.relation.as_str(),
+                                rel_path,
+                                demands_slice,
+                                allowed_ref,
+                                need_scc,
+                            )
+                        });
+                    }
+                    return Ok(Some(cached));
+                }
+            }
+        }
+
+        let Ok(source) = String::from_utf8(bytes) else {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        };
+
+        misses.fetch_add(1, Ordering::Relaxed);
+        let input = ExtractInput {
+            rel_path,
+            abs_path,
+            source: &source,
+            content_hash: &content_hash,
+        };
+        let facts = extractor.extract(&input)?;
+        let mut file_facts = FileFacts {
+            path: rel_path.clone(),
+            language: extractor.language().to_owned(),
+            extractor_id: extractor.id().to_owned(),
+            extractor_version: extractor.version().to_owned(),
+            content_hash,
+            facts,
+        };
+        if options.use_cache {
+            if let Some(cache) = cache {
+                if cache.put(&file_facts).is_ok() {
+                    writes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if demanded_relations.is_some() || options.law_demands.is_some() {
+            let demands_slice = options.law_demands.as_deref();
+            let allowed_ref = demanded_relations;
+            file_facts.facts.retain(|fact| {
+                fact_needed_for_path(
+                    fact.relation.as_str(),
+                    rel_path,
+                    demands_slice,
+                    allowed_ref,
+                    need_scc,
+                )
+            });
+        }
+        Ok(Some(file_facts))
     }
 
     fn workspace_snapshot_key(
@@ -1351,10 +1684,202 @@ fn snapshot_entry_matches(
     snapshot_stat_matches(&actual, expected, safe_mtime_cutoff_secs)
 }
 
+struct PatchExtractCtx<'a> {
+    repo_root: &'a Path,
+    walk: &'a WalkOutput,
+    cache: Option<&'a FlatCache>,
+    snapshot_key: Option<&'a str>,
+    snapshot_started: SystemTime,
+    options: &'a ExtractOptions,
+    demanded_relations: Option<&'a HashSet<&'a str>>,
+    need_scc: bool,
+    need_repo_file: bool,
+    need_dir_entry_count: bool,
+    need_git_diff: bool,
+    need_git_changed_line: bool,
+    need_base_data: bool,
+}
+
+struct SingleFileExtractCtx<'a> {
+    cache: Option<&'a FlatCache>,
+    options: &'a ExtractOptions,
+    demanded_relations: Option<&'a HashSet<&'a str>>,
+    need_scc: bool,
+    hits: &'a AtomicUsize,
+    misses: &'a AtomicUsize,
+    writes: &'a AtomicUsize,
+    skipped: &'a AtomicUsize,
+}
+
 struct ValidatedSnapshot {
     bytes: Vec<u8>,
     header: WorkspaceSnapshotHeader,
     safe_cutoff: u64,
+}
+
+struct PatchableSnapshot {
+    bytes: Vec<u8>,
+    header: WorkspaceSnapshotHeader,
+    removed_paths: Vec<String>,
+    added_indices: Vec<usize>,
+    modified_indices: Vec<usize>,
+    extras_valid: bool,
+}
+
+enum PreloadedSnapshotOutcome {
+    ExactHit(ValidatedSnapshot),
+    Patchable(PatchableSnapshot),
+    FullRebuild,
+}
+
+fn is_workspace_derived_relation(name: &str) -> bool {
+    matches!(
+        name,
+        REL_REPO_FILE | REL_DIR_ENTRY_COUNT | REL_IMPORT_RESOLVED | REL_IMPORT_CYCLE | REL_SCC
+    )
+}
+
+fn collect_file_imports_from_db(
+    db: &FactDatabase,
+    file_syms: &[FactValue],
+) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    for (rel_name, is_type) in [(REL_IMPORT, false), (REL_IMPORT_TYPE, true)] {
+        if let Some(rel) = db.relation(rel_name) {
+            for &sym in file_syms {
+                for row in rel.range_by_col0(sym) {
+                    if let (Some(&FactValue::Sym(f)), Some(&FactValue::Sym(s))) =
+                        (row.first(), row.get(1))
+                    {
+                        out.push((
+                            db.interner.resolve(f).to_owned(),
+                            db.interner.resolve(s).to_owned(),
+                            is_type,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Cap incremental snapshot patching to bounded deltas so massive branch switches or
+/// clean checkouts rebuild directly instead of churning the existing interner and relations.
+const MAX_INCREMENTAL_PATCH_FILES: usize = 256;
+
+fn classify_preloaded_snapshot(
+    bytes: Vec<u8>,
+    header: WorkspaceSnapshotHeader,
+    repo_root: &Path,
+    candidate_files: &[CandidateFile],
+    allow_patch: bool,
+) -> PreloadedSnapshotOutcome {
+    // Strictly require mtime < written_at - 1s to defeat coarse filesystem timestamp races.
+    let safe_cutoff = header.written_at_secs.saturating_sub(1);
+
+    let extras_valid = header.extra_manifest.iter().all(|expected| {
+        let abs = repo_root.join(&expected.rel_path);
+        snapshot_entry_matches(&abs, expected, safe_cutoff)
+    });
+
+    // Fast path: check exact 1:1 match first when manifest length matches.
+    if extras_valid && header.file_manifest.len() == candidate_files.len() {
+        let all_match = candidate_files
+            .iter()
+            .zip(header.file_manifest.iter())
+            .all(|(candidate, expected)| {
+                candidate.rel_path == expected.rel_path
+                    && snapshot_stat_matches(&candidate.stat, expected, safe_cutoff)
+            });
+        if all_match {
+            return PreloadedSnapshotOutcome::ExactHit(ValidatedSnapshot {
+                bytes,
+                header,
+                safe_cutoff,
+            });
+        }
+    }
+
+    if !allow_patch {
+        return PreloadedSnapshotOutcome::FullRebuild;
+    }
+
+    // Fail closed if the snapshot contains any relation that is neither workspace-derived
+    // nor keyed by workspace-relative `File` in column 0.
+    let all_patchable = header
+        .relation_spans
+        .iter()
+        .all(|(name, _, _)| is_workspace_derived_relation(name) || relation_has_file_col0(name));
+    if !all_patchable {
+        return PreloadedSnapshotOutcome::FullRebuild;
+    }
+
+    // Both `header.file_manifest` and `candidate_files` are sorted ascending by `rel_path`.
+    let mut removed_paths = Vec::new();
+    let mut added_indices = Vec::new();
+    let mut modified_indices = Vec::new();
+    let mut old_i = 0usize;
+    let mut new_i = 0usize;
+    let old_list = &header.file_manifest;
+    while old_i < old_list.len() && new_i < candidate_files.len() {
+        match old_list[old_i]
+            .rel_path
+            .cmp(&candidate_files[new_i].rel_path)
+        {
+            std::cmp::Ordering::Equal => {
+                if !snapshot_stat_matches(
+                    &candidate_files[new_i].stat,
+                    &old_list[old_i],
+                    safe_cutoff,
+                ) {
+                    modified_indices.push(new_i);
+                }
+                old_i += 1;
+                new_i += 1;
+            }
+            std::cmp::Ordering::Less => {
+                removed_paths.push(old_list[old_i].rel_path.clone());
+                old_i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                added_indices.push(new_i);
+                new_i += 1;
+            }
+        }
+    }
+    while old_i < old_list.len() {
+        removed_paths.push(old_list[old_i].rel_path.clone());
+        old_i += 1;
+    }
+    while new_i < candidate_files.len() {
+        added_indices.push(new_i);
+        new_i += 1;
+    }
+
+    let changed_total = removed_paths.len() + added_indices.len() + modified_indices.len();
+    if changed_total == 0 && extras_valid {
+        return PreloadedSnapshotOutcome::ExactHit(ValidatedSnapshot {
+            bytes,
+            header,
+            safe_cutoff,
+        });
+    }
+    if changed_total <= MAX_INCREMENTAL_PATCH_FILES
+        && changed_total * 4 < candidate_files.len().max(4)
+    {
+        PreloadedSnapshotOutcome::Patchable(PatchableSnapshot {
+            bytes,
+            header,
+            removed_paths,
+            added_indices,
+            modified_indices,
+            extras_valid,
+        })
+    } else {
+        PreloadedSnapshotOutcome::FullRebuild
+    }
 }
 
 fn build_git_status_for_snapshot(

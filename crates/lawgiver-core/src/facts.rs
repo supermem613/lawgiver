@@ -2155,6 +2155,59 @@ impl FactRelation {
         }
     }
 
+    /// Removes all rows whose column 0 appears in `evict_sorted` (which must be sorted ascending),
+    /// preserving the sorted deduplicated order of the remaining rows.
+    pub fn retain_col0_not_in(&mut self, evict_sorted: &[FactValue]) -> bool {
+        if evict_sorted.is_empty() {
+            return false;
+        }
+        macro_rules! evict_fixed {
+            ($vec:expr) => {{
+                let before = $vec.len();
+                if evict_sorted.len() == 1 {
+                    let target = evict_sorted[0];
+                    let start = $vec.partition_point(|row| row[0] < target);
+                    let end = start + $vec[start..].partition_point(|row| row[0] == target);
+                    if end > start {
+                        $vec.drain(start..end);
+                    }
+                } else {
+                    $vec.retain(|row| evict_sorted.binary_search(&row[0]).is_err());
+                }
+                $vec.len() < before
+            }};
+        }
+        match &mut self.storage {
+            RelationStorage::Empty => false,
+            RelationStorage::Arity1(v) => evict_fixed!(v),
+            RelationStorage::Arity2(v) => evict_fixed!(v),
+            RelationStorage::Arity3(v) => evict_fixed!(v),
+            RelationStorage::Arity4(v) => evict_fixed!(v),
+            RelationStorage::Arity5(v) => evict_fixed!(v),
+            RelationStorage::Arity6(v) => evict_fixed!(v),
+            RelationStorage::Arity7(v) => evict_fixed!(v),
+            RelationStorage::Arity8(v) => evict_fixed!(v),
+            RelationStorage::General(v) => {
+                let before = v.len();
+                if evict_sorted.len() == 1 {
+                    let target = evict_sorted[0];
+                    let start = v.partition_point(|row| row.first().is_none_or(|&c| c < target));
+                    let end = start
+                        + v[start..].partition_point(|row| row.first().is_some_and(|&c| c == target));
+                    if end > start {
+                        v.drain(start..end);
+                    }
+                } else {
+                    v.retain(|row| {
+                        row.first()
+                            .is_none_or(|c| evict_sorted.binary_search(c).is_err())
+                    });
+                }
+                v.len() < before
+            }
+        }
+    }
+
     /// Inserts a tuple while preserving sorted deduplicated order.
     pub fn insert_sorted(&mut self, tuple: &[FactValue]) -> bool {
         if matches!(self.storage, RelationStorage::Empty) {
@@ -2368,6 +2421,22 @@ impl FactDatabase {
     /// Mutable access to all relations so callers with Rayon can finalize relations in parallel.
     pub fn relations_mut(&mut self) -> Vec<&mut FactRelation> {
         self.relations.values_mut().collect()
+    }
+
+    /// Mutable `(name, relation)` pairs so callers with Rayon can filter or sort relations in parallel.
+    pub fn named_relations_mut(&mut self) -> Vec<(&str, &mut FactRelation)> {
+        self.relations
+            .iter_mut()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect()
+    }
+
+    pub fn remove_relation(&mut self, name: &str) -> Option<FactRelation> {
+        self.relations.remove(name)
+    }
+
+    pub fn relation_mut(&mut self, name: &str) -> Option<&mut FactRelation> {
+        self.relations.get_mut(name)
     }
 
     pub fn relations(&self) -> &BTreeMap<String, FactRelation> {

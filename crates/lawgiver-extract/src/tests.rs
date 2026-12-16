@@ -954,3 +954,130 @@ fn relation_path_filters_prune_unmatched_files_and_relations() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::{Duration, SystemTime};
+
+    fn db_signature(db: &lawgiver_core::facts::FactDatabase) -> BTreeMap<String, Vec<Vec<String>>> {
+        let mut out = BTreeMap::new();
+        for (name, rel) in db.relations() {
+            if rel.is_empty() {
+                continue;
+            }
+            let mut rows: Vec<Vec<String>> = rel
+                .iter()
+                .map(|row| row.iter().map(|v| v.display(&db.interner)).collect())
+                .collect();
+            rows.sort();
+            out.insert(name.clone(), rows);
+        }
+        out
+    }
+
+    let ts_ns = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("lawgiver-inc-snap-{ts_ns}"));
+    let cache_dir = std::env::temp_dir().join(format!("lawgiver-inc-snap-cache-{ts_ns}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Seed 6 files with mtime in the past so snapshot safe_cutoff accepts unchanged files immediately.
+    let past = SystemTime::now() - Duration::from_secs(10);
+    let write_with_mtime = |path: &std::path::Path, body: &str, mtime: SystemTime| {
+        std::fs::write(path, body).unwrap();
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(mtime).unwrap();
+    };
+    for (name, body) in [
+        ("src/a.ts", "import { b } from './b';\nexport function a() { return b(); }\n"),
+        ("src/b.ts", "export function b() { return foo(); }\n"),
+        ("src/c.ts", "export function c() { return 1; }\n"),
+        ("src/d.ts", "export function d() { return 2; }\n"),
+        ("src/e.ts", "export function e() { return 3; }\n"),
+        ("src/f.ts", "export function f() { return 4; }\n"),
+    ] {
+        write_with_mtime(&dir.join(name), body, past);
+    }
+
+    let registry = ExtractorRegistry::with_builtins();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(&cache_dir, &dir);
+    let demands = vec![LawDemand {
+        lang: Some("ts".into()),
+        relations: BTreeSet::from([
+            "file".into(),
+            "call".into(),
+            "import".into(),
+            "import_resolved".into(),
+            "import_cycle".into(),
+            "scc".into(),
+            "repo_file".into(),
+            "dir_entry_count".into(),
+        ]),
+        relation_filters: BTreeMap::new(),
+    }];
+    let cached_opts = ExtractOptions {
+        use_cache: true,
+        law_demands: Some(demands.clone()),
+        ..ExtractOptions::default()
+    };
+    let cold_opts = ExtractOptions {
+        use_cache: false,
+        law_demands: Some(demands),
+        ..ExtractOptions::default()
+    };
+
+    let initial = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    assert_eq!(initial.files_scanned, 6);
+
+    // 1. Body-only edit (no import change) -> incremental patch reuses SCC and matches cold.
+    write_with_mtime(
+        &dir.join("src/b.ts"),
+        "export function b() { return bar(); }\n",
+        SystemTime::now() - Duration::from_secs(5),
+    );
+    let patched1 = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let cold1 = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
+    assert_eq!(patched1.files_scanned, cold1.files_scanned);
+    assert_eq!(patched1.files_skipped, cold1.files_skipped);
+    assert_eq!(patched1.languages_seen, cold1.languages_seen);
+    assert_eq!(db_signature(&patched1.db), db_signature(&cold1.db));
+    assert_eq!(patched1.cache_stats.misses, 1);
+
+    // 2. Import edit creating a cycle (a <-> b) -> SCC recomputed and matches cold.
+    write_with_mtime(
+        &dir.join("src/b.ts"),
+        "import { a } from './a';\nexport function b() { return a(); }\n",
+        SystemTime::now() - Duration::from_secs(4),
+    );
+    let patched2 = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let cold2 = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
+    assert_eq!(db_signature(&patched2.db), db_signature(&cold2.db));
+    assert!(patched2.db.relation("import_cycle").is_some_and(|r| !r.is_empty()));
+
+    // 3. Add a new file -> repo_file, dir_entry_count, files_scanned updated.
+    write_with_mtime(
+        &dir.join("src/g.ts"),
+        "export function g() { return baz(); }\n",
+        SystemTime::now() - Duration::from_secs(3),
+    );
+    let patched3 = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let cold3 = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
+    assert_eq!(patched3.files_scanned, 7);
+    assert_eq!(db_signature(&patched3.db), db_signature(&cold3.db));
+
+    // 4. Delete a file -> stale facts evicted and matches cold.
+    std::fs::remove_file(dir.join("src/g.ts")).unwrap();
+    let patched4 = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let cold4 = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
+    assert_eq!(patched4.files_scanned, 6);
+    assert_eq!(db_signature(&patched4.db), db_signature(&cold4.db));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
