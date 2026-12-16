@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Component, Path, PathBuf};
 
 use lawgiver_core::facts::{FactDatabase, FactRelation, FactValue};
@@ -6,6 +7,81 @@ use lawgiver_core::facts::{FactDatabase, FactRelation, FactValue};
 use crate::ast::{Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
 use crate::fast_regex::CompiledRegex;
 use crate::DatalogError;
+
+/// Fast non-cryptographic hasher for internal join/anti-join tables and derived tuple sets.
+/// Output ordering never depends on hash order because violations are sorted before returning.
+#[derive(Default)]
+struct FastHasher {
+    hash: u64,
+}
+
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_to_hash(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.add_to_hash(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.add_to_hash(u64::from(word));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.add_to_hash(u64::from(word));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastHashSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 
 /// Reusable evaluation cache shared across multiple `evaluate_law_with_cache` calls
 /// (for example across events in `lawgiver hook -S` stream mode).
@@ -59,6 +135,12 @@ impl<'a> LocalInterner<'a> {
         self.extra_to_str.push(owned.clone());
         self.extra_to_id.insert(owned, id);
         id
+    }
+
+    fn get(&self, value: &str) -> Option<lawgiver_core::intern::SymbolId> {
+        self.base
+            .get(value)
+            .or_else(|| self.extra_to_id.get(value).copied())
     }
 
     fn resolve(&self, id: lawgiver_core::intern::SymbolId) -> &str {
@@ -278,6 +360,15 @@ pub fn evaluate_law_with_cache(
         }
     }
 
+    violations.sort_unstable_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.custom_message.cmp(&b.custom_message))
+    });
+
     Ok(violations)
 }
 
@@ -290,7 +381,8 @@ fn ground_term_to_val(term: &Term, interner: &mut LocalInterner<'_>) -> Option<F
     }
 }
 
-type RelationMap = BTreeMap<String, BTreeSet<Vec<FactValue>>>;
+type DerivedRelation = FastHashSet<Vec<FactValue>>;
+type RelationMap = BTreeMap<String, DerivedRelation>;
 type SlotEnv = Vec<Option<FactValue>>;
 
 struct EvalCtx<'a, 'b> {
@@ -507,7 +599,7 @@ fn select_next_atom(
             ),
         };
         let base_len = base_source.map_or(0, FactRelation::len);
-        let derived_len = derived_source.map_or(0, BTreeSet::len);
+        let derived_len = derived_source.map_or(0, DerivedRelation::len);
 
         let mut ground_non_col0 = 0usize;
         let mut has_bound_var = false;
@@ -674,7 +766,9 @@ fn eval_clause(
         return Ok(Vec::new());
     }
 
-    // Fast fail if any positive atom has zero candidate rows.
+    // Fast fail if any positive atom has zero candidate rows, and track variables constrained
+    // by at least one pure-base positive atom (all their symbols must exist in `base_db.interner`).
+    let mut base_only_vars = vec![false; num_vars];
     for &(lit_idx, ref atom) in &pos_atoms {
         let (base_source, derived_source) = match delta_override {
             Some((target_idx, delta_map)) if target_idx == lit_idx => {
@@ -686,10 +780,55 @@ fn eval_clause(
             ),
         };
         let count = base_source.map_or(0, FactRelation::len)
-            + derived_source.map_or(0, BTreeSet::len);
+            + derived_source.map_or(0, DerivedRelation::len);
         if count == 0 {
             return Ok(Vec::new());
         }
+        if derived_source.is_none() {
+            for &term in &atom.terms {
+                if let CompiledTerm::Var(slot) = term {
+                    base_only_vars[slot] = true;
+                }
+            }
+        }
+    }
+
+    // Pre-loop empty-domain short-circuit: if a positive `matches(Var, ExactAny)` filter constrains
+    // a variable bound by a pure-base relation and none of the exact literals exist in the base
+    // interner, the clause has provably zero solutions without scanning any relation.
+    // Validate every ground regex in the clause before short-circuiting so invalid regex errors
+    // are never masked.
+    let mut domain_empty = false;
+    for filter in &filters {
+        if let CompiledFilter::StringPred {
+            negated,
+            op: StringPredOp::Matches,
+            left,
+            right: CompiledTerm::Ground(FactValue::Sym(pat_id)),
+        } = filter
+        {
+            let pattern = ctx.interner.resolve(*pat_id);
+            let compiled = if let Some(existing) = ctx.cache.regex_cache.get(pattern) {
+                existing.clone()
+            } else {
+                let c = CompiledRegex::compile(pattern)?;
+                ctx.cache.regex_cache.insert(pattern.to_owned(), c.clone());
+                c
+            };
+            if !*negated {
+                if let (CompiledTerm::Var(slot), CompiledRegex::ExactAny(lits)) = (left, &compiled)
+                {
+                    if base_only_vars[*slot]
+                        && lits.iter().all(|lit| ctx.base_db.interner.get(lit).is_none())
+                    {
+                        domain_empty = true;
+                    }
+                }
+            }
+        }
+    }
+    if domain_empty {
+        return Ok(Vec::new());
     }
 
     let mut remaining_atoms = pos_atoms;
@@ -705,7 +844,7 @@ fn eval_clause(
             &ctx,
         );
         let (lit_idx, atom) = remaining_atoms.swap_remove(best_pos);
-        let (base_source, derived_source): (Option<&FactRelation>, Option<&BTreeSet<Vec<FactValue>>>) =
+        let (base_source, derived_source): (Option<&FactRelation>, Option<&DerivedRelation>) =
             match delta_override {
                 Some((target_idx, delta_map)) if target_idx == lit_idx => {
                     (None, delta_map.get(atom.predicate))
@@ -762,10 +901,14 @@ fn eval_clause(
             }
         }
         let mut inline_runner = InlineFilterRunner::new(&inline_filter_indices, &filters);
+        inline_runner.prepare(&filters, ctx.cache, ctx.interner)?;
+        if inline_runner.is_impossible() {
+            return Ok(Vec::new());
+        }
 
         let mut next_envs: Vec<SlotEnv> = Vec::new();
         let total_candidates: usize = base_source.map_or(0, FactRelation::len)
-            + derived_source.map_or(0, BTreeSet::len);
+            + derived_source.map_or(0, DerivedRelation::len);
 
         if envs.len() == 1 {
             // Fold bound join columns into constant checks for a single-env scan (including the
@@ -817,8 +960,13 @@ fn eval_clause(
                     if !col0_filter_indices.is_empty() {
                         let mut col0_runner =
                             InlineFilterRunner::new(&col0_filter_indices, &filters);
+                        col0_runner.prepare(&filters, ctx.cache, ctx.interner)?;
                         let mut rest_runner =
                             InlineFilterRunner::new(&rest_filter_indices, &filters);
+                        rest_runner.prepare(&filters, ctx.cache, ctx.interner)?;
+                        if col0_runner.is_impossible() || rest_runner.is_impossible() {
+                            return Ok(Vec::new());
+                        }
                         base_rows.for_each_col0_run(|col0_val, run_iter| -> Result<(), DatalogError> {
                             scratch[slot0] = Some(col0_val);
                             if !col0_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)? {
@@ -914,8 +1062,8 @@ fn eval_clause(
             if envs.len() <= total_candidates {
                 // Build hash index on the smaller `envs` side so scanning a large base relation
                 // allocates nothing for non-matching tuples.
-                let mut env_index: HashMap<JoinKey, Vec<usize>> =
-                    HashMap::with_capacity(envs.len());
+                let mut env_index: FastHashMap<JoinKey, Vec<usize>> =
+                    FastHashMap::with_capacity_and_hasher(envs.len(), Default::default());
                 for (env_idx, env) in envs.iter().enumerate() {
                     let key = JoinKey::from_env(&join_cols, env);
                     env_index.entry(key).or_default().push(env_idx);
@@ -1197,25 +1345,86 @@ fn eval_clause(
                 }
             } else {
                 // Candidate relation is smaller than `envs`; index the candidate relation.
-                let mut rel_index: HashMap<JoinKey, Vec<&[FactValue]>> =
-                    HashMap::with_capacity(total_candidates);
+                // Push atom-local inline filters (depending only on variables bound by this atom)
+                // into the index build so rejected tuples are never indexed or re-checked per env.
+                let mut atom_only_bound = vec![false; num_vars];
+                for &(_, slot) in &join_cols {
+                    atom_only_bound[slot] = true;
+                }
+                for &(_, slot) in &new_var_cols {
+                    atom_only_bound[slot] = true;
+                }
+                let mut atom_local_indices = Vec::new();
+                let mut cross_indices = Vec::new();
+                for &idx in &inline_filter_indices {
+                    if filter_is_ready(&filters[idx], &atom_only_bound) {
+                        atom_local_indices.push(idx);
+                    } else {
+                        cross_indices.push(idx);
+                    }
+                }
+                let has_atom_local = !atom_local_indices.is_empty();
+                let mut atom_local_runner = InlineFilterRunner::new(&atom_local_indices, &filters);
+                let mut cross_runner = if has_atom_local {
+                    let mut r = InlineFilterRunner::new(&cross_indices, &filters);
+                    atom_local_runner.prepare(&filters, ctx.cache, ctx.interner)?;
+                    r.prepare(&filters, ctx.cache, ctx.interner)?;
+                    if atom_local_runner.is_impossible() || r.is_impossible() {
+                        return Ok(Vec::new());
+                    }
+                    r
+                } else {
+                    inline_runner
+                };
+
+                let mut rel_index: FastHashMap<JoinKey, Vec<&[FactValue]>> =
+                    FastHashMap::with_capacity_and_hasher(total_candidates, Default::default());
+                let mut rel_scratch = vec![None; num_vars];
+                let mut accept_tuple = |tuple: &[FactValue]| -> Result<bool, DatalogError> {
+                    if tuple.len() != arity
+                        || const_cols.iter().any(|&(c, v)| tuple[c] != v)
+                        || dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
+                    {
+                        return Ok(false);
+                    }
+                    if has_atom_local {
+                        for &(_, slot) in &join_cols {
+                            rel_scratch[slot] = None;
+                        }
+                        for &(col, slot) in &join_cols {
+                            if let Some(prev) = rel_scratch[slot] {
+                                if prev != tuple[col] {
+                                    return Ok(false);
+                                }
+                            } else {
+                                rel_scratch[slot] = Some(tuple[col]);
+                            }
+                        }
+                        for &(col, slot) in &new_var_cols {
+                            rel_scratch[slot] = Some(tuple[col]);
+                        }
+                        if !atom_local_runner.matches(
+                            &filters,
+                            &rel_scratch,
+                            ctx.cache,
+                            ctx.interner,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                };
                 if let Some(base_rows) = base_source {
                     if let Some(col0_val) = const_col0 {
                         for tuple in base_rows.range_by_col0(col0_val) {
-                            if tuple.len() == arity
-                                && !const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                                && !dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
-                            {
+                            if accept_tuple(tuple)? {
                                 let key = JoinKey::from_tuple(&join_cols, tuple);
                                 rel_index.entry(key).or_default().push(tuple);
                             }
                         }
                     } else {
                         for tuple in base_rows {
-                            if tuple.len() == arity
-                                && !const_cols.iter().any(|&(c, v)| tuple[c] != v)
-                                && !dup_new_cols.iter().any(|&(c, p)| tuple[c] != tuple[p])
-                            {
+                            if accept_tuple(tuple)? {
                                 let key = JoinKey::from_tuple(&join_cols, tuple);
                                 rel_index.entry(key).or_default().push(tuple);
                             }
@@ -1225,29 +1434,32 @@ fn eval_clause(
                 if let Some(derived_rows) = derived_source {
                     for tuple in derived_rows {
                         let slice = tuple.as_slice();
-                        if slice.len() == arity
-                            && !const_cols.iter().any(|&(c, v)| slice[c] != v)
-                            && !dup_new_cols.iter().any(|&(c, p)| slice[c] != slice[p])
-                        {
+                        if accept_tuple(slice)? {
                             let key = JoinKey::from_tuple(&join_cols, slice);
                             rel_index.entry(key).or_default().push(slice);
                         }
                     }
                 }
-                let mut scratch = vec![None; num_vars];
-                for env in &envs {
-                    let key = JoinKey::from_env(&join_cols, env);
-                    if let Some(matching) = rel_index.get(&key) {
-                        for tuple in matching {
-                            scratch.copy_from_slice(env);
-                            for &(col, slot) in &new_var_cols {
-                                scratch[slot] = Some(tuple[col]);
+                if !rel_index.is_empty() {
+                    let mut scratch = vec![None; num_vars];
+                    for env in &envs {
+                        let key = JoinKey::from_env(&join_cols, env);
+                        if let Some(matching) = rel_index.get(&key) {
+                            for tuple in matching {
+                                scratch.copy_from_slice(env);
+                                for &(col, slot) in &new_var_cols {
+                                    scratch[slot] = Some(tuple[col]);
+                                }
+                                if !cross_runner.matches(
+                                    &filters,
+                                    &scratch,
+                                    ctx.cache,
+                                    ctx.interner,
+                                )? {
+                                    continue;
+                                }
+                                next_envs.push(scratch.clone());
                             }
-                            if !inline_runner.matches(&filters, &scratch, ctx.cache, ctx.interner)?
-                            {
-                                continue;
-                            }
-                            next_envs.push(scratch.clone());
                         }
                     }
                 }
@@ -1402,6 +1614,11 @@ const INLINE_MEMO_SLOTS: usize = 4096;
 const INLINE_MEMO_SHIFT: u32 = 20;
 
 enum InlineFilterStep {
+    SymInSet {
+        negated: bool,
+        left_slot: usize,
+        syms: Vec<lawgiver_core::intern::SymbolId>,
+    },
     GroundStringPred {
         negated: bool,
         op: StringPredOp,
@@ -1416,6 +1633,7 @@ enum InlineFilterStep {
 struct InlineFilterRunner {
     steps: Vec<InlineFilterStep>,
     compiled: bool,
+    impossible: bool,
 }
 
 impl InlineFilterRunner {
@@ -1461,54 +1679,94 @@ impl InlineFilterRunner {
         Self {
             steps,
             compiled: false,
+            impossible: false,
         }
     }
 
-    fn compile_regexes(
+    #[inline]
+    fn is_impossible(&self) -> bool {
+        self.impossible
+    }
+
+    fn prepare(
         &mut self,
-        filters: &[CompiledFilter<'_>],
-        env: &[Option<FactValue>],
+        _filters: &[CompiledFilter<'_>],
         cache: &mut EvalCache,
         interner: &LocalInterner<'_>,
     ) -> Result<(), DatalogError> {
-        for step in &mut self.steps {
+        if self.compiled {
+            return Ok(());
+        }
+        let mut lowered_any = false;
+        let mut new_steps = Vec::with_capacity(self.steps.len());
+        for step in self.steps.drain(..) {
             match step {
                 InlineFilterStep::GroundStringPred {
+                    negated,
                     op: StringPredOp::Matches,
+                    left_slot,
                     needle_id,
-                    regex,
                     ..
                 } => {
-                    let needle = interner.resolve(*needle_id);
-                    if let Some(existing) = cache.regex_cache.get(needle) {
-                        *regex = Some(existing.clone());
+                    let needle = interner.resolve(needle_id);
+                    let compiled = if let Some(existing) = cache.regex_cache.get(needle) {
+                        existing.clone()
                     } else {
-                        let compiled = CompiledRegex::compile(needle)?;
-                        cache
-                            .regex_cache
-                            .insert(needle.to_owned(), compiled.clone());
-                        *regex = Some(compiled);
-                    }
-                }
-                InlineFilterStep::Generic(idx) => {
-                    if let CompiledFilter::StringPred {
-                        op: StringPredOp::Matches,
-                        right,
-                        ..
-                    } = &filters[*idx]
-                    {
-                        if let Some(FactValue::Sym(r_id)) = resolve_compiled_term(*right, env) {
-                            let needle = interner.resolve(r_id);
-                            if !cache.regex_cache.contains_key(needle) {
-                                let compiled = CompiledRegex::compile(needle)?;
-                                cache.regex_cache.insert(needle.to_owned(), compiled);
+                        let c = CompiledRegex::compile(needle)?;
+                        cache.regex_cache.insert(needle.to_owned(), c.clone());
+                        c
+                    };
+                    if let CompiledRegex::ExactAny(ref lits) = compiled {
+                        // Every SymbolId in base/derived relations and prior envs is already
+                        // interned in `interner`, so exact literal matching lowers to integer
+                        // SymbolId comparisons with zero string resolution or memo allocation.
+                        let mut syms: Vec<lawgiver_core::intern::SymbolId> =
+                            Vec::with_capacity(lits.len());
+                        for lit in lits {
+                            if let Some(id) = interner.get(lit) {
+                                if !syms.contains(&id) {
+                                    syms.push(id);
+                                }
                             }
                         }
+                        if !negated && syms.is_empty() {
+                            self.impossible = true;
+                            continue;
+                        }
+                        if negated && syms.is_empty() {
+                            // Negated ExactAny where none of the excluded strings exist in the
+                            // interner is vacuously true for every value.
+                            continue;
+                        }
+                        lowered_any = true;
+                        new_steps.push(InlineFilterStep::SymInSet {
+                            negated,
+                            left_slot,
+                            syms,
+                        });
+                    } else {
+                        new_steps.push(InlineFilterStep::GroundStringPred {
+                            negated,
+                            op: StringPredOp::Matches,
+                            left_slot,
+                            needle_id,
+                            regex: Some(compiled),
+                            memo: Vec::new(),
+                        });
                     }
                 }
-                _ => {}
+                other => new_steps.push(other),
             }
         }
+        if lowered_any {
+            // Run O(1) integer SymInSet checks before slower string/regex predicates.
+            new_steps.sort_by_key(|s| match s {
+                InlineFilterStep::SymInSet { .. } => 0u8,
+                InlineFilterStep::Generic(_) => 1u8,
+                InlineFilterStep::GroundStringPred { .. } => 2u8,
+            });
+        }
+        self.steps = new_steps;
         self.compiled = true;
         Ok(())
     }
@@ -1521,14 +1779,43 @@ impl InlineFilterRunner {
         cache: &mut EvalCache,
         interner: &LocalInterner<'_>,
     ) -> Result<bool, DatalogError> {
+        if self.impossible {
+            return Ok(false);
+        }
         if self.steps.is_empty() {
             return Ok(true);
         }
         if !self.compiled {
-            self.compile_regexes(filters, env, cache, interner)?;
+            self.prepare(filters, cache, interner)?;
+            if self.impossible {
+                return Ok(false);
+            }
         }
         for step in &mut self.steps {
             match step {
+                InlineFilterStep::SymInSet {
+                    negated,
+                    left_slot,
+                    syms,
+                } => {
+                    let Some(val) = env[*left_slot] else {
+                        return Ok(false);
+                    };
+                    let FactValue::Sym(l_id) = val else {
+                        if *negated {
+                            continue;
+                        }
+                        return Ok(false);
+                    };
+                    let matched = syms.contains(&l_id);
+                    if *negated {
+                        if matched {
+                            return Ok(false);
+                        }
+                    } else if !matched {
+                        return Ok(false);
+                    }
+                }
                 InlineFilterStep::GroundStringPred {
                     negated,
                     op,
@@ -1864,8 +2151,11 @@ fn apply_neg_batch(
     }
 
     let total_rel_rows: usize = base_rows.map_or(0, FactRelation::len)
-        + derived_rows.map_or(0, BTreeSet::len);
-    let mut blocked: HashSet<JoinKey> = HashSet::with_capacity(total_rel_rows.min(envs.len() * 4 + 16));
+        + derived_rows.map_or(0, DerivedRelation::len);
+    let mut blocked: FastHashSet<JoinKey> = FastHashSet::with_capacity_and_hasher(
+        total_rel_rows.min(envs.len() * 4 + 16),
+        Default::default(),
+    );
     if let Some(rows) = base_rows {
         for tuple in rows {
             if tuple.len() != arity {

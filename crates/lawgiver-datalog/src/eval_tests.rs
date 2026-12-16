@@ -571,3 +571,134 @@ md_frontmatter(File, Line, "globs", Pat),
     assert_eq!(hits[0].line, 3);
     assert_eq!(hits[0].symbol, "legacy/**/*.py");
 }
+
+#[test]
+fn exact_any_short_circuit_and_sym_in_set_preserve_matches_and_regex_errors() {
+    let mut db = FactDatabase::new();
+    db.insert_raw(&RawFact::new(
+        "call",
+        vec![
+            RawValue::str("src/a.ts"),
+            RawValue::int(10),
+            RawValue::int(1),
+            RawValue::str("shell.openExternal"),
+        ],
+    ));
+    db.insert_raw(&RawFact::new(
+        "call",
+        vec![
+            RawValue::str("src/b.ts"),
+            RawValue::int(20),
+            RawValue::int(2),
+            RawValue::str("console.log"),
+        ],
+    ));
+
+    // Positive ExactAny with one interned symbol and one absent symbol matches only the present one.
+    let present = parse_laws(
+        r#"
+@law test/exact-present
+@severity error
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    matches(Callee, "^(electron\\.)?shell\\.openExternal$").
+"#,
+    )
+    .expect("parse");
+    let hits = evaluate_law(&present[0], &db).expect("eval");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].file, "src/a.ts");
+    assert_eq!(hits[0].symbol, "shell.openExternal");
+
+    // Positive ExactAny whose literals are all absent from the base interner returns empty.
+    let absent = parse_laws(
+        r#"
+@law test/exact-absent
+@severity error
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    matches(Callee, "^(test|it|describe)\\.only$").
+"#,
+    )
+    .expect("parse");
+    assert!(evaluate_law(&absent[0], &db).expect("eval").is_empty());
+
+    // Negated ExactAny whose literals are all absent keeps every matching row.
+    let negated_absent = parse_laws(
+        r#"
+@law test/exact-negated-absent
+@severity error
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    !matches(Callee, "^(test|it|describe)\\.only$").
+"#,
+    )
+    .expect("parse");
+    assert_eq!(evaluate_law(&negated_absent[0], &db).expect("eval").len(), 2);
+
+    // An invalid regex in the same clause must still error even when ExactAny short-circuits.
+    let invalid = parse_laws(
+        r#"
+@law test/exact-invalid-regex
+@severity error
+violation(F, L, C, Callee) :-
+    call(F, L, C, Callee),
+    matches(Callee, "^(test|it)\\.only$"),
+    matches(F, "[unclosed").
+"#,
+    )
+    .expect("parse");
+    assert!(matches!(
+        evaluate_law(&invalid[0], &db),
+        Err(DatalogError::InvalidRegex { .. })
+    ));
+}
+
+#[test]
+fn rel_index_atom_local_filter_pushdown_matches_multi_env_join() {
+    let mut db = FactDatabase::new();
+    // Create 6 edges from 3 source files to 2 targets so `envs.len() > zone.len()` triggers the
+    // `rel_index` branch with both atom-local (`ToZ`) and cross-atom (`From != Target`) filters.
+    for (from, target) in [
+        ("a.ts", "t1.ts"),
+        ("a.ts", "t2.ts"),
+        ("b.ts", "t1.ts"),
+        ("b.ts", "t2.ts"),
+        ("c.ts", "t1.ts"),
+        ("c.ts", "t2.ts"),
+    ] {
+        db.insert_raw(&RawFact::new(
+            "edge",
+            vec![RawValue::str(from), RawValue::str(target)],
+        ));
+    }
+    db.insert_raw(&RawFact::new(
+        "tag",
+        vec![RawValue::str("t1.ts"), RawValue::str("allowed")],
+    ));
+    db.insert_raw(&RawFact::new(
+        "tag",
+        vec![RawValue::str("t2.ts"), RawValue::str("blocked")],
+    ));
+
+    let law = parse_laws(
+        r#"
+@law test/rel-index-pushdown
+@severity error
+z(File, Zone) :- tag(File, Zone).
+violation(From, 1, 1, Target) :-
+    edge(From, Target),
+    z(Target, ToZ),
+    matches(ToZ, "^(blocked|forbidden)$"),
+    From != Target.
+"#,
+    )
+    .expect("parse");
+
+    let hits = evaluate_law(&law[0], &db).expect("eval");
+    let pairs: Vec<(&str, &str)> = hits
+        .iter()
+        .map(|h| (h.file.as_str(), h.symbol.as_str()))
+        .collect();
+    assert_eq!(pairs, vec![("a.ts", "t2.ts"), ("b.ts", "t2.ts"), ("c.ts", "t2.ts")]);
+}
