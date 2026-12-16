@@ -267,6 +267,8 @@ pub struct ExtractOptions {
     /// Optional explicit changed file paths (or `STATUS:path`) injected into `git_changed_file`
     /// for deterministic CI or offline drift-lock checks.
     pub changed_files: Vec<String>,
+    /// When `true`, record fine-grained extraction sub-phase timings for `-z`/`-Z` perf traces.
+    pub collect_timings: bool,
 }
 
 impl Default for ExtractOptions {
@@ -279,8 +281,16 @@ impl Default for ExtractOptions {
             law_demands: None,
             git_base_ref: None,
             changed_files: Vec::new(),
+            collect_timings: false,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractPhaseSample {
+    pub name: &'static str,
+    pub duration: std::time::Duration,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +393,7 @@ pub struct ExtractOutput {
     pub files_skipped: usize,
     pub cache_stats: CacheStats,
     pub languages_seen: Vec<String>,
+    pub timings: Vec<ExtractPhaseSample>,
 }
 
 pub struct ExtractorRegistry {
@@ -449,6 +460,10 @@ impl ExtractorRegistry {
         cache: Option<&FlatCache>,
         options: &ExtractOptions,
     ) -> Result<ExtractOutput, CoreError> {
+        let collect_timings = options.collect_timings;
+        let mut timings: Vec<ExtractPhaseSample> = Vec::new();
+        let t_setup = collect_timings.then(std::time::Instant::now);
+
         let exclude_set = build_globset(&options.exclude_globs)?;
         let dir_prune_set = build_dir_prune_globset(&options.exclude_globs)?;
 
@@ -541,22 +556,54 @@ impl ExtractorRegistry {
         };
 
         let snapshot_started = SystemTime::now();
+        if let Some(t0) = t_setup {
+            timings.push(ExtractPhaseSample {
+                name: "extract.setup",
+                duration: t0.elapsed(),
+                detail: None,
+            });
+        }
 
         // Fast path for whole-workspace cached scans without an explicit `-r` base ref:
         // overlap reading the workspace snapshot + decoding its header with the parallel
         // directory walk, then validate manifests and `.git/index` before spawning `git.exe`.
         let (walk, collected_git_diff) =
             if snapshot_key.is_some() && options.git_base_ref.is_none() {
+                let t_par = collect_timings.then(std::time::Instant::now);
+                let mut walk_dur = std::time::Duration::ZERO;
+                let mut preload_dur = std::time::Duration::ZERO;
                 let (walk_res, preloaded_snap) = std::thread::scope(|scope| {
                     let snap_handle = scope.spawn(|| {
-                        let snap_key = snapshot_key.as_deref()?;
-                        preload_workspace_snapshot(cache?, snap_key)
+                        let t0 = collect_timings.then(std::time::Instant::now);
+                        let res = snapshot_key
+                            .as_deref()
+                            .and_then(|key| preload_workspace_snapshot(cache?, key));
+                        let elapsed = t0.map(|t| t.elapsed()).unwrap_or_default();
+                        (res, elapsed)
                     });
+                    let tw = collect_timings.then(std::time::Instant::now);
                     let walk_res =
                         collect_files_with_walk(repo_root, targets, &exclude_set, &dir_prune_set);
-                    (walk_res, snap_handle.join().ok().flatten())
+                    if let Some(t) = tw {
+                        walk_dur = t.elapsed();
+                    }
+                    let (snap_opt, p_elapsed) = snap_handle.join().ok().unwrap_or((None, std::time::Duration::ZERO));
+                    preload_dur = p_elapsed;
+                    (walk_res, snap_opt)
                 });
+                if let Some(t0) = t_par {
+                    timings.push(ExtractPhaseSample {
+                        name: "extract.walk_and_preload",
+                        duration: t0.elapsed(),
+                        detail: Some(format!(
+                            "walk={:.2}ms preload={:.2}ms",
+                            walk_dur.as_secs_f64() * 1000.0,
+                            preload_dur.as_secs_f64() * 1000.0,
+                        )),
+                    });
+                }
                 let walk = walk_res?;
+                let t_cls = collect_timings.then(std::time::Instant::now);
                 let need_call_edge = demanded_relations
                     .as_ref()
                     .is_none_or(|s| s.contains(REL_CALL_EDGE));
@@ -570,12 +617,29 @@ impl ExtractorRegistry {
                     ),
                     None => PreloadedSnapshotOutcome::FullRebuild,
                 };
+                if let Some(t0) = t_cls {
+                    let detail = match &snap_outcome {
+                        PreloadedSnapshotOutcome::ExactHit(_) => "exact_hit".to_owned(),
+                        PreloadedSnapshotOutcome::Patchable(p) => format!(
+                            "patchable(+{} ~{} -{})",
+                            p.added_indices.len(),
+                            p.modified_indices.len(),
+                            p.removed_paths.len()
+                        ),
+                        PreloadedSnapshotOutcome::FullRebuild => "full_rebuild".to_owned(),
+                    };
+                    timings.push(ExtractPhaseSample {
+                        name: "extract.classify",
+                        duration: t0.elapsed(),
+                        detail: Some(detail),
+                    });
+                }
 
                 match snap_outcome {
                     PreloadedSnapshotOutcome::ExactHit(snap) => {
                         if !need_git_diff {
                             if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                                decode_workspace_snapshot_body(snap)
+                                decode_workspace_snapshot_body(snap, collect_timings, &mut timings)
                             {
                                 if need_base_data {
                                     self.extract_git_base_data_facts(repo_root, None, &mut db)?;
@@ -590,17 +654,29 @@ impl ExtractorRegistry {
                                         writes: 0,
                                     },
                                     languages_seen,
+                                    timings,
                                 });
                             }
-                        } else if let Some(cached_git) = snap.header.git_status.as_ref().filter(|g| {
-                            git_index::validate_cached_git_status(
-                                repo_root,
-                                g,
-                                &walk,
-                                need_git_changed_line,
-                                snap.safe_cutoff,
-                            )
-                        }) {
+                        } else if let Some(cached_git) = {
+                            let t_gv = collect_timings.then(std::time::Instant::now);
+                            let res = snap.header.git_status.as_ref().filter(|g| {
+                                git_index::validate_cached_git_status(
+                                    repo_root,
+                                    g,
+                                    &walk,
+                                    need_git_changed_line,
+                                    snap.safe_cutoff,
+                                )
+                            });
+                            if let Some(t0) = t_gv {
+                                timings.push(ExtractPhaseSample {
+                                    name: "extract.validate_git",
+                                    duration: t0.elapsed(),
+                                    detail: Some(if res.is_some() { "hit" } else { "miss" }.to_owned()),
+                                });
+                            }
+                            res
+                        } {
                             let collected = CollectedGitDiff {
                                 name_status_nul: None,
                                 porcelain_nul: Some((cached_git.porcelain_nul.clone(), false)),
@@ -608,9 +684,17 @@ impl ExtractorRegistry {
                                     .then(|| cached_git.unified_diff.clone()),
                             };
                             if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                                decode_workspace_snapshot_body(snap)
+                                decode_workspace_snapshot_body(snap, collect_timings, &mut timings)
                             {
+                                let t_apply = collect_timings.then(std::time::Instant::now);
                                 apply_collected_git_diff(&options.changed_files, &collected, &mut db);
+                                if let Some(t0) = t_apply {
+                                    timings.push(ExtractPhaseSample {
+                                        name: "extract.apply_git",
+                                        duration: t0.elapsed(),
+                                        detail: None,
+                                    });
+                                }
                                 if need_base_data {
                                     self.extract_git_base_data_facts(repo_root, None, &mut db)?;
                                 }
@@ -624,6 +708,7 @@ impl ExtractorRegistry {
                                         writes: 0,
                                     },
                                     languages_seen,
+                                    timings,
                                 });
                             }
                         } else {
@@ -638,7 +723,11 @@ impl ExtractorRegistry {
                                 let git_handle = scope.spawn(|| {
                                     collect_git_diff_raw(repo_root, None, need_git_changed_line)
                                 });
-                                let decoded = decode_workspace_snapshot_body(snap);
+                                let decoded = decode_workspace_snapshot_body(
+                                    snap,
+                                    collect_timings,
+                                    &mut timings,
+                                );
                                 let git_res = match git_handle.join() {
                                     Ok(res) => res,
                                     Err(_) => Ok(CollectedGitDiff::default()),
@@ -658,6 +747,7 @@ impl ExtractorRegistry {
                                         prev_git_status.as_ref().map(|g| (g, prev_safe_cutoff)),
                                     );
                                     if let Some(ref cached_git) = fresh_git {
+                                        let t_enc = collect_timings.then(std::time::Instant::now);
                                         let encoded = encode_workspace_snapshot_with_git(
                                             WorkspaceSnapshotInput {
                                                 written_at: snapshot_started,
@@ -670,7 +760,20 @@ impl ExtractorRegistry {
                                             },
                                             &db,
                                         );
+                                        let t_wr = collect_timings.then(std::time::Instant::now);
                                         let _ = cache.write_snapshot_bytes(snap_key, &encoded);
+                                        if let (Some(t0), Some(tw)) = (t_enc, t_wr) {
+                                            timings.push(ExtractPhaseSample {
+                                                name: "extract.encode_snapshot",
+                                                duration: t0.elapsed(),
+                                                detail: Some(format!(
+                                                    "bytes={}KB encode={:.2}ms write={:.2}ms",
+                                                    encoded.len() / 1024,
+                                                    tw.duration_since(t0).as_secs_f64() * 1000.0,
+                                                    tw.elapsed().as_secs_f64() * 1000.0,
+                                                )),
+                                            });
+                                        }
                                     }
                                 }
                                 apply_collected_git_diff(&options.changed_files, &collected, &mut db);
@@ -687,6 +790,7 @@ impl ExtractorRegistry {
                                         writes: 0,
                                     },
                                     languages_seen,
+                                    timings,
                                 });
                             }
                         }
@@ -707,9 +811,11 @@ impl ExtractorRegistry {
                             need_git_changed_line,
                             need_base_data,
                         };
-                        if let Some(output) =
-                            self.apply_incremental_snapshot_patch(&patch_ctx, patch)?
-                        {
+                        if let Some(output) = self.apply_incremental_snapshot_patch(
+                            &patch_ctx,
+                            patch,
+                            &mut timings,
+                        )? {
                             return Ok(output);
                         }
                     }
@@ -738,7 +844,9 @@ impl ExtractorRegistry {
                         let loaded_snap = match (cache, &snapshot_key) {
                             (Some(cache), Some(snap_key)) => {
                                 validate_workspace_snapshot(cache, snap_key, repo_root, &walk.files)
-                                    .and_then(decode_workspace_snapshot_body)
+                                    .and_then(|snap| {
+                                        decode_workspace_snapshot_body(snap, false, &mut Vec::new())
+                                    })
                             }
                             _ => None,
                         };
@@ -780,6 +888,7 @@ impl ExtractorRegistry {
                             writes: 0,
                         },
                         languages_seen,
+                        timings,
                     });
                 }
 
@@ -929,6 +1038,7 @@ impl ExtractorRegistry {
             } else {
                 None
             };
+            let t_enc = collect_timings.then(std::time::Instant::now);
             let encoded = encode_workspace_snapshot_with_git(
                 WorkspaceSnapshotInput {
                     written_at: snapshot_started,
@@ -941,7 +1051,20 @@ impl ExtractorRegistry {
                 },
                 &db,
             );
+            let t_wr = collect_timings.then(std::time::Instant::now);
             let _ = cache.write_snapshot_bytes(snap_key, &encoded);
+            if let (Some(t0), Some(tw)) = (t_enc, t_wr) {
+                timings.push(ExtractPhaseSample {
+                    name: "extract.encode_snapshot",
+                    duration: t0.elapsed(),
+                    detail: Some(format!(
+                        "bytes={}KB encode={:.2}ms write={:.2}ms",
+                        encoded.len() / 1024,
+                        tw.duration_since(t0).as_secs_f64() * 1000.0,
+                        tw.elapsed().as_secs_f64() * 1000.0,
+                    )),
+                });
+            }
         }
 
         if let Some(ref collected) = collected_git_diff {
@@ -961,6 +1084,7 @@ impl ExtractorRegistry {
                 writes: writes.load(Ordering::Relaxed),
             },
             languages_seen,
+            timings,
         })
     }
 
@@ -968,6 +1092,7 @@ impl ExtractorRegistry {
         &self,
         ctx: &PatchExtractCtx<'_>,
         patch: PatchableSnapshot,
+        timings: &mut Vec<ExtractPhaseSample>,
     ) -> Result<Option<ExtractOutput>, CoreError> {
         let repo_root = ctx.repo_root;
         let walk = ctx.walk;
@@ -1024,6 +1149,8 @@ impl ExtractorRegistry {
                 .chain(modified_indices.iter())
                 .any(|&idx| is_git_rule_path(&walk.files[idx].rel_path));
 
+        let collect_timings = options.collect_timings;
+        let t_patch_git = collect_timings.then(std::time::Instant::now);
         // Fast zero-git path: when only tracked existing files were modified and git metadata /
         // extras are unchanged, patch the cached git status in-process via `.git/index` blob OIDs.
         let patched_git_status = if need_git_diff
@@ -1049,8 +1176,17 @@ impl ExtractorRegistry {
         } else {
             None
         };
+        if let Some(t0) = t_patch_git {
+            timings.push(ExtractPhaseSample {
+                name: "extract.patch_git",
+                duration: t0.elapsed(),
+                detail: Some(if patched_git_status.is_some() { "hit" } else { "miss" }.to_owned()),
+            });
+        }
 
         let spawn_live_git = need_git_diff && patched_git_status.is_none();
+        let t_patch_extract = collect_timings.then(std::time::Instant::now);
+        let mut extract_changed_dur = std::time::Duration::ZERO;
         let ((decoded_opt, changed_extracted), git_res) = std::thread::scope(|scope| {
             let git_handle = spawn_live_git.then(|| {
                 scope.spawn(|| collect_git_diff_raw(repo_root, None, need_git_changed_line))
@@ -1062,9 +1198,10 @@ impl ExtractorRegistry {
                 safe_cutoff: prev_safe_cutoff,
             };
             let prev_extra_manifest = snap.header.extra_manifest.clone();
-            let decoded =
-                decode_workspace_snapshot_body(snap).map(|(db, _, _, _)| (db, prev_extra_manifest));
+            let decoded = decode_workspace_snapshot_body(snap, collect_timings, timings)
+                .map(|(db, _, _, _)| (db, prev_extra_manifest));
 
+            let tc = collect_timings.then(std::time::Instant::now);
             let changed_res: Result<Vec<Option<FileFacts>>, CoreError> = changed_indices
                 .par_iter()
                 .map(|&idx| {
@@ -1072,6 +1209,9 @@ impl ExtractorRegistry {
                     self.extract_single_candidate(candidate, &single_ctx)
                 })
                 .collect();
+            if let Some(t) = tc {
+                extract_changed_dur = t.elapsed();
+            }
 
             let git_res = git_handle.map(|h| match h.join() {
                 Ok(res) => res,
@@ -1080,6 +1220,18 @@ impl ExtractorRegistry {
 
             ((decoded, changed_res), git_res)
         });
+        if let Some(t0) = t_patch_extract {
+            timings.push(ExtractPhaseSample {
+                name: "extract.patch_decode_and_extract",
+                duration: t0.elapsed(),
+                detail: Some(format!(
+                    "changed={} extract={:.2}ms live_git={}",
+                    changed_indices.len(),
+                    extract_changed_dur.as_secs_f64() * 1000.0,
+                    spawn_live_git,
+                )),
+            });
+        }
 
         let collected_git_diff = if let Some(ref patched) = patched_git_status {
             Some(CollectedGitDiff {
@@ -1098,6 +1250,7 @@ impl ExtractorRegistry {
         };
         let changed_items = changed_extracted?;
 
+        let t_patch_merge = collect_timings.then(std::time::Instant::now);
         // Build sorted SymbolId eviction list for removed and modified paths.
         let mut evict_syms: Vec<FactValue> = Vec::with_capacity(removed_paths.len() + modified_indices.len());
         for rel in &removed_paths {
@@ -1234,6 +1387,13 @@ impl ExtractorRegistry {
         }
         let files_skipped = walk.files.len().saturating_sub(files_scanned);
         let languages_seen: Vec<String> = lang_set.into_iter().collect();
+        if let Some(t0) = t_patch_merge {
+            timings.push(ExtractPhaseSample {
+                name: "extract.patch_merge",
+                duration: t0.elapsed(),
+                detail: Some(format!("recompute_scc={recompute_scc}")),
+            });
+        }
 
         if let (Some(cache), Some(snap_key)) = (cache, snapshot_key) {
             let file_manifest: Vec<SnapshotFileStat> =
@@ -1258,6 +1418,7 @@ impl ExtractorRegistry {
             } else {
                 None
             };
+            let t_enc = collect_timings.then(std::time::Instant::now);
             let encoded = encode_workspace_snapshot_with_git(
                 WorkspaceSnapshotInput {
                     written_at: snapshot_started,
@@ -1270,7 +1431,20 @@ impl ExtractorRegistry {
                 },
                 &db,
             );
+            let t_wr = collect_timings.then(std::time::Instant::now);
             let _ = cache.write_snapshot_bytes(snap_key, &encoded);
+            if let (Some(t0), Some(tw)) = (t_enc, t_wr) {
+                timings.push(ExtractPhaseSample {
+                    name: "extract.encode_snapshot",
+                    duration: t0.elapsed(),
+                    detail: Some(format!(
+                        "bytes={}KB encode={:.2}ms write={:.2}ms",
+                        encoded.len() / 1024,
+                        tw.duration_since(t0).as_secs_f64() * 1000.0,
+                        tw.elapsed().as_secs_f64() * 1000.0,
+                    )),
+                });
+            }
         }
 
         if let Some(ref collected) = collected_git_diff {
@@ -1293,6 +1467,7 @@ impl ExtractorRegistry {
                 writes: per_file_writes,
             },
             languages_seen,
+            timings: std::mem::take(timings),
         }))
     }
 
@@ -2063,16 +2238,30 @@ fn validate_preloaded_snapshot(
 
 fn decode_workspace_snapshot_body(
     snap: ValidatedSnapshot,
+    collect_timings: bool,
+    timings: &mut Vec<ExtractPhaseSample>,
 ) -> Option<(FactDatabase, usize, usize, Vec<String>)> {
+    let t_total = collect_timings.then(std::time::Instant::now);
     let ValidatedSnapshot { bytes, header, .. } = snap;
+    let total_bytes = bytes.len();
     let interner_end = header.interner_offset.checked_add(header.interner_len)?;
     let interner_slice = bytes.get(header.interner_offset..interner_end)?;
     let interner_len = header.interner_symbol_count;
 
+    let mut intern_dur = std::time::Duration::ZERO;
+    let mut rels_dur = std::time::Duration::ZERO;
     let (interner_opt, decoded_relations) = rayon::join(
-        || StringInterner::decode_binary(interner_slice),
+        || {
+            let t0 = collect_timings.then(std::time::Instant::now);
+            let res = StringInterner::decode_binary(interner_slice);
+            if let Some(t) = t0 {
+                intern_dur = t.elapsed();
+            }
+            res
+        },
         || -> Option<Vec<(String, FactRelation)>> {
-            header
+            let t0 = collect_timings.then(std::time::Instant::now);
+            let res = header
                 .relation_spans
                 .par_iter()
                 .map(|(name, off, len)| {
@@ -2080,7 +2269,11 @@ fn decode_workspace_snapshot_body(
                     let rel = FactRelation::decode_binary(bytes.get(*off..end)?, interner_len)?;
                     Some((name.clone(), rel))
                 })
-                .collect()
+                .collect();
+            if let Some(t) = t0 {
+                rels_dur = t.elapsed();
+            }
+            res
         },
     );
     let interner = interner_opt?;
@@ -2088,6 +2281,20 @@ fn decode_workspace_snapshot_body(
         return None;
     }
     let relations: BTreeMap<String, FactRelation> = decoded_relations?.into_iter().collect();
+    if let Some(t0) = t_total {
+        timings.push(ExtractPhaseSample {
+            name: "extract.decode_snapshot",
+            duration: t0.elapsed(),
+            detail: Some(format!(
+                "bytes={}KB interner={:.2}ms ({}KB) rels={:.2}ms ({} rels)",
+                total_bytes / 1024,
+                intern_dur.as_secs_f64() * 1000.0,
+                header.interner_len / 1024,
+                rels_dur.as_secs_f64() * 1000.0,
+                header.relation_spans.len(),
+            )),
+        });
+    }
 
     Some((
         FactDatabase::from_parts(interner, relations),

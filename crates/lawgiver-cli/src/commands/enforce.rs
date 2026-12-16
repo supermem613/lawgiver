@@ -119,6 +119,7 @@ pub fn run<W: Write>(
         )),
     );
 
+    let phase_start = Instant::now();
     let (registry, skipped_untrusted_extractors) = match build_registry(
         cwd,
         &workspace.user_dir,
@@ -150,6 +151,7 @@ pub fn run<W: Write>(
     } else {
         Some(FlatCache::for_repo(&cache_root, cwd))
     };
+    perf.record_phase("build_registry", phase_start.elapsed(), None);
 
     // 2. Discover files, extract facts in parallel, and build whole-repo import graph.
     let phase_start = Instant::now();
@@ -163,6 +165,7 @@ pub fn run<W: Write>(
         law_demands: Some(law_demands),
         git_base_ref: opts.base_ref.clone(),
         changed_files: opts.changed_files.clone(),
+        collect_timings: perf.enabled(),
         ..ExtractOptions::default()
     };
 
@@ -200,6 +203,9 @@ pub fn run<W: Write>(
             perf.counts.relations
         )),
     );
+    for sample in extraction.timings {
+        perf.record_phase(sample.name, sample.duration, sample.detail);
+    }
 
     // 3. Parallel Datalog law evaluation.
     let phase_start = Instant::now();
