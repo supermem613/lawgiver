@@ -2235,62 +2235,59 @@ fn encode_fixed_rows<const N: usize>(arity: u8, rows: &[[FactValue; N]], out: &m
 }
 
 #[inline]
-fn decode_typed_chunk<const N: usize>(
-    payload: &[u8],
-    dest: &mut [[FactValue; N]],
+fn decode_typed_row<const N: usize>(
+    raw_row: &[u8],
     col_types: &[u8; N],
     col_offsets: &[usize; N],
-    row_bytes: usize,
     interner_len: usize,
-) -> bool {
-    for (row_slot, raw_row) in dest.iter_mut().zip(payload.chunks_exact(row_bytes)) {
-        for c in 0..N {
-            let off = col_offsets[c];
-            row_slot[c] = match col_types[c] {
-                COL_SYM => {
-                    let id = u32::from_le_bytes([
-                        raw_row[off],
-                        raw_row[off + 1],
-                        raw_row[off + 2],
-                        raw_row[off + 3],
-                    ]);
-                    if (id as usize) >= interner_len {
-                        return false;
-                    }
-                    FactValue::Sym(SymbolId(id))
+) -> Option<[FactValue; N]> {
+    let mut row = [FactValue::Bool(false); N];
+    for c in 0..N {
+        let off = col_offsets[c];
+        row[c] = match col_types[c] {
+            COL_SYM => {
+                let id = u32::from_le_bytes([
+                    raw_row[off],
+                    raw_row[off + 1],
+                    raw_row[off + 2],
+                    raw_row[off + 3],
+                ]);
+                if (id as usize) >= interner_len {
+                    return None;
                 }
-                COL_INT_U32 => {
-                    let v = u32::from_le_bytes([
-                        raw_row[off],
-                        raw_row[off + 1],
-                        raw_row[off + 2],
-                        raw_row[off + 3],
-                    ]);
-                    FactValue::Int(i64::from(v))
-                }
-                COL_INT_I64 => {
-                    let v = i64::from_le_bytes([
-                        raw_row[off],
-                        raw_row[off + 1],
-                        raw_row[off + 2],
-                        raw_row[off + 3],
-                        raw_row[off + 4],
-                        raw_row[off + 5],
-                        raw_row[off + 6],
-                        raw_row[off + 7],
-                    ]);
-                    FactValue::Int(v)
-                }
-                COL_BOOL => match raw_row[off] {
-                    0 => FactValue::Bool(false),
-                    1 => FactValue::Bool(true),
-                    _ => return false,
-                },
-                _ => return false,
-            };
-        }
+                FactValue::Sym(SymbolId(id))
+            }
+            COL_INT_U32 => {
+                let v = u32::from_le_bytes([
+                    raw_row[off],
+                    raw_row[off + 1],
+                    raw_row[off + 2],
+                    raw_row[off + 3],
+                ]);
+                FactValue::Int(i64::from(v))
+            }
+            COL_INT_I64 => {
+                let v = i64::from_le_bytes([
+                    raw_row[off],
+                    raw_row[off + 1],
+                    raw_row[off + 2],
+                    raw_row[off + 3],
+                    raw_row[off + 4],
+                    raw_row[off + 5],
+                    raw_row[off + 6],
+                    raw_row[off + 7],
+                ]);
+                FactValue::Int(v)
+            }
+            COL_BOOL => match raw_row[off] {
+                0 => FactValue::Bool(false),
+                1 => FactValue::Bool(true),
+                _ => return None,
+            },
+            _ => return None,
+        };
     }
-    true
+    Some(row)
 }
 
 fn decode_typed_fixed_rows<const N: usize>(
@@ -2299,6 +2296,7 @@ fn decode_typed_fixed_rows<const N: usize>(
     row_count: usize,
     interner_len: usize,
 ) -> Option<Vec<[FactValue; N]>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use rayon::prelude::*;
 
     let raw_types = read_fact_slice(data, pos, N)?;
@@ -2315,38 +2313,43 @@ fn decode_typed_fixed_rows<const N: usize>(
 
     let payload_len = row_count.checked_mul(row_bytes)?;
     let payload = read_fact_slice(data, pos, payload_len)?;
-    let mut rows = vec![[FactValue::Bool(false); N]; row_count];
-
-    if row_count >= PAR_ROW_THRESHOLD && row_bytes > 0 {
-        let chunk_bytes = CHUNK_ROWS * row_bytes;
-        let ok = rows
-            .par_chunks_mut(CHUNK_ROWS)
-            .zip(payload.par_chunks(chunk_bytes))
-            .all(|(dest_chunk, raw_chunk)| {
-                decode_typed_chunk(
-                    raw_chunk,
-                    dest_chunk,
-                    &col_types,
-                    &col_offsets,
-                    row_bytes,
-                    interner_len,
-                )
-            });
-        if !ok {
-            return None;
-        }
-    } else if !decode_typed_chunk(
-        payload,
-        &mut rows,
-        &col_types,
-        &col_offsets,
-        row_bytes,
-        interner_len,
-    ) {
-        return None;
+    if row_count == 0 || row_bytes == 0 {
+        return Some(vec![[FactValue::Bool(false); N]; row_count]);
     }
 
-    Some(rows)
+    if row_count >= PAR_ROW_THRESHOLD {
+        // Rayon's IndexedParallelIterator::collect writes directly into uninitialized spare
+        // capacity in parallel, eliminating a serial 30+ MB pre-initialization pass over rows.
+        let valid = AtomicBool::new(true);
+        let rows: Vec<[FactValue; N]> = payload
+            .par_chunks_exact(row_bytes)
+            .with_min_len(CHUNK_ROWS)
+            .map(|raw_row| {
+                if let Some(row) = decode_typed_row(raw_row, &col_types, &col_offsets, interner_len)
+                {
+                    row
+                } else {
+                    valid.store(false, Ordering::Relaxed);
+                    [FactValue::Bool(false); N]
+                }
+            })
+            .collect();
+        if !valid.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(rows)
+    } else {
+        let mut rows = Vec::with_capacity(row_count);
+        for raw_row in payload.chunks_exact(row_bytes) {
+            rows.push(decode_typed_row(
+                raw_row,
+                &col_types,
+                &col_offsets,
+                interner_len,
+            )?);
+        }
+        Some(rows)
+    }
 }
 
 #[inline]
