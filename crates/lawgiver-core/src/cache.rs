@@ -496,19 +496,35 @@ impl FlatCache {
     }
 
     pub fn touch_backlink(&self) -> Result<(), CoreError> {
+        // `clean_root` ages buckets in whole days, so refreshing `repo.json` hourly avoids a
+        // redundant disk write on every warm `enforce` run while keeping aging accurate.
+        const BACKLINK_REFRESH_INTERVAL_SECS: u64 = 3600;
+
         let (Some(repo_root), Some(repo_hash)) = (&self.repo_root, &self.repo_hash) else {
             return Ok(());
         };
         let backlink_path = self.root.join(BACKLINK_FILE);
-        if backlink_path.is_file() {
-            validate_existing_backlink(&backlink_path)?;
+        let repo_root_str = repo_root.to_string_lossy();
+        let now = unix_now();
+        match validate_existing_backlink(&backlink_path) {
+            Ok(existing) => {
+                if existing.repo_root == repo_root_str.as_ref()
+                    && existing.repo_hash == *repo_hash
+                    && now.saturating_sub(existing.last_accessed_unix)
+                        < BACKLINK_REFRESH_INTERVAL_SECS
+                {
+                    return Ok(());
+                }
+            }
+            Err(CoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         fs::create_dir_all(&self.root)?;
         let meta = RepoBacklink {
             schema_version: CACHE_SCHEMA_VERSION,
-            repo_root: repo_root.to_string_lossy().to_string(),
+            repo_root: repo_root_str.into_owned(),
             repo_hash: repo_hash.clone(),
-            last_accessed_unix: unix_now(),
+            last_accessed_unix: now,
         };
         let json = serde_json::to_vec_pretty(&meta)
             .map_err(|err| CoreError::CacheCodec(err.to_string()))?;
@@ -1356,5 +1372,45 @@ mod tests {
         let mut bad_magic = raw.clone();
         bad_magic[0] ^= 0xff;
         assert!(decode_workspace_snapshot_header(&bad_magic).is_none());
+    }
+
+    #[test]
+    fn touch_backlink_skips_recent_rewrite_and_refreshes_stale_backlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_root = dir.path().join("cache");
+        let repo_root = dir.path().join("repo");
+        fs::create_dir_all(&repo_root).expect("mkdir repo");
+
+        let cache = FlatCache::for_repo(&cache_root, &repo_root);
+        let backlink_path = cache.root().join(BACKLINK_FILE);
+        let mut meta = validate_existing_backlink(&backlink_path).expect("initial backlink");
+
+        // Backdate by 60s (still within the 3600s refresh window): touch must not rewrite it.
+        let recent_ts = unix_now().saturating_sub(60);
+        meta.last_accessed_unix = recent_ts;
+        fs::write(
+            &backlink_path,
+            serde_json::to_vec_pretty(&meta).expect("serialize recent"),
+        )
+        .expect("write recent");
+
+        let cache2 = FlatCache::for_repo(&cache_root, &repo_root);
+        let after_recent =
+            validate_existing_backlink(&cache2.root().join(BACKLINK_FILE)).expect("recent backlink");
+        assert_eq!(after_recent.last_accessed_unix, recent_ts);
+
+        // Backdate past the 3600s window: touch must refresh last_accessed_unix.
+        let stale_ts = unix_now().saturating_sub(7200);
+        meta.last_accessed_unix = stale_ts;
+        fs::write(
+            &backlink_path,
+            serde_json::to_vec_pretty(&meta).expect("serialize stale"),
+        )
+        .expect("write stale");
+
+        let cache3 = FlatCache::for_repo(&cache_root, &repo_root);
+        let after_stale =
+            validate_existing_backlink(&cache3.root().join(BACKLINK_FILE)).expect("stale backlink");
+        assert!(after_stale.last_accessed_unix > stale_ts);
     }
 }
