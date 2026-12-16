@@ -101,7 +101,29 @@ runs:
 
           mkdir -p "${cache_dir}"
           if [ "${ext}" = "zip" ]; then
-            unzip -oq "${tmp_dir}/${asset}" -d "${cache_dir}"
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -oq "${tmp_dir}/${asset}" -d "${cache_dir}"
+            elif command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1 || command -v powershell >/dev/null 2>&1; then
+              ps_bin="$(command -v pwsh || command -v powershell.exe || command -v powershell)"
+              zip_src="${tmp_dir}/${asset}"
+              zip_dst="${cache_dir}"
+              if command -v cygpath >/dev/null 2>&1; then
+                zip_src="$(cygpath -w "${zip_src}")"
+                zip_dst="$(cygpath -w "${zip_dst}")"
+              fi
+              LAWGIVER_ZIP_SRC="${zip_src}" LAWGIVER_ZIP_DST="${zip_dst}" "${ps_bin}" -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; $dst = [System.IO.Path]::GetFullPath($env:LAWGIVER_ZIP_DST); $sep = [System.IO.Path]::DirectorySeparatorChar; $prefix = if ($dst.EndsWith($sep)) { $dst } else { "$dst$sep" }; $zip = [System.IO.Compression.ZipFile]::OpenRead($env:LAWGIVER_ZIP_SRC); try { foreach ($e in $zip.Entries) { if (-not $e.Name) { continue }; $out = [System.IO.Path]::GetFullPath((Join-Path $dst $e.FullName)); if (-not $out.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe zip entry: $($e.FullName)" }; $dir = Split-Path -Parent $out; if ($dir) { [System.IO.Directory]::CreateDirectory($dir) | Out-Null }; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $out, $true) } } finally { $zip.Dispose() }'
+            elif command -v 7z >/dev/null 2>&1; then
+              zip_src="${tmp_dir}/${asset}"
+              zip_dst="${cache_dir}"
+              if command -v cygpath >/dev/null 2>&1; then
+                zip_src="$(cygpath -w "${zip_src}")"
+                zip_dst="$(cygpath -w "${zip_dst}")"
+              fi
+              7z x -y "-o${zip_dst}" "${zip_src}" >/dev/null
+            else
+              echo "No zip extraction tool found (tried unzip, pwsh, powershell.exe, powershell, 7z)" >&2
+              exit 1
+            fi
           else
             tar -xzf "${tmp_dir}/${asset}" -C "${cache_dir}"
             chmod +x "${cache_dir}/${bin}"
