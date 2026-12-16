@@ -632,6 +632,8 @@ impl ExtractorRegistry {
                             // the refreshed CachedGitStatus so subsequent runs skip `git.exe`.
                             let refresh_manifest = snap.header.file_manifest.clone();
                             let refresh_extra = snap.header.extra_manifest.clone();
+                            let prev_git_status = snap.header.git_status.clone();
+                            let prev_safe_cutoff = snap.safe_cutoff;
                             let (decoded_opt, git_res) = std::thread::scope(|scope| {
                                 let git_handle = scope.spawn(|| {
                                     collect_git_diff_raw(repo_root, None, need_git_changed_line)
@@ -653,6 +655,7 @@ impl ExtractorRegistry {
                                         &walk,
                                         need_git_changed_line,
                                         &collected,
+                                        prev_git_status.as_ref().map(|g| (g, prev_safe_cutoff)),
                                     );
                                     if let Some(ref cached_git) = fresh_git {
                                         let encoded = encode_workspace_snapshot_with_git(
@@ -920,6 +923,7 @@ impl ExtractorRegistry {
                         &walk,
                         need_git_changed_line,
                         collected,
+                        None,
                     )
                 })
             } else {
@@ -981,6 +985,7 @@ impl ExtractorRegistry {
         let PatchableSnapshot {
             bytes,
             header,
+            safe_cutoff: prev_safe_cutoff,
             removed_paths,
             added_indices,
             modified_indices,
@@ -1012,15 +1017,49 @@ impl ExtractorRegistry {
             skipped: &skipped,
         };
 
+        let prev_git_status = header.git_status.clone();
+        let ignore_rules_unchanged = !removed_paths.iter().any(|p| is_git_rule_path(p))
+            && !added_indices
+                .iter()
+                .chain(modified_indices.iter())
+                .any(|&idx| is_git_rule_path(&walk.files[idx].rel_path));
+
+        // Fast zero-git path: when only tracked existing files were modified and git metadata /
+        // extras are unchanged, patch the cached git status in-process via `.git/index` blob OIDs.
+        let patched_git_status = if need_git_diff
+            && options.git_base_ref.is_none()
+            && removed_paths.is_empty()
+            && added_indices.is_empty()
+            && !modified_indices.is_empty()
+        {
+            prev_git_status.as_ref().and_then(|prev| {
+                let mod_paths: Vec<&str> = modified_indices
+                    .iter()
+                    .map(|&idx| walk.files[idx].rel_path.as_str())
+                    .collect();
+                git_index::try_patch_cached_git_status(
+                    repo_root,
+                    prev,
+                    walk,
+                    &mod_paths,
+                    need_git_changed_line,
+                    prev_safe_cutoff,
+                )
+            })
+        } else {
+            None
+        };
+
+        let spawn_live_git = need_git_diff && patched_git_status.is_none();
         let ((decoded_opt, changed_extracted), git_res) = std::thread::scope(|scope| {
-            let git_handle = need_git_diff.then(|| {
+            let git_handle = spawn_live_git.then(|| {
                 scope.spawn(|| collect_git_diff_raw(repo_root, None, need_git_changed_line))
             });
 
             let snap = ValidatedSnapshot {
                 bytes,
                 header,
-                safe_cutoff: 0,
+                safe_cutoff: prev_safe_cutoff,
             };
             let prev_extra_manifest = snap.header.extra_manifest.clone();
             let decoded =
@@ -1042,9 +1081,17 @@ impl ExtractorRegistry {
             ((decoded, changed_res), git_res)
         });
 
-        let collected_git_diff = match git_res {
-            Some(res) => Some(res?),
-            None => None,
+        let collected_git_diff = if let Some(ref patched) = patched_git_status {
+            Some(CollectedGitDiff {
+                name_status_nul: None,
+                porcelain_nul: Some((patched.porcelain_nul.clone(), false)),
+                unified_diff: need_git_changed_line.then(|| patched.unified_diff.clone()),
+            })
+        } else {
+            match git_res {
+                Some(res) => Some(res?),
+                None => None,
+            }
         };
         let Some((mut db, prev_extra_manifest)) = decoded_opt else {
             return Ok(None);
@@ -1192,14 +1239,22 @@ impl ExtractorRegistry {
             let file_manifest: Vec<SnapshotFileStat> =
                 walk.files.iter().map(|c| c.stat.clone()).collect();
             let cached_git_status = if options.git_base_ref.is_none() {
-                collected_git_diff.as_ref().and_then(|collected| {
-                    build_git_status_for_snapshot(
-                        repo_root,
-                        walk,
-                        need_git_changed_line,
-                        collected,
-                    )
-                })
+                if let Some(patched) = patched_git_status {
+                    Some(patched)
+                } else {
+                    let prev_hint = ignore_rules_unchanged
+                        .then_some(prev_git_status.as_ref().map(|g| (g, prev_safe_cutoff)))
+                        .flatten();
+                    collected_git_diff.as_ref().and_then(|collected| {
+                        build_git_status_for_snapshot(
+                            repo_root,
+                            walk,
+                            need_git_changed_line,
+                            collected,
+                            prev_hint,
+                        )
+                    })
+                }
             } else {
                 None
             };
@@ -1745,6 +1800,7 @@ struct ValidatedSnapshot {
 struct PatchableSnapshot {
     bytes: Vec<u8>,
     header: WorkspaceSnapshotHeader,
+    safe_cutoff: u64,
     removed_paths: Vec<String>,
     added_indices: Vec<usize>,
     modified_indices: Vec<usize>,
@@ -1897,6 +1953,7 @@ fn classify_preloaded_snapshot(
         PreloadedSnapshotOutcome::Patchable(PatchableSnapshot {
             bytes,
             header,
+            safe_cutoff,
             removed_paths,
             added_indices,
             modified_indices,
@@ -1907,11 +1964,17 @@ fn classify_preloaded_snapshot(
     }
 }
 
+fn is_git_rule_path(rel_path: &str) -> bool {
+    let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    base == ".gitignore" || base == ".gitattributes"
+}
+
 fn build_git_status_for_snapshot(
     repo_root: &Path,
     walk: &WalkOutput,
     need_changed_lines: bool,
     collected: &CollectedGitDiff,
+    prev_hint: Option<(&CachedGitStatus, u64)>,
 ) -> Option<CachedGitStatus> {
     let (porcelain_bytes, untracked_only) = collected.porcelain_nul.as_ref()?;
     if *untracked_only {
@@ -1919,6 +1982,19 @@ fn build_git_status_for_snapshot(
     }
     let includes_unified_diff = porcelain_bytes.is_empty()
         || (need_changed_lines && collected.unified_diff.is_some());
+    if let Some((prev, prev_safe_cutoff)) = prev_hint {
+        if let Some(refreshed) = git_index::refresh_cached_git_status(
+            repo_root,
+            prev,
+            walk,
+            prev_safe_cutoff,
+            includes_unified_diff,
+            porcelain_bytes,
+            collected.unified_diff.as_deref(),
+        ) {
+            return Some(refreshed);
+        }
+    }
     git_index::build_cached_git_status(
         repo_root,
         walk,

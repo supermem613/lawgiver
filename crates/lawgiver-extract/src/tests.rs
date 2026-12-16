@@ -1081,3 +1081,134 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::process::Command;
+    use std::time::{Duration, SystemTime};
+
+    let unique = format!("lawgiver_inc_git_{}", std::process::id());
+    let dir = std::env::temp_dir().join(&unique);
+    let cache_dir = std::env::temp_dir().join(format!("{unique}_cache"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+
+    let orig_b = "export function b() { return 1; }\n";
+    let files = [
+        ("src/a.ts", "export function a() { return 0; }\n"),
+        ("src/b.ts", orig_b),
+        ("src/c.ts", "export function c() { return 2; }\n"),
+        ("src/d.ts", "export function d() { return 3; }\n"),
+        ("src/e.ts", "export function e() { return 4; }\n"),
+    ];
+    for (rel, body) in &files {
+        std::fs::write(dir.join(rel), body).unwrap();
+    }
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    // Backdate working tree and `.git` metadata so `safe_cutoff` is immediately satisfied.
+    let settled = SystemTime::now() - Duration::from_secs(20);
+    fn backdate_tree(root: &std::path::Path, ts: SystemTime) {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    backdate_tree(&p, ts);
+                } else if let Ok(f) = std::fs::File::options().write(true).open(&p) {
+                    let _ = f.set_modified(ts);
+                }
+            }
+        }
+    }
+    backdate_tree(&dir, settled);
+
+    let registry = ExtractorRegistry::with_builtins();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(&cache_dir, &dir);
+    let demands = vec![LawDemand {
+        lang: None,
+        relations: BTreeSet::from(["file".into(), "git_changed_file".into()]),
+        relation_filters: BTreeMap::new(),
+    }];
+
+    let cached_opts = ExtractOptions {
+        use_cache: true,
+        law_demands: Some(demands.clone()),
+        ..ExtractOptions::default()
+    };
+    let cold_opts = ExtractOptions {
+        use_cache: false,
+        law_demands: Some(demands),
+        ..ExtractOptions::default()
+    };
+
+    // Cold seed: clean working tree -> no `git_changed_file` rows.
+    let seed = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    assert!(seed.db.relation("git_changed_file").is_none_or(|r| r.is_empty()));
+
+    // 1. Real content edit on tracked `src/b.ts` -> clean -> dirty (`M`) via in-process patch.
+    std::fs::write(dir.join("src/b.ts"), "export function b() { return 99; }\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("src/b.ts"))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(10))
+        .unwrap();
+    let dirty_patched = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let dirty_cold = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
+    let dirty_rows = dirty_patched
+        .db
+        .relation("git_changed_file")
+        .expect("git_changed_file present");
+    assert_eq!(dirty_rows.len(), 1);
+    assert_eq!(
+        dirty_patched.db.interner.resolve(match dirty_rows.iter().next().unwrap()[0] {
+            lawgiver_core::facts::FactValue::Sym(s) => s,
+            _ => panic!("expected sym"),
+        }),
+        "src/b.ts"
+    );
+    assert_eq!(dirty_rows.len(), dirty_cold.db.relation("git_changed_file").unwrap().len());
+
+    // 2. Revert `src/b.ts` back to exact HEAD bytes -> dirty -> clean (`git_changed_file` empty).
+    std::fs::write(dir.join("src/b.ts"), orig_b).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("src/b.ts"))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(5))
+        .unwrap();
+    let clean_patched = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let clean_cold = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
+    assert!(clean_patched
+        .db
+        .relation("git_changed_file")
+        .is_none_or(|r| r.is_empty()));
+    assert!(clean_cold
+        .db
+        .relation("git_changed_file")
+        .is_none_or(|r| r.is_empty()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
