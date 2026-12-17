@@ -47,7 +47,7 @@ runs:
         fi
 
         if [ "${requested}" = "latest" ]; then
-          resolved_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "${curl_auth[@]}" "https://github.com/${repo}/releases/latest")"
+          resolved_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' ${curl_auth[@]+"${curl_auth[@]}"} "https://github.com/${repo}/releases/latest")"
           tag="${resolved_url##*/}"
           if [ -z "${tag}" ] || [ "${tag}" = "latest" ] || [ "${tag}" = "releases" ]; then
             echo "Failed to resolve latest release tag for ${repo}" >&2
@@ -79,8 +79,8 @@ runs:
           trap 'rm -rf "${tmp_dir}"' EXIT
 
           base_url="https://github.com/${repo}/releases/download/${tag}"
-          curl -fsSL "${curl_auth[@]}" "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
-          curl -fsSL "${curl_auth[@]}" "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+          curl -fsSL ${curl_auth[@]+"${curl_auth[@]}"} "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
+          curl -fsSL ${curl_auth[@]+"${curl_auth[@]}"} "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
 
           expected="$(awk -v f="${asset}" '$2 == f || $2 == "*"f { print $1; exit }' "${tmp_dir}/checksums.txt")"
           if [ -z "${expected}" ]; then
