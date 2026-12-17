@@ -394,7 +394,19 @@ fn collect_guidance_files(root: &Path) -> Vec<(String, PathBuf)> {
             if path.is_dir() {
                 if matches!(
                     name.as_str(),
-                    ".git" | "target" | "node_modules" | "dist" | "build" | ".lawgiver"
+                    ".git"
+                        | ".sd"
+                        | ".lawgiver"
+                        | "target"
+                        | "node_modules"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | "out"
+                        | "coverage"
+                        | ".turbo"
+                        | ".venv"
+                        | "__pycache__"
                 ) {
                     continue;
                 }

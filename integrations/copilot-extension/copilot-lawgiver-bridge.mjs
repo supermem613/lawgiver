@@ -16,6 +16,9 @@ function failClosedResponse(eventName, reason) {
   if (eventName === "PermissionRequest") {
     return { kind: "reject", feedback: reason };
   }
+  if (eventName === "PostToolUse" || eventName === "SessionStart") {
+    return { additionalContext: reason };
+  }
   return {
     permissionDecision: "deny",
     permissionDecisionReason: reason,
@@ -33,6 +36,7 @@ export function createLawgiverBridge(options = {}) {
   const binary = options.binary ?? "lawgiver";
   const cwd = options.cwd ?? process.cwd();
   const extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
+  const spawnArgs = Array.isArray(options.spawnArgs) ? options.spawnArgs : null;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
 
@@ -95,7 +99,7 @@ export function createLawgiverBridge(options = {}) {
     }
 
     stderrTail = "";
-    const args = ["-C", cwd, "hook", "-S", ...extraArgs];
+    const args = spawnArgs ?? ["-C", cwd, "hook", "-S", ...extraArgs];
     let proc;
     try {
       proc = spawn(binary, args, {
@@ -110,6 +114,12 @@ export function createLawgiverBridge(options = {}) {
     }
 
     child = proc;
+    proc.stdin.on("error", (err) => {
+      if (child !== proc) {
+        return;
+      }
+      retireChild(`Lawgiver hook stream stdin error (fail-closed): ${err.message}`);
+    });
     proc.stderr.setEncoding("utf8");
     proc.stderr.on("data", (chunk) => {
       if (child === proc) {
@@ -171,6 +181,17 @@ export function createLawgiverBridge(options = {}) {
     return true;
   }
 
+  function retireChild(reason) {
+    const proc = child;
+    cleanupChild();
+    try {
+      proc?.kill();
+    } catch {
+      // Child already exited.
+    }
+    rejectAllPending(reason);
+  }
+
   function evaluate(payload, eventName) {
     return new Promise((resolve) => {
       clearIdleTimer();
@@ -193,19 +214,9 @@ export function createLawgiverBridge(options = {}) {
         eventName,
         resolve,
         timer: setTimeout(() => {
-          const idx = pending.indexOf(entry);
-          if (idx >= 0) {
-            pending.splice(idx, 1);
-          }
-          resolve(
-            failClosedResponse(
-              eventName,
-              `Lawgiver hook stream timed out after ${timeoutMs} ms (fail-closed).`,
-            ),
+          retireChild(
+            `Lawgiver hook stream timed out after ${timeoutMs} ms (fail-closed).`,
           );
-          if (pending.length === 0) {
-            scheduleIdleClose();
-          }
         }, timeoutMs),
       };
       pending.push(entry);
@@ -213,20 +224,9 @@ export function createLawgiverBridge(options = {}) {
       try {
         child.stdin.write(`${JSON.stringify(envelope)}\n`);
       } catch (err) {
-        const idx = pending.indexOf(entry);
-        if (idx >= 0) {
-          pending.splice(idx, 1);
-        }
-        clearTimeout(entry.timer);
-        resolve(
-          failClosedResponse(
-            eventName,
-            `Lawgiver hook stream write failed (fail-closed): ${err.message}`,
-          ),
+        retireChild(
+          `Lawgiver hook stream write failed (fail-closed): ${err.message}`,
         );
-        if (pending.length === 0) {
-          scheduleIdleClose();
-        }
       }
     });
   }
@@ -234,6 +234,12 @@ export function createLawgiverBridge(options = {}) {
   async function preToolUse(input) {
     const decision = await evaluate(input ?? {}, "PreToolUse");
     if (decision?.permissionDecision === "allow") {
+      if (decision?.additionalContext) {
+        return {
+          permissionDecision: "allow",
+          additionalContext: decision.additionalContext,
+        };
+      }
       return undefined;
     }
     const out = {
@@ -245,6 +251,22 @@ export function createLawgiverBridge(options = {}) {
       out.additionalContext = decision.additionalContext;
     }
     return out;
+  }
+
+  async function postToolUse(input) {
+    const decision = await evaluate(input ?? {}, "PostToolUse");
+    if (decision?.additionalContext) {
+      return { additionalContext: decision.additionalContext };
+    }
+    return undefined;
+  }
+
+  async function sessionStart(input) {
+    const decision = await evaluate(input ?? {}, "SessionStart");
+    if (decision?.additionalContext) {
+      return { additionalContext: decision.additionalContext };
+    }
+    return undefined;
   }
 
   async function permissionRequest(request) {
@@ -289,6 +311,8 @@ export function createLawgiverBridge(options = {}) {
 
   return {
     preToolUse,
+    postToolUse,
+    sessionStart,
     permissionRequest,
     isRunning,
     close,

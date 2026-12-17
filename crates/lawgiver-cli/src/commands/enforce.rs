@@ -756,7 +756,8 @@ pub fn run<W: Write>(
         }
     };
 
-    let db = extraction.db;
+    let mut db = extraction.db;
+    workspace.inject_law_params(&mut db);
     let total_facts = db.total_facts();
     let relations = db.relation_names().len();
     perf.counts.files_scanned = extraction.files_scanned;

@@ -397,6 +397,12 @@ static APPROVE_FLAGS: &[FlagSchema] = &[
         repeatable: false,
         description: "Revoke one approval by ID or `all`",
     },
+    FlagSchema {
+        flag: "-g",
+        value: None,
+        repeatable: false,
+        description: "Store or inspect user-global approvals in ~/.lawgiver/approvals.json",
+    },
 ];
 
 static BASELINE_FLAGS: &[FlagSchema] = &[
@@ -471,6 +477,18 @@ static HOOK_INSTALL_FLAGS: &[FlagSchema] = &[
         value: Some("<agent>"),
         repeatable: false,
         description: "Target agent config: copilot, claude, codex, or all (default)",
+    },
+    FlagSchema {
+        flag: "-g",
+        value: None,
+        repeatable: false,
+        description: "Install user-global agent hooks/extension under $HOME (~/.copilot, ~/.claude, ~/.codex)",
+    },
+    FlagSchema {
+        flag: "-j",
+        value: None,
+        repeatable: false,
+        description: "With -g and copilot, install ~/.copilot/hooks/lawgiver.json instead of the persistent SDK extension",
     },
     FlagSchema {
         flag: "-n",

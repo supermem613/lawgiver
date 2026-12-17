@@ -8,6 +8,7 @@ use lawgiver_core::schema::{
     legacy_default_schema_version, validate_schema_version, SESSION_STATE_SCHEMA_VERSION,
     SHADOW_LOG_SCHEMA_VERSION,
 };
+use lawgiver_laws::config::default_user_dir;
 use serde::{Deserialize, Serialize};
 
 pub const REPEAT_DENY_ESCALATION_THRESHOLD: u32 = 3;
@@ -58,16 +59,108 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Resolves where hook runtime state (`session-state.json`, `shadow.jsonl`) is stored for
+/// `repo_root`. Repositories that already have a `.lawgiver/` directory keep state locally;
+/// repositories without `.lawgiver/` store state under `~/.lawgiver/state/<repo-hash>/` so
+/// global user guardrails never create untracked `.lawgiver/` directories in foreign repos.
+pub fn resolve_runtime_state_dir(repo_root: &Path) -> PathBuf {
+    let local = repo_root.join(".lawgiver");
+    if local.is_dir() {
+        return local;
+    }
+    let norm = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    let hash = blake3::hash(norm.as_bytes()).to_hex();
+    let short_hash = &hash.as_str()[..16];
+    default_user_dir().join("state").join(short_hash)
+}
+
 pub fn session_state_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(".lawgiver").join("session-state.json")
+    resolve_runtime_state_dir(repo_root).join("session-state.json")
 }
 
 pub fn shadow_log_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(".lawgiver").join("shadow.jsonl")
+    resolve_runtime_state_dir(repo_root).join("shadow.jsonl")
 }
 
 pub fn shadow_scan_log_path(repo_root: &Path) -> PathBuf {
     repo_root.join(".lawgiver").join("shadow-scan.jsonl")
+}
+
+pub fn default_hook_audit_path() -> PathBuf {
+    default_user_dir().join("hook-audit.jsonl")
+}
+
+pub struct HookAuditEntry<'a> {
+    pub session_id: &'a str,
+    pub repo_root: &'a Path,
+    pub event: &'a str,
+    pub tool: &'a str,
+    pub decision: &'a str,
+    pub approved_by: Option<&'a str>,
+    pub findings: &'a [lawgiver_core::finding::Finding],
+    pub duration_ms: u64,
+}
+
+/// Appends one compact JSONL audit record when `[hooks] audit_log = true` is enabled
+/// in user config. Stores decision metadata and law IDs only; omits raw finding symbols
+/// and tool arguments so sensitive values are never written to disk.
+pub fn append_hook_audit_entry(
+    custom_path: Option<&str>,
+    entry: &HookAuditEntry<'_>,
+) -> Result<(), String> {
+    let path = match custom_path {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("~/")
+                .or_else(|| trimmed.strip_prefix("~\\"))
+            {
+                default_user_dir()
+                    .parent()
+                    .map(|home| home.join(rest))
+                    .unwrap_or_else(|| PathBuf::from(trimmed))
+            } else {
+                PathBuf::from(trimmed)
+            }
+        }
+        _ => default_hook_audit_path(),
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+    }
+    let finding_summaries: Vec<serde_json::Value> = entry
+        .findings
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "lawId": f.law_id,
+                "severity": f.severity,
+            })
+        })
+        .collect();
+    let line = serde_json::json!({
+        "atUnix": now_unix(),
+        "sessionId": entry.session_id,
+        "repo": entry.repo_root.to_string_lossy().replace('\\', "/"),
+        "event": entry.event,
+        "tool": entry.tool,
+        "decision": entry.decision,
+        "approvedBy": entry.approved_by,
+        "durationMs": entry.duration_ms,
+        "findings": finding_summaries,
+    });
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+    use std::io::Write;
+    writeln!(file, "{}", line).map_err(|e| format!("failed to write `{}`: {e}", path.display()))
 }
 
 pub fn load_session_store_checked(repo_root: &Path) -> Result<SessionStore, String> {

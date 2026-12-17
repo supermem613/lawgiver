@@ -89,11 +89,22 @@ type FastHashSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 pub struct EvalCache {
     regex_cache: HashMap<String, CompiledRegex>,
     ancestor_cache: HashMap<(String, String), bool>,
+    ancestor_root: Option<PathBuf>,
 }
 
 impl EvalCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a cache whose `ancestor_has` probes never ascend above `root`.
+    /// Used by `lawgiver test` marker fixtures so host filesystem markers outside the
+    /// synthetic test directory cannot pollute hermetic tests.
+    pub fn with_ancestor_root(root: PathBuf) -> Self {
+        Self {
+            ancestor_root: Some(root),
+            ..Self::default()
+        }
     }
 }
 
@@ -2288,6 +2299,7 @@ impl InlineFilterStep {
                         StringPredOp::AncestorHas => check_ancestor_has(
                             haystack,
                             interner.resolve(*needle_id),
+                            cache.ancestor_root.as_deref(),
                             &mut cache.ancestor_cache,
                         ),
                     }
@@ -3055,9 +3067,12 @@ fn eval_simple_filter(
                     }
                 }
                 StringPredOp::GlobMatch => glob_matches(haystack, needle),
-                StringPredOp::AncestorHas => {
-                    check_ancestor_has(haystack, needle, &mut cache.ancestor_cache)
-                }
+                StringPredOp::AncestorHas => check_ancestor_has(
+                    haystack,
+                    needle,
+                    cache.ancestor_root.as_deref(),
+                    &mut cache.ancestor_cache,
+                ),
             };
             Ok(if *negated { !matched } else { matched })
         }
@@ -3214,6 +3229,7 @@ fn match_char_class(ch: Option<char>, p: &[char], start: usize) -> Option<(bool,
 fn check_ancestor_has(
     start_path: &str,
     rel_marker: &str,
+    ancestor_root: Option<&Path>,
     cache: &mut HashMap<(String, String), bool>,
 ) -> bool {
     if start_path.is_empty() || rel_marker.is_empty() {
@@ -3250,9 +3266,19 @@ fn check_ancestor_has(
     let mut found = false;
     let mut current: &Path = candidate.as_path();
     loop {
+        if let Some(bound) = ancestor_root {
+            if !current.starts_with(bound) {
+                break;
+            }
+        }
         if current.join(marker_path).exists() {
             found = true;
             break;
+        }
+        if let Some(bound) = ancestor_root {
+            if current == bound {
+                break;
+            }
         }
         match current.parent() {
             Some(parent) if parent != current => current = parent,

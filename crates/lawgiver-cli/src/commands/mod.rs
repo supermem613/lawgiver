@@ -120,19 +120,49 @@ pub fn build_registry(
     Ok((registry, skipped_untrusted))
 }
 
+/// Interpolates `{symbol}`, `{file}`, and `{law_id}` placeholders in `@message`, `@fix`,
+/// and `@context` templates so findings and hook guidance can report exact matched tokens.
+pub fn interpolate_finding_template(
+    template: &str,
+    law_id: &str,
+    file: &str,
+    symbol: &str,
+) -> String {
+    if !template.contains('{') {
+        return template.to_owned();
+    }
+    template
+        .replace("{symbol}", symbol)
+        .replace("{file}", file)
+        .replace("{law_id}", law_id)
+}
+
 pub fn raw_to_finding(loaded: &LoadedLaw, raw: RawViolation) -> Finding {
+    let law_id = loaded.program.id.clone();
+    let raw_msg = raw
+        .custom_message
+        .unwrap_or_else(|| loaded.program.message.clone());
+    let message = interpolate_finding_template(&raw_msg, &law_id, &raw.file, &raw.symbol);
+    let fix = loaded
+        .program
+        .fix
+        .as_deref()
+        .map(|s| interpolate_finding_template(s, &law_id, &raw.file, &raw.symbol));
+    let context = loaded
+        .program
+        .context
+        .as_deref()
+        .map(|s| interpolate_finding_template(s, &law_id, &raw.file, &raw.symbol));
     Finding {
-        law_id: loaded.program.id.clone(),
+        law_id,
         severity: loaded.program.severity,
         file: raw.file,
         line: raw.line,
         column: raw.column,
         symbol: raw.symbol,
-        message: raw
-            .custom_message
-            .unwrap_or_else(|| loaded.program.message.clone()),
-        fix: loaded.program.fix.clone(),
-        context: loaded.program.context.clone(),
+        message,
+        fix,
+        context,
         decision: loaded.program.decision,
         layer: loaded.layer,
     }

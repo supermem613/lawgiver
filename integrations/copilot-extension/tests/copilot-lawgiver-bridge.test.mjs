@@ -203,3 +203,144 @@ test("closes child after idle timeout and reloads updated laws on next call", as
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("preserves warn additionalContext and hot-reloads laws while stream stays warm", async () => {
+  const binary = resolveLawgiverBinary();
+  const { root, plainDir } = createFixtureWorkspace();
+  const bridge = createLawgiverBridge({
+    binary,
+    cwd: root,
+    extraArgs: ["-U"],
+    idleTimeoutMs: 30_000,
+  });
+
+  try {
+    fs.writeFileSync(
+      path.join(root, ".lawgiver", "laws", "warn.dl"),
+      [
+        "@law hooks/warn-echo",
+        "@severity warning",
+        "@decision warn",
+        '@message "Consider avoiding echo warn-me."',
+        '@context "Use structured output instead."',
+        "@lang hook",
+        'violation("<hook>", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, "warn-me").',
+        "",
+      ].join("\n"),
+    );
+
+    const warned = await bridge.preToolUse({
+      toolName: "powershell",
+      workingDirectory: plainDir,
+      toolArgs: { command: "echo warn-me" },
+    });
+    assert.equal(warned?.permissionDecision, "allow");
+    assert.match(warned?.additionalContext ?? "", /hooks\/warn-echo/);
+    assert.match(warned?.additionalContext ?? "", /Use structured output instead/);
+    assert.equal(bridge.isRunning(), true);
+
+    // Hot-reload while stream is still warm: add a new deny law without closing the child.
+    fs.writeFileSync(
+      path.join(root, ".lawgiver", "laws", "hot.dl"),
+      [
+        "@law hooks/hot-deny",
+        "@severity error",
+        '@message "hot-reload works live."',
+        "@lang hook",
+        'violation("<hook>", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, "hot-trigger").',
+        "",
+      ].join("\n"),
+    );
+
+    const denied = await bridge.preToolUse({
+      toolName: "powershell",
+      workingDirectory: plainDir,
+      toolArgs: { command: "echo hot-trigger" },
+    });
+    assert.equal(denied?.permissionDecision, "deny");
+    assert.match(denied?.permissionDecisionReason ?? "", /hooks\/hot-deny/);
+
+    const post = await bridge.postToolUse({
+      toolName: "powershell",
+      workingDirectory: plainDir,
+      toolArgs: { command: "cargo test" },
+    });
+    assert.equal(post, undefined);
+  } finally {
+    await bridge.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("retires timed-out child so a late reply cannot shift subsequent FIFO responses", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lawgiver-ext-timeout-"));
+  const stateFile = path.join(root, "runs.txt");
+  const mockServer = path.join(root, "mock-lawgiver.mjs");
+  fs.writeFileSync(
+    mockServer,
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const stateFile = ${JSON.stringify(stateFile)};
+const runIdx = fs.existsSync(stateFile) ? fs.readFileSync(stateFile, "utf8").trim().split("\\n").filter(Boolean).length : 0;
+fs.appendFileSync(stateFile, "run\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.toolArgs?.command === "ready") {
+    process.stdout.write(JSON.stringify({ permissionDecision: "allow" }) + "\\n");
+    return;
+  }
+  if (runIdx === 0) {
+    // Delay well past bridge timeout, then emit a late allow reply.
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ permissionDecision: "allow" }) + "\\n");
+    }, 5000);
+  } else {
+    const decision = req.toolArgs?.command === "must-deny"
+      ? { permissionDecision: "deny", permissionDecisionReason: "fresh-child-deny" }
+      : { permissionDecision: "allow" };
+    process.stdout.write(JSON.stringify(decision) + "\\n");
+  }
+});
+`,
+  );
+
+  const bridge = createLawgiverBridge({
+    binary: process.execPath,
+    spawnArgs: [mockServer],
+    cwd: root,
+    timeoutMs: 800,
+    idleTimeoutMs: 30_000,
+  });
+
+  try {
+    // Synchronize on child startup so process spawn time is excluded from the timeout probe.
+    const warmup = await bridge.preToolUse({
+      toolName: "powershell",
+      toolArgs: { command: "ready" },
+    });
+    assert.equal(warmup, undefined);
+    assert.equal(bridge.isRunning(), true);
+
+    // 1. Hung request times out fail-closed and retires the hung child.
+    const timedOut = await bridge.preToolUse({
+      toolName: "powershell",
+      toolArgs: { command: "hang-once" },
+    });
+    assert.equal(timedOut?.permissionDecision, "deny");
+    assert.match(timedOut?.permissionDecisionReason ?? "", /timed out/i);
+    assert.equal(bridge.isRunning(), false);
+
+    // 2. Subsequent request spawns a fresh child and gets its own deny (never the late allow!).
+    const second = await bridge.preToolUse({
+      toolName: "powershell",
+      toolArgs: { command: "must-deny" },
+    });
+    assert.equal(second?.permissionDecision, "deny");
+    assert.equal(second?.permissionDecisionReason, "fresh-child-deny");
+  } finally {
+    await bridge.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

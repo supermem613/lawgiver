@@ -13,7 +13,7 @@ use crate::RunOutcome;
 
 const STARTER_CONFIG: &str = r#"# Lawgiver repository configuration.
 # Active laws live in .lawgiver/laws/*.dl.
-exclude = ["target/**", "node_modules/**", "dist/**", "build/**", ".git/**"]
+exclude = ["target/**", "node_modules/**", "dist/**", "build/**", ".git/**", ".sd/**"]
 "#;
 
 const STARTER_CORE_DL: &str = r#"@schema 1

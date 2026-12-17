@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+Added:
+
+- Configurable `[laws."<id>"]` overrides for `decision`, `message`, `fix`, `context`, and `[laws."<id>".params]` injected as `law_param(LawId, Key, Value)` facts (with tighten-only enforcement for repositories on `@locked true` user laws).
+- Segment-scoped `shell_target_dir(ToolName, SegmentIdx, Dir)` relation tracking `cd`, `pushd`, `Set-Location`, `-C <dir>`, and structured `atrium-run` / `{tool, args, cwd}` invocations into `shell_cmd` and `shell_arg`.
+- Recursive JSON argument flattening for `hook_arg(ToolName, Key, Value)` and bounded (256 KiB) `{ "file": "<path>" }` argument inspection with `shell_opaque("file_arg_truncated")` fail-closed signaling.
+- Multi-finding hook aggregation combining all concurrent `deny`, `ask`, and `warn` findings with `{symbol}`, `{file}`, and `{law_id}` template interpolation.
+- User-home runtime state under `~/.lawgiver/state/<repo-hash>/` so unmanaged repositories never receive `.lawgiver/` files, plus global scoped approvals via `lawgiver approve -g`.
+- Dynamic per-call workspace resolution and stat-validated hot-reload caching in `lawgiver hook -S` stream mode.
+- Global hook installation (`lawgiver hook-install -g` and `-j`) with embedded Copilot CLI SDK extension files and `onPostToolUse` / `onSessionStart` lifecycle wiring.
+- Opt-in JSONL hook audit logging via `[hooks] audit_log = true` in `lawgiver.toml`.
+
+Fixed:
+
+- `copilot-lawgiver-bridge.mjs` now preserves `additionalContext` on `permissionDecision: "allow"` responses (for `@decision warn` and scoped approval notices).
+- `load_workspace_laws` skips loading repo `.lawgiver` when `repo_root` is `$HOME` so user laws are never double-loaded as unlocked repository laws.
+
 ## 0.4.2
 
 Fixed:

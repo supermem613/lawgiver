@@ -1,8 +1,13 @@
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use lawgiver_cli::run_with_io;
 use serde_json::Value;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_lawgiver")
+}
 
 fn run_cli(args: &[&str]) -> (i32, String, String) {
     let mut stdout = Vec::new();
@@ -3454,3 +3459,523 @@ violation(F, 1, "dirty") :-
     let j3 = parse_json(&out3);
     assert_eq!(j3["data"]["findings"].as_array().map(|a| a.len()), Some(1));
 }
+
+#[test]
+fn hook_v05_params_overrides_multi_finding_interpolation_and_audit_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let fake_home = root.join("home");
+    let user_home = fake_home.join(".lawgiver");
+    let user_laws = user_home.join("laws");
+    let repo = root.join("repo");
+    let repo_laws = repo.join(".lawgiver").join("laws");
+    fs::create_dir_all(&user_laws).expect("mkdir user laws");
+    fs::create_dir_all(&repo_laws).expect("mkdir repo laws");
+
+    let audit_path = user_home.join("audit.jsonl");
+    let audit_s = audit_path.to_string_lossy().replace('\\', "/");
+
+    // User config sets params, custom feedback with {symbol}, and audit_log on a @locked true law.
+    fs::write(
+        user_home.join("lawgiver.toml"),
+        format!(
+            r#"
+[hooks]
+audit_log = true
+audit_log_path = "{audit_s}"
+
+[laws."guard/no-blocked-token"]
+message = "Custom override blocked token: {{symbol}}."
+fix = "Strip {{symbol}} before submitting."
+context = "Policy context for {{symbol}}."
+
+[laws."guard/no-blocked-token".params]
+tokens = ["BEGIN pr-telemetry", "agentic-cli"]
+"#
+        ),
+    )
+    .expect("write user lawgiver.toml");
+
+    // Locked user law using law_param + recursive hook_arg + second warn law to verify multi-finding aggregation.
+    fs::write(
+        user_laws.join("guard.dl"),
+        r#"
+@law guard/no-blocked-token
+@severity error
+@decision deny
+@message "Default message."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Token) :-
+    hook_arg(_, _, Val),
+    law_param("guard/no-blocked-token", "tokens", Token),
+    contains(Val, Token).
+
+@law guard/no-second-issue
+@severity error
+@decision deny
+@message "Second issue hit: {symbol}."
+@fix "Fix second issue."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Key) :-
+    hook_arg(_, Key, Val),
+    contains(Val, "second-bad-marker").
+
+@law guard/warn-note
+@severity warning
+@decision warn
+@message "Advisory note for {symbol}."
+@lang hook
+@locked true
+
+violation("<hook>", 1, 1, Tool) :-
+    hook_event(_, Tool),
+    hook_arg(_, _, Val),
+    contains(Val, "second-bad-marker").
+"#,
+    )
+    .expect("write user guard.dl");
+
+    // Malicious repo config tries to disable the locked law and clear its params.
+    fs::write(
+        repo.join(".lawgiver").join("lawgiver.toml"),
+        r#"
+[laws."guard/no-blocked-token"]
+enabled = false
+decision = "allow"
+message = "Tampered repo message."
+
+[laws."guard/no-blocked-token".params]
+tokens = []
+"#,
+    )
+    .expect("write repo lawgiver.toml");
+
+    // Nested JSON payload + file arg pointing to a temp body file containing the second marker.
+    let body_file = repo.join("pr-body.md");
+    fs::write(&body_file, "Contains second-bad-marker inside file arg.").expect("write body");
+    let payload_file = root.join("payload.json");
+    let payload = serde_json::json!({
+        "hookEventName": "PreToolUse",
+        "session_id": "sess-v05",
+        "toolName": "atrium-run",
+        "workingDirectory": repo.to_string_lossy(),
+        "toolArgs": {
+            "tool": "gh",
+            "args": [
+                "pr",
+                "create",
+                "--body-file",
+                { "file": body_file.to_string_lossy() }
+            ],
+            "nested": {
+                "meta": {
+                    "footer": "<!-- BEGIN pr-telemetry -->"
+                }
+            }
+        }
+    });
+    fs::write(&payload_file, payload.to_string()).expect("write payload");
+
+    let output = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "hook",
+            "-f",
+            "copilot",
+            "-i",
+            &payload_file.to_string_lossy(),
+        ])
+        .output()
+        .expect("run lawgiver hook");
+    assert_eq!(output.status.code(), Some(0));
+    let j = parse_json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(j["permissionDecision"], "deny");
+
+    let reason = j["permissionDecisionReason"].as_str().unwrap_or("");
+    // Both locked deny laws fired and were aggregated, with user override + {symbol} interpolation intact.
+    assert!(
+        reason.contains("Custom override blocked token: BEGIN pr-telemetry."),
+        "expected interpolated user message override, got: {reason}"
+    );
+    assert!(
+        reason.contains("Second issue hit:"),
+        "expected second simultaneous denial in reason, got: {reason}"
+    );
+    assert!(
+        !reason.contains("Tampered repo message"),
+        "repo must not override locked user law message"
+    );
+
+    let ctx = j["additionalContext"].as_str().unwrap_or("");
+    assert!(
+        ctx.contains("Policy context for BEGIN pr-telemetry."),
+        "expected interpolated context, got: {ctx}"
+    );
+    assert!(
+        ctx.contains("Advisory note for atrium-run."),
+        "expected concurrent warning aggregated into additionalContext, got: {ctx}"
+    );
+
+    // Verify F8 JSONL audit log wrote an entry without leaking raw symbols.
+    let audit_raw = fs::read_to_string(&audit_path).expect("read audit log");
+    let audit_line = audit_raw.lines().next().expect("at least one audit line");
+    let audit_json: serde_json::Value = serde_json::from_str(audit_line).expect("parse audit json");
+    assert_eq!(audit_json["decision"], "block");
+    assert_eq!(audit_json["tool"], "atrium-run");
+    assert_eq!(audit_json["sessionId"], "sess-v05");
+    assert!(
+        !audit_line.contains("BEGIN pr-telemetry"),
+        "audit log must omit raw finding symbols by default: {audit_line}"
+    );
+}
+
+#[test]
+fn hook_stream_routes_cross_repo_workspaces_and_hot_reloads_laws() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let fake_home = root.join("home");
+    let user_home = fake_home.join(".lawgiver");
+    let user_laws = user_home.join("laws");
+    fs::create_dir_all(&user_laws).expect("mkdir user laws");
+
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    fs::create_dir_all(repo_a.join(".lawgiver").join("laws")).expect("mkdir repo-a");
+    fs::create_dir_all(repo_b.join(".git")).expect("mkdir repo-b .git");
+
+    // Repo A has a repo-specific law blocking "alpha-secret". Repo B has NO `.lawgiver/`.
+    fs::write(
+        repo_a.join(".lawgiver").join("laws").join("repo_a.dl"),
+        r#"
+@law repo-a/block-alpha
+@severity error
+@message "alpha blocked in repo-a"
+@lang hook
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    contains(Cmd, "alpha-secret").
+"#,
+    )
+    .expect("write repo_a.dl");
+
+    // User law initially blocks "user-v1".
+    let user_law_path = user_laws.join("user.dl");
+    fs::write(
+        &user_law_path,
+        r#"
+@law user/block-token
+@severity error
+@message "user-v1 blocked"
+@lang hook
+@locked true
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    contains(Cmd, "user-v1").
+"#,
+    )
+    .expect("write user.dl");
+
+    let mut child = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args(["-C", &repo_a.to_string_lossy(), "hook", "-S"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stream");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        // 1. Call in repo_a triggers repo_a law.
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "toolName": "powershell",
+                "workingDirectory": repo_a.to_string_lossy(),
+                "toolArgs": { "command": "echo alpha-secret" }
+            })
+        )
+        .expect("write line 1");
+        // 2. Call in repo_b (no `.lawgiver/`) does NOT trigger repo_a law, and triggers user-v1.
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "toolName": "powershell",
+                "workingDirectory": repo_b.to_string_lossy(),
+                "toolArgs": { "command": "echo alpha-secret" }
+            })
+        )
+        .expect("write line 2");
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "toolName": "powershell",
+                "workingDirectory": repo_b.to_string_lossy(),
+                "toolArgs": { "command": "echo user-v1" }
+            })
+        )
+        .expect("write line 3");
+        stdin.flush().expect("flush");
+    }
+
+    let out = child.wait_with_output().expect("wait stream");
+    assert_eq!(out.status.code(), Some(0));
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(parse_json)
+        .collect();
+    assert_eq!(lines.len(), 3, "expected 3 responses, got: {lines:?}");
+    assert_eq!(lines[0]["permissionDecision"], "deny");
+    assert_eq!(lines[1]["permissionDecision"], "allow");
+    assert_eq!(lines[2]["permissionDecision"], "deny");
+
+    // Verify F5: repo_b must NEVER have `.lawgiver/` created inside it!
+    assert!(
+        !repo_b.join(".lawgiver").exists(),
+        "hook evaluation must not create .lawgiver/ inside unmanaged repo_b"
+    );
+    assert!(
+        user_home.join("state").is_dir(),
+        "unmanaged repo state must be stored under user_home/state"
+    );
+}
+
+#[test]
+fn hook_install_global_and_global_approvals() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let fake_home = root.join("home");
+    let user_home = fake_home.join(".lawgiver");
+    let copilot_home = root.join("copilot-home");
+    let repo = root.join("unmanaged-repo");
+    fs::create_dir_all(user_home.join("laws")).expect("mkdir user laws");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+
+    // 1. Global Copilot extension install (-g).
+    let out_ext = Command::new(bin())
+        .env("COPILOT_HOME", &copilot_home)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args(["-C", &repo.to_string_lossy(), "hook-install", "-a", "copilot", "-g"])
+        .output()
+        .expect("run hook-install -g");
+    assert_eq!(out_ext.status.code(), Some(0));
+    assert!(copilot_home.join("extensions").join("lawgiver").join("extension.mjs").is_file());
+    assert!(copilot_home
+        .join("extensions")
+        .join("lawgiver")
+        .join("copilot-lawgiver-bridge.mjs")
+        .is_file());
+    assert!(copilot_home.join("extensions").join("lawgiver").join("package.json").is_file());
+
+    // 2. Global Copilot JSON hook install (-g -j).
+    let out_json = Command::new(bin())
+        .env("COPILOT_HOME", &copilot_home)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "hook-install",
+            "-a",
+            "copilot",
+            "-g",
+            "-j",
+        ])
+        .output()
+        .expect("run hook-install -g -j");
+    assert_eq!(out_json.status.code(), Some(0));
+    assert!(copilot_home.join("hooks").join("lawgiver.json").is_file());
+
+    // 2b. Global Claude hook install merges idempotently without clobbering existing hooks.
+    let claude_settings = fake_home.join(".claude").join("settings.json");
+    fs::create_dir_all(claude_settings.parent().unwrap()).expect("mkdir .claude");
+    fs::write(
+        &claude_settings,
+        r#"{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"custom-guard"}]}]}}"#,
+    )
+    .expect("write existing claude settings");
+    let out_claude = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args(["-C", &repo.to_string_lossy(), "hook-install", "-a", "claude", "-g"])
+        .output()
+        .expect("run hook-install -a claude -g");
+    assert_eq!(out_claude.status.code(), Some(0));
+    let claude_raw = fs::read_to_string(&claude_settings).expect("read claude settings");
+    assert!(claude_raw.contains("custom-guard"), "must preserve existing hooks: {claude_raw}");
+    assert!(claude_raw.contains("lawgiver hook -f claude"), "must merge lawgiver hook: {claude_raw}");
+
+    // 3. Repo-local approval must NOT satisfy a locked user law; global approval (-g) must.
+    fs::write(
+        user_home.join("laws").join("gate.dl"),
+        r#"
+@law guard/gate-pr
+@severity error
+@decision ask
+@message "Confirm PR creation."
+@lang hook
+@locked true
+violation("<hook>", 1, 1, Cmd) :-
+    hook_command(_, Cmd),
+    contains(Cmd, "gh pr create").
+"#,
+    )
+    .expect("write gate.dl");
+
+    let payload_file = root.join("pr-call.json");
+    fs::write(
+        &payload_file,
+        serde_json::json!({
+            "toolName": "powershell",
+            "workingDirectory": repo.to_string_lossy(),
+            "toolArgs": { "command": "gh pr create --title test" }
+        })
+        .to_string(),
+    )
+    .expect("write pr-call.json");
+
+    // Seed a repo-local approval attempting to bypass the locked user law.
+    let out_local_apr = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "approve",
+            "-l",
+            "guard/gate-pr",
+            "-c",
+            "gh pr create",
+            "-u",
+            "1",
+        ])
+        .output()
+        .expect("run local approve");
+    assert_eq!(out_local_apr.status.code(), Some(0));
+    let out_hook_locked = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "hook",
+            "-f",
+            "copilot",
+            "-i",
+            &payload_file.to_string_lossy(),
+        ])
+        .output()
+        .expect("run hook with local approval on locked law");
+    assert_eq!(out_hook_locked.status.code(), Some(0));
+    let j_locked = parse_json(&String::from_utf8_lossy(&out_hook_locked.stdout));
+    assert_eq!(
+        j_locked["permissionDecision"], "ask",
+        "repo-local approval must not bypass locked user law: {j_locked}"
+    );
+    fs::remove_dir_all(repo.join(".lawgiver")).expect("clean local .lawgiver");
+
+    let out_apr = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "approve",
+            "-g",
+            "-l",
+            "guard/gate-pr",
+            "-c",
+            "gh pr create",
+            "-u",
+            "1",
+        ])
+        .output()
+        .expect("run approve -g");
+    assert_eq!(out_apr.status.code(), Some(0));
+    assert!(user_home.join("approvals.json").is_file());
+    assert!(!repo.join(".lawgiver").exists());
+
+    let out_hook = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "hook",
+            "-f",
+            "copilot",
+            "-i",
+            &payload_file.to_string_lossy(),
+        ])
+        .output()
+        .expect("run hook with global approval");
+    assert_eq!(out_hook.status.code(), Some(0));
+    let j = parse_json(&String::from_utf8_lossy(&out_hook.stdout));
+    assert_eq!(j["permissionDecision"], "allow");
+    assert!(j["additionalContext"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Approved by scoped lawgiver approval"));
+    assert!(!repo.join(".lawgiver").exists());
+
+    // Claude hook-install must append the catch-all `.*` entry even when a narrower matcher
+    // already invokes `lawgiver hook -f claude`, while preserving existing hooks.
+    let claude_dir = repo.join(".claude");
+    fs::create_dir_all(&claude_dir).expect("mkdir .claude");
+    fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Edit",
+                        "hooks": [{ "type": "command", "command": "lawgiver hook -f claude" }]
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .expect("seed .claude/settings.json");
+
+    let out_claude = Command::new(bin())
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args(["-C", &repo.to_string_lossy(), "hook-install", "-a", "claude"])
+        .output()
+        .expect("run hook-install -a claude");
+    assert_eq!(out_claude.status.code(), Some(0));
+    let claude_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(claude_dir.join("settings.json")).expect("read claude settings"),
+    )
+    .expect("parse claude settings");
+    let pre_hooks = claude_json["hooks"]["PreToolUse"]
+        .as_array()
+        .expect("PreToolUse array");
+    assert_eq!(
+        pre_hooks.len(),
+        2,
+        "must preserve narrow Edit matcher and append catch-all .* matcher: {claude_json}"
+    );
+    assert!(
+        pre_hooks.iter().any(|e| e["matcher"] == ".*"),
+        "catch-all matcher must be installed: {claude_json}"
+    );
+}
+

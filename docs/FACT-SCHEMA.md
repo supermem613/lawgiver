@@ -68,6 +68,7 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `git_changed_file(File, Status)` | `str, str` | `primitive` | `engine` | Changed or untracked file from `<base>...HEAD` (`-r`), working tree `git status`, or `-G` (`A`, `M`, `D`, `R`, `?`) |
 | `git_changed_line(File, Line)` | `str, int` | `primitive` | `engine` | 1-based added or modified line number from `<base>...HEAD` (`-r`) or `git diff -U0 HEAD` |
 | `git_base_data_value(File, KeyPath, Value)` | `str, str, str` | `primitive` | `engine` | Structured data key-value leaf from the git base ref for changed JSON, JSONC, YAML, and TOML files |
+| `law_param(LawId, Key, Value)` | `str, str, str` | `primitive` | `engine` | Configured parameter value from `[laws."<id>".params]` in `lawgiver.toml` (immutable on `@locked true` user laws) |
 
 ## Cross-Language Code Relations
 
@@ -112,7 +113,8 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `shell_cmd(ToolName, SegmentIdx, Binary, Subcommand, Depth)` | `hook` | `str, int, str, str, int` | `primitive` | `hook-copilot` | Parsed shell command segment with normalized binary basename, first subcommand, and nesting depth |
 | `shell_arg(ToolName, SegmentIdx, Index, Value)` | `hook` | `str, int, int, str` | `primitive` | `hook-copilot` | Unquoted argument or normalized short flag belonging to a parsed shell command segment |
 | `shell_io(ToolName, SegmentIdx, Kind, Target)` | `hook` | `str, int, str, str` | `primitive` | `hook-copilot` | Shell pipeline sink or file redirection (`pipe`, `write`, `append`, `read`, `heredoc`) for a command segment |
-| `shell_opaque(ToolName, Reason, Snippet)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Unresolvable or dynamic shell construct (`dynamic_binary`, `eval`, `encoded_shell_pipe`, `unclosed_quote`, `depth_limit`) |
+| `shell_opaque(ToolName, Reason, Snippet)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Unresolvable or dynamic shell construct (`dynamic_binary`, `eval`, `encoded_shell_pipe`, `unclosed_quote`, `depth_limit`, `file_arg_truncated`) |
+| `shell_target_dir(ToolName, SegmentIdx, Dir)` | `hook` | `str, int, str` | `primitive` | `hook-copilot` | Effective resolved working directory for a specific shell command segment (tracking `cd`, `pushd`, `Set-Location`, `-C <dir>`, and tool `cwd`) |
 | `session_edited(SessionId, File)` | `hook` | `str, str` | `primitive` | `hook-copilot` | File path modified during the active agent hook session |
 | `session_test_run(SessionId, Command, Status)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Completed shell command recorded during the active hook session (`ok` or `fail`) |
 

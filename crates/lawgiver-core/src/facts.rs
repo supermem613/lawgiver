@@ -56,6 +56,8 @@ pub const REL_SHELL_CMD: &str = "shell_cmd";
 pub const REL_SHELL_ARG: &str = "shell_arg";
 pub const REL_SHELL_IO: &str = "shell_io";
 pub const REL_SHELL_OPAQUE: &str = "shell_opaque";
+pub const REL_SHELL_TARGET_DIR: &str = "shell_target_dir";
+pub const REL_LAW_PARAM: &str = "law_param";
 pub const REL_SESSION_EDITED: &str = "session_edited";
 pub const REL_SESSION_TEST_RUN: &str = "session_test_run";
 pub const REL_GIT_CHANGED_FILE: &str = "git_changed_file";
@@ -87,6 +89,7 @@ pub const REL_PROCESS_SPAWN: &str = "process_spawn";
 pub const ENGINE_PRODUCER_ID: &str = "engine";
 pub const ENGINE_RELATIONS: &[&str] = &[
     REL_REPO_FILE,
+    REL_LAW_PARAM,
     REL_IMPORT_RESOLVED,
     REL_IMPORT_CYCLE,
     REL_SCC,
@@ -247,6 +250,19 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         language: None,
         columns: &[col("RelPath", ColumnType::Str)],
         description: "Normalized `/` relative path for every live non-ignored file in the workspace",
+    },
+    RelationSpec {
+        name: REL_LAW_PARAM,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("LawId", ColumnType::Str),
+            col("Key", ColumnType::Str),
+            col("Value", ColumnType::Str),
+        ],
+        description: "Configured key/value parameter for a law injected from `[laws.\"<id>\".params]` in `lawgiver.toml`",
     },
     RelationSpec {
         name: REL_IMPORT_RESOLVED,
@@ -981,7 +997,20 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Reason", ColumnType::Str),
             col("Snippet", ColumnType::Str),
         ],
-        description: "Unresolvable or dynamic shell construct (`dynamic_binary`, `eval`, `encoded_shell_pipe`, `unclosed_quote`, `depth_limit`)",
+        description: "Unresolvable or dynamic shell construct (`dynamic_binary`, `eval`, `encoded_shell_pipe`, `unclosed_quote`, `depth_limit`, `file_arg_truncated`)",
+    },
+    RelationSpec {
+        name: REL_SHELL_TARGET_DIR,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("ToolName", ColumnType::Str),
+            col("SegmentIdx", ColumnType::Int),
+            col("Dir", ColumnType::Str),
+        ],
+        description: "Effective target directory for a specific parsed shell or structured-exec command segment",
     },
     RelationSpec {
         name: REL_SESSION_EDITED,

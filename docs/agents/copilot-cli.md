@@ -13,9 +13,9 @@ Lawgiver enforces Datalog hook laws inside GitHub Copilot CLI across two integra
 
 The repository ships a zero-dependency Copilot CLI SDK extension under [`integrations/copilot-extension/`](../../integrations/copilot-extension/):
 
-- `extension.mjs`: Registers `onPreToolUse` and `onPermissionRequest` with `@github/copilot-sdk/extension`.
-- `copilot-lawgiver-bridge.mjs`: Spawns `lawgiver hook -S` lazily on the first tool call, streams NDJSON events over one persistent child process, fails closed if the stream stops or times out, and closes the child after **30 seconds of inactivity** so edited `.dl` laws reload automatically and Windows does not keep `lawgiver.exe` locked between turns.
-- `install.cmd`: Copies the extension into `%USERPROFILE%\.copilot\extensions\lawgiver`.
+- `extension.mjs`: Registers `onPreToolUse`, `onPostToolUse`, `onSessionStart`, and `onPermissionRequest` with `@github/copilot-sdk/extension`.
+- `copilot-lawgiver-bridge.mjs`: Spawns `lawgiver hook -S` lazily on the first tool call, streams NDJSON events over one persistent child process with stat-validated hot reload and per-call workspace routing, preserves `additionalContext` on `@decision warn`, fails closed if the stream stops or times out, and closes the child after **30 seconds of inactivity** so Windows does not keep `lawgiver.exe` locked between turns.
+- Global installation: Run `lawgiver hook-install -a copilot -g` to write the embedded extension directly into `~/.copilot/extensions/lawgiver/` (or pass `-g -j` to install `~/.copilot/hooks/lawgiver.json`).
 
 ### Install steps
 
@@ -28,9 +28,9 @@ The repository ships a zero-dependency Copilot CLI SDK extension under [`integra
    New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
    Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
    ```
-3. Install the Copilot CLI extension:
+3. Install the global Copilot CLI extension:
    ```powershell
-   .\integrations\copilot-extension\install.cmd
+   lawgiver hook-install -a copilot -g
    ```
 4. Reload extensions in Copilot CLI (or start a new session). The extension logs `Lawgiver hook stream active (lawgiver hook -S)`.
 

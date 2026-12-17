@@ -64,7 +64,7 @@ pub fn run<W: std::io::Write>(
             Err(err) => Err(format!("failed to read `{}`: {err}", scan_path.display())),
         }
         .and_then(|_| {
-            let hook_path = cwd.join(".lawgiver").join("shadow.jsonl");
+            let hook_path = crate::session::shadow_log_path(cwd);
             match fs::read_to_string(&hook_path) {
                 Ok(raw) => parse_shadow_ndjson(&hook_path, &raw, "hook")
                     .map(|mut values| records.append(&mut values)),

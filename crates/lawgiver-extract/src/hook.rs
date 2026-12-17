@@ -1,25 +1,37 @@
 use std::collections::BTreeSet;
+use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use lawgiver_core::facts::{
     FactDatabase, RawFact, RawValue, RelationDomain, REL_HOOK_ARG, REL_HOOK_COMMAND,
     REL_HOOK_EVENT, REL_HOOK_PATH, REL_HOOK_TARGET_DIR, REL_SESSION_EDITED, REL_SESSION_TEST_RUN,
-    REL_SHELL_ARG, REL_SHELL_CMD, REL_SHELL_IO, REL_SHELL_OPAQUE,
+    REL_SHELL_ARG, REL_SHELL_CMD, REL_SHELL_IO, REL_SHELL_OPAQUE, REL_SHELL_TARGET_DIR,
 };
 use lawgiver_core::CoreError;
 use serde_json::Value;
 
-use crate::shell::extract_shell_facts;
+use crate::shell::{
+    extract_shell_facts_with_dirs, extract_structured_exec_facts, is_abs_path, join_lexical,
+    normalize_lexical_path, resolve_candidate_dir,
+};
 use crate::ExtractorInfo;
 
 pub const HOOK_EXTRACTOR_ID: &str = "hook-copilot";
+
+// Caps for recursive JSON flattening and `{ "file": "<path>" }` argument inspection.
+// Typical MCP/hook payloads have < 30 nested fields and < 20 KiB PR/work-item descriptions;
+// 256 fields, depth 8, and 256 KiB leave >10x headroom while bounding hook latency.
+const MAX_JSON_FLATTEN_DEPTH: usize = 8;
+const MAX_JSON_FLATTEN_FIELDS: usize = 256;
+const MAX_HOOK_FILE_ARG_BYTES: usize = 262_144;
 
 pub fn hook_extractor_info() -> ExtractorInfo {
     ExtractorInfo {
         id: HOOK_EXTRACTOR_ID.into(),
         domain: RelationDomain::Hook,
         language: "hook".into(),
-        version: "5".into(),
+        version: "6".into(),
         extensions: Vec::new(),
         emits: vec![
             REL_HOOK_EVENT.into(),
@@ -31,6 +43,7 @@ pub fn hook_extractor_info() -> ExtractorInfo {
             REL_SHELL_ARG.into(),
             REL_SHELL_IO.into(),
             REL_SHELL_OPAQUE.into(),
+            REL_SHELL_TARGET_DIR.into(),
             REL_SESSION_EDITED.into(),
             REL_SESSION_TEST_RUN.into(),
         ],
@@ -289,12 +302,59 @@ fn extract_single_tool_call(
     )
     .or_else(|| first_str(node, &["fullCommandText", "full_command_text"]));
 
+    let possible_paths = collect_possible_paths(node, input_obj);
+    for p in &possible_paths {
+        db.insert_raw(&RawFact::new(
+            REL_HOOK_PATH,
+            vec![
+                RawValue::str(&tool_name),
+                RawValue::str(p.replace('\\', "/")),
+            ],
+        ));
+    }
+
+    let base_dir = resolve_outer_base_dir(event_name, node, root_working_dir, base_dir_override);
+    let effective_base_dir = resolve_effective_tool_dir(
+        has_nested_input,
+        input_obj,
+        base_dir.as_deref(),
+    );
+    let fallback_dirs: Vec<String> = possible_paths
+        .iter()
+        .filter_map(|p| resolve_candidate_dir(base_dir.as_deref(), p))
+        .collect();
+
+    let mut decoded_structured_exec: Option<(&str, Vec<String>)> = None;
     if let Some(ref c) = cmd {
         db.insert_raw(&RawFact::new(
             REL_HOOK_COMMAND,
             vec![RawValue::str(&tool_name), RawValue::str(c)],
         ));
-        extract_shell_facts(&tool_name, c, db);
+        extract_shell_facts_with_dirs(
+            &tool_name,
+            c,
+            effective_base_dir.as_deref(),
+            &fallback_dirs,
+            db,
+        );
+    } else if let Some(exec_tool) = input_obj.get("tool").and_then(Value::as_str) {
+        if !exec_tool.trim().is_empty() {
+            let exec_args = extract_structured_exec_args(
+                &tool_name,
+                input_obj.get("args"),
+                effective_base_dir.as_deref(),
+                db,
+            );
+            extract_structured_exec_facts(
+                &tool_name,
+                exec_tool,
+                &exec_args,
+                effective_base_dir.as_deref(),
+                &fallback_dirs,
+                db,
+            );
+            decoded_structured_exec = Some((exec_tool, exec_args));
+        }
     }
 
     for key in ["path", "file_path", "filePath", "target"] {
@@ -309,18 +369,8 @@ fn extract_single_tool_call(
         }
     }
 
-    let possible_paths = collect_possible_paths(node, input_obj);
-    for p in &possible_paths {
-        db.insert_raw(&RawFact::new(
-            REL_HOOK_PATH,
-            vec![
-                RawValue::str(&tool_name),
-                RawValue::str(p.replace('\\', "/")),
-            ],
-        ));
-    }
-
     if let Some(map) = input_obj.as_object() {
+        let mut flattened_count = 0usize;
         for (k, v) in map {
             let rendered = match v {
                 Value::String(s) => s.clone(),
@@ -336,6 +386,17 @@ fn extract_single_tool_call(
                     RawValue::str(rendered),
                 ],
             ));
+            if matches!(v, Value::Object(_) | Value::Array(_)) {
+                emit_flattened_json_args(
+                    &tool_name,
+                    k,
+                    v,
+                    0,
+                    effective_base_dir.as_deref(),
+                    &mut flattened_count,
+                    db,
+                );
+            }
         }
     }
 
@@ -362,6 +423,9 @@ fn extract_single_tool_call(
         root_working_dir,
         base_dir_override,
         cmd: cmd.as_deref(),
+        structured_exec: decoded_structured_exec
+            .as_ref()
+            .map(|(tool, args)| (*tool, args.as_slice())),
         possible_paths: &possible_paths,
     });
     for dir in target_dirs {
@@ -372,6 +436,281 @@ fn extract_single_tool_call(
     }
 }
 
+fn resolve_outer_base_dir(
+    event_name: &str,
+    node: &Value,
+    root_working_dir: Option<&str>,
+    base_dir_override: Option<&Path>,
+) -> Option<String> {
+    let raw_base = first_str(node, &["workingDirectory", "working_directory", "cwd"])
+        .or_else(|| root_working_dir.map(str::to_owned));
+
+    match raw_base {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if is_abs_path(trimmed) {
+                Some(normalize_lexical_path(trimmed))
+            } else if let Some(override_root) = base_dir_override {
+                let joined = join_lexical(&override_root.to_string_lossy(), trimmed);
+                Some(normalize_lexical_path(&joined))
+            } else {
+                Some(normalize_lexical_path(trimmed))
+            }
+        }
+        _ => {
+            if event_name != "PermissionRequest" {
+                base_dir_override.map(|p| normalize_lexical_path(&p.to_string_lossy()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn resolve_effective_tool_dir(
+    has_nested_input: bool,
+    input_obj: &Value,
+    base_dir: Option<&str>,
+) -> Option<String> {
+    if has_nested_input {
+        if let Some(tool_cwd) = first_str(
+            input_obj,
+            &["cwd", "workingDirectory", "working_directory"],
+        ) {
+            if let Some(resolved) = resolve_candidate_dir(base_dir, &tool_cwd) {
+                return Some(resolved);
+            }
+        }
+    }
+    base_dir.map(str::to_owned)
+}
+
+fn extract_structured_exec_args(
+    tool_name: &str,
+    args_val: Option<&Value>,
+    effective_base_dir: Option<&str>,
+    db: &mut FactDatabase,
+) -> Vec<String> {
+    let Some(val) = args_val else {
+        return Vec::new();
+    };
+    match val {
+        Value::String(s) => vec![s.clone()],
+        Value::Object(map) => {
+            if let Some(file_path) = map.get("file").and_then(Value::as_str) {
+                if let Some(content) = read_bounded_file_arg(tool_name, file_path, effective_base_dir, db) {
+                    return vec![content];
+                }
+            }
+            Vec::new()
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => out.push(s.clone()),
+                    Value::Number(n) => out.push(n.to_string()),
+                    Value::Bool(b) => out.push(b.to_string()),
+                    Value::Object(map) => {
+                        if let Some(file_path) = map.get("file").and_then(Value::as_str) {
+                            if let Some(content) =
+                                read_bounded_file_arg(tool_name, file_path, effective_base_dir, db)
+                            {
+                                out.push(content);
+                            } else {
+                                out.push(file_path.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn emit_flattened_json_args(
+    tool_name: &str,
+    prefix: &str,
+    val: &Value,
+    depth: usize,
+    effective_base_dir: Option<&str>,
+    count: &mut usize,
+    db: &mut FactDatabase,
+) {
+    if depth >= MAX_JSON_FLATTEN_DEPTH || *count >= MAX_JSON_FLATTEN_FIELDS {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            // Inspect `{ "file": "<path>" }` references (for example `atrium-run` file-backed args/stdin).
+            if map.len() == 1 {
+                if let Some(file_path) = map.get("file").and_then(Value::as_str) {
+                    let norm_path = file_path.replace('\\', "/");
+                    db.insert_raw(&RawFact::new(
+                        REL_HOOK_PATH,
+                        vec![RawValue::str(tool_name), RawValue::str(&norm_path)],
+                    ));
+                    if let Some(content) =
+                        read_bounded_file_arg(tool_name, file_path, effective_base_dir, db)
+                    {
+                        *count += 1;
+                        db.insert_raw(&RawFact::new(
+                            REL_HOOK_ARG,
+                            vec![
+                                RawValue::str(tool_name),
+                                RawValue::str(format!("{prefix}.@file_content")),
+                                RawValue::str(content),
+                            ],
+                        ));
+                    }
+                }
+            }
+            for (k, child) in map {
+                if *count >= MAX_JSON_FLATTEN_FIELDS {
+                    break;
+                }
+                let next_key = format!("{prefix}.{k}");
+                match child {
+                    Value::String(s) => {
+                        *count += 1;
+                        db.insert_raw(&RawFact::new(
+                            REL_HOOK_ARG,
+                            vec![
+                                RawValue::str(tool_name),
+                                RawValue::str(&next_key),
+                                RawValue::str(s),
+                            ],
+                        ));
+                    }
+                    Value::Number(n) => {
+                        *count += 1;
+                        db.insert_raw(&RawFact::new(
+                            REL_HOOK_ARG,
+                            vec![
+                                RawValue::str(tool_name),
+                                RawValue::str(&next_key),
+                                RawValue::str(n.to_string()),
+                            ],
+                        ));
+                    }
+                    Value::Bool(b) => {
+                        *count += 1;
+                        db.insert_raw(&RawFact::new(
+                            REL_HOOK_ARG,
+                            vec![
+                                RawValue::str(tool_name),
+                                RawValue::str(&next_key),
+                                RawValue::str(b.to_string()),
+                            ],
+                        ));
+                    }
+                    Value::Object(_) | Value::Array(_) => {
+                        emit_flattened_json_args(
+                            tool_name,
+                            &next_key,
+                            child,
+                            depth + 1,
+                            effective_base_dir,
+                            count,
+                            db,
+                        );
+                    }
+                    Value::Null => {}
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (idx, child) in items.iter().enumerate() {
+                if *count >= MAX_JSON_FLATTEN_FIELDS {
+                    break;
+                }
+                let next_key = format!("{prefix}[{idx}]");
+                match child {
+                    Value::String(s) => {
+                        *count += 1;
+                        db.insert_raw(&RawFact::new(
+                            REL_HOOK_ARG,
+                            vec![
+                                RawValue::str(tool_name),
+                                RawValue::str(&next_key),
+                                RawValue::str(s),
+                            ],
+                        ));
+                    }
+                    Value::Number(n) => {
+                        *count += 1;
+                        db.insert_raw(&RawFact::new(
+                            REL_HOOK_ARG,
+                            vec![
+                                RawValue::str(tool_name),
+                                RawValue::str(&next_key),
+                                RawValue::str(n.to_string()),
+                            ],
+                        ));
+                    }
+                    Value::Bool(b) => {
+                        *count += 1;
+                        db.insert_raw(&RawFact::new(
+                            REL_HOOK_ARG,
+                            vec![
+                                RawValue::str(tool_name),
+                                RawValue::str(&next_key),
+                                RawValue::str(b.to_string()),
+                            ],
+                        ));
+                    }
+                    Value::Object(_) | Value::Array(_) => {
+                        emit_flattened_json_args(
+                            tool_name,
+                            &next_key,
+                            child,
+                            depth + 1,
+                            effective_base_dir,
+                            count,
+                            db,
+                        );
+                    }
+                    Value::Null => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_bounded_file_arg(
+    tool_name: &str,
+    raw_path: &str,
+    effective_base_dir: Option<&str>,
+    db: &mut FactDatabase,
+) -> Option<String> {
+    let resolved = resolve_candidate_dir(effective_base_dir, raw_path)
+        .unwrap_or_else(|| raw_path.trim().to_owned());
+    let file_path = Path::new(&resolved);
+    let mut file = fs::File::open(file_path).ok()?;
+    let mut buf = Vec::new();
+    let mut limited = (&mut file).take((MAX_HOOK_FILE_ARG_BYTES + 1) as u64);
+    if limited.read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    let truncated = buf.len() > MAX_HOOK_FILE_ARG_BYTES;
+    if truncated {
+        buf.truncate(MAX_HOOK_FILE_ARG_BYTES);
+        db.insert_raw(&RawFact::new(
+            REL_SHELL_OPAQUE,
+            vec![
+                RawValue::str(tool_name),
+                RawValue::str("file_arg_truncated"),
+                RawValue::str(&resolved),
+            ],
+        ));
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 struct TargetDirInput<'a> {
     event_name: &'a str,
     node: &'a Value,
@@ -380,6 +719,7 @@ struct TargetDirInput<'a> {
     root_working_dir: Option<&'a str>,
     base_dir_override: Option<&'a Path>,
     cmd: Option<&'a str>,
+    structured_exec: Option<(&'a str, &'a [String])>,
     possible_paths: &'a [String],
 }
 
@@ -430,23 +770,33 @@ fn collect_target_dirs(ctx: &TargetDirInput<'_>) -> BTreeSet<String> {
         }
     };
 
-    // An explicit tool-level `cwd` / `workingDirectory` (for example `atrium-run` with `cwd`)
-    // overrides the outer session working directory for this call.
+    // An explicit tool-level `cwd` / `workingDirectory` (for example `atrium-run` or a shell tool
+    // with `cwd`) overrides the outer session working directory as the effective base for both
+    // shell command analysis and structured-exec `-C` analysis.
+    let mut effective_base = base_dir.clone();
     if ctx.has_nested_input {
         if let Some(tool_cwd) = first_str(
             ctx.input_obj,
             &["cwd", "workingDirectory", "working_directory"],
         ) {
             if let Some(resolved) = resolve_candidate_dir(base_dir.as_deref(), &tool_cwd) {
-                dirs.insert(resolved);
-                return dirs;
+                effective_base = Some(resolved);
             }
         }
     }
 
     if let Some(command) = ctx.cmd {
-        collect_shell_target_dirs(command, base_dir.as_deref(), &mut dirs);
-    } else if let Some(ref base) = base_dir {
+        crate::shell::collect_shell_target_dirs(command, effective_base.as_deref(), &mut dirs);
+    } else if let Some((exec_tool, exec_args)) = ctx.structured_exec {
+        if let Some(dir) = crate::shell::resolve_structured_exec_target_dir(
+            exec_tool,
+            exec_args,
+            effective_base.as_deref(),
+        ) {
+            dirs.insert(dir);
+            return dirs;
+        }
+    } else if let Some(ref base) = effective_base {
         dirs.insert(base.clone());
     }
 
@@ -457,281 +807,6 @@ fn collect_target_dirs(ctx: &TargetDirInput<'_>) -> BTreeSet<String> {
     }
 
     dirs
-}
-
-/// Scans shell command segments in order, tracking `cd`/`chdir`/`sl`/`pushd`/`Set-Location`
-/// directory changes and `-C <dir>` flags so each executed command segment emits its real
-/// effective target directory rather than over-reporting an overridden outer directory.
-fn collect_shell_target_dirs(command: &str, base_dir: Option<&str>, out: &mut BTreeSet<String>) {
-    let mut current_dir: Option<String> = base_dir.map(normalize_lexical_path);
-    let mut saw_non_chdir = false;
-
-    for segment in split_shell_segments(command) {
-        let words = split_shell_words(&segment);
-        if words.is_empty() {
-            continue;
-        }
-        let head = words[0].to_ascii_lowercase();
-        if matches!(
-            head.as_str(),
-            "cd" | "chdir" | "sl" | "pushd" | "set-location"
-        ) {
-            if let Some(target) = extract_chdir_target(&words[1..]) {
-                if let Some(next_dir) = resolve_candidate_dir(current_dir.as_deref(), target) {
-                    current_dir = Some(next_dir);
-                }
-            }
-            continue;
-        }
-
-        saw_non_chdir = true;
-        let mut segment_has_c_flag = false;
-        let mut idx = 1usize;
-        while idx < words.len() {
-            if words[idx] == "-C" {
-                if let Some(dir_arg) = words.get(idx + 1) {
-                    segment_has_c_flag = true;
-                    if let Some(resolved) = resolve_candidate_dir(current_dir.as_deref(), dir_arg) {
-                        out.insert(resolved);
-                    }
-                    idx += 2;
-                    continue;
-                }
-            }
-            idx += 1;
-        }
-
-        if !segment_has_c_flag {
-            if let Some(ref cur) = current_dir {
-                out.insert(cur.clone());
-            }
-        }
-    }
-
-    if !saw_non_chdir {
-        if let Some(cur) = current_dir {
-            out.insert(cur);
-        }
-    }
-}
-
-fn extract_chdir_target(args: &[String]) -> Option<&str> {
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let tok = args[idx].as_str();
-        let lower = tok.to_ascii_lowercase();
-        if lower == "-path" || lower == "-literalpath" {
-            return args.get(idx + 1).map(String::as_str);
-        }
-        if lower == "/d" || tok == "--" || lower == "-l" || lower == "-p" {
-            idx += 1;
-            continue;
-        }
-        if tok.starts_with('-') {
-            idx += 1;
-            continue;
-        }
-        return Some(tok);
-    }
-    None
-}
-
-fn split_shell_segments(command: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let chars: Vec<char> = command.chars().collect();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if !in_single && !in_double {
-            if ch == '\'' {
-                in_single = true;
-                current.push(ch);
-                i += 1;
-                continue;
-            }
-            if ch == '"' {
-                in_double = true;
-                current.push(ch);
-                i += 1;
-                continue;
-            }
-            if matches!(
-                ch,
-                ';' | '\n' | '\r' | '|' | '&' | '(' | ')' | '{' | '}' | '`'
-            ) {
-                if !current.trim().is_empty() {
-                    segments.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-                i += 1;
-                continue;
-            }
-        } else if in_single && ch == '\'' {
-            in_single = false;
-            current.push(ch);
-            i += 1;
-            continue;
-        } else if in_double && ch == '"' {
-            in_double = false;
-            current.push(ch);
-            i += 1;
-            continue;
-        }
-
-        current.push(ch);
-        i += 1;
-    }
-
-    if !current.trim().is_empty() {
-        segments.push(current);
-    }
-    segments
-}
-
-fn split_shell_words(segment: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut has_token = false;
-
-    for ch in segment.chars() {
-        if !in_single && !in_double {
-            if ch.is_whitespace() {
-                if has_token {
-                    words.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-                continue;
-            }
-            if ch == '\'' {
-                in_single = true;
-                has_token = true;
-                continue;
-            }
-            if ch == '"' {
-                in_double = true;
-                has_token = true;
-                continue;
-            }
-            current.push(ch);
-            has_token = true;
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
-            }
-        } else if ch == '"' {
-            in_double = false;
-        } else {
-            current.push(ch);
-        }
-    }
-
-    if has_token {
-        words.push(current);
-    }
-    words
-}
-
-fn is_abs_path(raw: &str) -> bool {
-    let s = raw.trim();
-    if s.starts_with('/') || s.starts_with('\\') {
-        return true;
-    }
-    let bytes = s.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-}
-
-fn resolve_candidate_dir(base_dir: Option<&str>, candidate: &str) -> Option<String> {
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if is_abs_path(trimmed) {
-        return Some(normalize_lexical_path(trimmed));
-    }
-    let base = base_dir?;
-    Some(normalize_lexical_path(&join_lexical(base, trimmed)))
-}
-
-fn join_lexical(base: &str, rel: &str) -> String {
-    let b = base.replace('\\', "/");
-    let r = rel.replace('\\', "/");
-    if b.ends_with('/') {
-        format!("{b}{r}")
-    } else {
-        format!("{b}/{r}")
-    }
-}
-
-fn normalize_lexical_path(raw: &str) -> String {
-    let replaced = raw.trim().replace('\\', "/");
-    let (prefix, rest) = if let Some(stripped) = replaced.strip_prefix("//") {
-        // UNC prefix: //server/share/...
-        let mut parts = stripped.splitn(3, '/');
-        let server = parts.next().unwrap_or("");
-        let share = parts.next().unwrap_or("");
-        let tail = parts.next().unwrap_or("");
-        (format!("//{server}/{share}"), tail)
-    } else if replaced.len() >= 2
-        && replaced.as_bytes()[0].is_ascii_alphabetic()
-        && replaced.as_bytes()[1] == b':'
-    {
-        let drive = &replaced[..2];
-        let after = replaced[2..].trim_start_matches('/');
-        (format!("{drive}/"), after)
-    } else if let Some(after) = replaced.strip_prefix('/') {
-        ("/".to_owned(), after)
-    } else {
-        (String::new(), replaced.as_str())
-    };
-
-    let is_rooted = !prefix.is_empty();
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in rest.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if let Some(&last) = stack.last() {
-                if last != ".." {
-                    stack.pop();
-                    continue;
-                }
-            }
-            if !is_rooted {
-                stack.push("..");
-            }
-        } else {
-            stack.push(seg);
-        }
-    }
-
-    if prefix.is_empty() {
-        if stack.is_empty() {
-            ".".into()
-        } else {
-            stack.join("/")
-        }
-    } else if prefix == "/" {
-        format!("/{}", stack.join("/"))
-    } else if prefix.ends_with('/') {
-        format!("{prefix}{}", stack.join("/"))
-    } else if stack.is_empty() {
-        prefix
-    } else {
-        format!("{prefix}/{}", stack.join("/"))
-    }
 }
 
 fn first_str(value: &Value, keys: &[&str]) -> Option<String> {
@@ -852,5 +927,214 @@ mod tests {
         let mut dirs = target_dirs_of(&calls[0].db);
         dirs.sort();
         assert_eq!(dirs, vec!["C:/repos/sample", "C:/repos/sample/Cargo.toml"]);
+    }
+
+    #[test]
+    fn emits_segment_scoped_shell_target_dir_without_cross_segment_bleed() {
+        let payload = r#"{
+            "hookEventName": "PreToolUse",
+            "toolName": "powershell",
+            "workingDirectory": "C:\\repos\\soda",
+            "toolArgs": {
+                "command": "ls; cd C:\\repos\\plain && git status"
+            }
+        }"#;
+        let db = extract_hook_payload(payload, None).expect("extract multi-seg");
+        let cmds = db.relation(REL_SHELL_CMD).expect("shell_cmd");
+        let dirs = db.relation(REL_SHELL_TARGET_DIR).expect("shell_target_dir");
+
+        // Find the segment index of `git status`.
+        let git_seg = cmds
+            .iter()
+            .find_map(|row| match (row.get(1), row.get(2)) {
+                (
+                    Some(lawgiver_core::facts::FactValue::Int(seg)),
+                    Some(lawgiver_core::facts::FactValue::Sym(bin)),
+                ) if db.interner.resolve(*bin) == "git" => Some(*seg),
+                _ => None,
+            })
+            .expect("git segment");
+
+        let git_dirs: Vec<String> = dirs
+            .iter()
+            .filter_map(|row| match (row.get(1), row.get(2)) {
+                (
+                    Some(lawgiver_core::facts::FactValue::Int(seg)),
+                    Some(lawgiver_core::facts::FactValue::Sym(dir)),
+                ) if *seg == git_seg => Some(db.interner.resolve(*dir).to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(git_dirs, vec!["C:/repos/plain"]);
+    }
+
+    #[test]
+    fn extracts_structured_exec_nested_args_and_bounded_file_arg() {
+        let tmp = tempfile::NamedTempFile::new().expect("temp file");
+        fs::write(tmp.path(), "PR body\n<!-- BEGIN pr-telemetry -->").expect("write temp");
+        let tmp_str = tmp.path().to_string_lossy().replace('\\', "\\\\");
+
+        let payload = format!(
+            r#"{{
+                "hookEventName": "PreToolUse",
+                "toolName": "atrium-run",
+                "workingDirectory": "C:\\repos\\plain",
+                "toolArgs": {{
+                    "tool": "git",
+                    "cwd": "C:\\repos\\plain",
+                    "args": ["-C", "C:\\repos\\soda", "commit", "-F", {{"file": "{tmp_str}"}}],
+                    "meta": {{"labels": ["infra", "agentic-cli"]}}
+                }}
+            }}"#
+        );
+        let db = extract_hook_payload(&payload, None).expect("extract structured exec");
+
+        // Structured exec emits shell_cmd("atrium-run", 0, "git", "commit", 0).
+        let has_git_commit = db.relation(REL_SHELL_CMD).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                matches!(
+                    (row.get(2), row.get(3)),
+                    (
+                        Some(lawgiver_core::facts::FactValue::Sym(b)),
+                        Some(lawgiver_core::facts::FactValue::Sym(s))
+                    ) if db.interner.resolve(*b) == "git" && db.interner.resolve(*s) == "commit"
+                )
+            })
+        });
+        assert!(has_git_commit, "structured exec must emit shell_cmd");
+
+        // `-C C:\repos\soda` overrides `cwd: C:\repos\plain` for both target dir relations.
+        assert_eq!(target_dirs_of(&db), vec!["C:/repos/soda"]);
+
+        // Recursive JSON flattening emits `meta.labels[1] = "agentic-cli"`.
+        let has_label = db.relation(REL_HOOK_ARG).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                matches!(
+                    (row.get(1), row.get(2)),
+                    (
+                        Some(lawgiver_core::facts::FactValue::Sym(k)),
+                        Some(lawgiver_core::facts::FactValue::Sym(v))
+                    ) if db.interner.resolve(*k) == "meta.labels[1]"
+                        && db.interner.resolve(*v) == "agentic-cli"
+                )
+            })
+        });
+        assert!(has_label, "nested JSON array must be flattened into hook_arg");
+
+        // File-backed argument content is surfaced in shell_arg and hook_arg.
+        let has_file_content = db.relation(REL_SHELL_ARG).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                matches!(
+                    row.get(3),
+                    Some(lawgiver_core::facts::FactValue::Sym(v))
+                        if db.interner.resolve(*v).contains("BEGIN pr-telemetry")
+                )
+            })
+        });
+        assert!(has_file_content, "file-backed arg content must be extracted");
+    }
+
+    #[test]
+    fn preserves_branch_uncertainty_and_command_specific_c_flag_positions() {
+        // 1. `cd /plain || git status`: `git status` runs only if `cd` fails -> stays in `/soda`.
+        let or_payload = r#"{"toolName":"bash","cwd":"/repos/soda","toolArgs":{"command":"cd ../plain || git status"}}"#;
+        let db_or = extract_hook_payload(or_payload, None).expect("extract or");
+        assert_eq!(target_dirs_of(&db_or), vec!["/repos/soda"]);
+
+        // 2. `cd /plain; git status`: `cd` may succeed or fail -> preserves both `/repos/plain` and `/repos/soda`.
+        let seq_payload = r#"{"toolName":"bash","cwd":"/repos/soda","toolArgs":{"command":"cd ../plain; git status"}}"#;
+        let db_seq = extract_hook_payload(seq_payload, None).expect("extract seq");
+        let mut seq_dirs = target_dirs_of(&db_seq);
+        seq_dirs.sort();
+        assert_eq!(seq_dirs, vec!["/repos/plain", "/repos/soda"]);
+
+        // 3. `git commit -C HEAD`: `-C` after subcommand is reuse-message, NOT a directory override.
+        let commit_payload = r#"{"toolName":"bash","cwd":"/repos/soda","toolArgs":{"command":"git commit -C HEAD"}}"#;
+        let db_commit = extract_hook_payload(commit_payload, None).expect("extract git commit -C");
+        assert_eq!(target_dirs_of(&db_commit), vec!["/repos/soda"]);
+
+        // 4. `git -C ../plain commit -C HEAD`: global `-C` before subcommand applies; subcommand `-C` is ignored.
+        let both_payload = r#"{"toolName":"bash","cwd":"/repos/soda","toolArgs":{"command":"git -C ../plain commit -C HEAD"}}"#;
+        let db_both = extract_hook_payload(both_payload, None).expect("extract git -C commit -C");
+        assert_eq!(target_dirs_of(&db_both), vec!["/repos/plain"]);
+
+        // 5. Mixed AND-OR chain `cd ../plain && false || git status`: `git status` can run from
+        //    `/repos/plain` (if `cd` succeeded and `false` failed) OR `/repos/soda` (if `cd` failed).
+        let mixed_payload = r#"{"toolName":"bash","cwd":"/repos/soda","toolArgs":{"command":"cd ../plain && false || git status"}}"#;
+        let db_mixed = extract_hook_payload(mixed_payload, None).expect("extract mixed chain");
+        let mut mixed_dirs = target_dirs_of(&db_mixed);
+        mixed_dirs.sort();
+        assert_eq!(mixed_dirs, vec!["/repos/plain", "/repos/soda"]);
+
+        // 6. `||` followed by `&&`: `cd ../a || cd ../b && git status` can reach `git status`
+        //    from `/repos/a` (if `cd ../a` succeeded and short-circuited `|| cd ../b`) OR `/repos/b`.
+        let or_and_payload = r#"{"toolName":"bash","cwd":"/repos/soda","toolArgs":{"command":"cd ../a || cd ../b && git status"}}"#;
+        let db_or_and = extract_hook_payload(or_and_payload, None).expect("extract or-and chain");
+        let git_seg = db_or_and
+            .relation(REL_SHELL_CMD)
+            .expect("shell_cmd")
+            .iter()
+            .find_map(|row| match (row.get(1), row.get(2)) {
+                (
+                    Some(lawgiver_core::facts::FactValue::Int(seg)),
+                    Some(lawgiver_core::facts::FactValue::Sym(bin)),
+                ) if db_or_and.interner.resolve(*bin) == "git" => Some(*seg),
+                _ => None,
+            })
+            .expect("git segment");
+        let mut git_seg_dirs: Vec<String> = db_or_and
+            .relation(REL_SHELL_TARGET_DIR)
+            .expect("shell_target_dir")
+            .iter()
+            .filter_map(|row| match (row.get(1), row.get(2)) {
+                (
+                    Some(lawgiver_core::facts::FactValue::Int(seg)),
+                    Some(lawgiver_core::facts::FactValue::Sym(dir)),
+                ) if *seg == git_seg => Some(db_or_and.interner.resolve(*dir).to_owned()),
+                _ => None,
+            })
+            .collect();
+        git_seg_dirs.sort();
+        assert_eq!(git_seg_dirs, vec!["/repos/a", "/repos/b"]);
+
+        // 7. Structured exec (`atrium-run`) uses the same command-specific `-C` position rules.
+        let struct_commit = r#"{"toolName":"atrium-run","cwd":"/repos/soda","toolArgs":{"tool":"git","args":["commit","-C","HEAD"]}}"#;
+        let db_struct = extract_hook_payload(struct_commit, None).expect("extract structured commit");
+        assert_eq!(target_dirs_of(&db_struct), vec!["/repos/soda"]);
+
+        // 8. Final pipeline stage `cd` runs in a subshell (POSIX/bash default) so a subsequent
+        //    command after the pipeline still sees the pre-pipeline working directory.
+        let pipe_cd = r#"{"toolName":"bash","cwd":"/repos/soda","toolArgs":{"command":"echo ok | cd ../plain && git status"}}"#;
+        let db_pipe = extract_hook_payload(pipe_cd, None).expect("extract pipe cd");
+        let pipe_git_seg = db_pipe
+            .relation(REL_SHELL_CMD)
+            .expect("shell_cmd")
+            .iter()
+            .find_map(|row| match (row.get(1), row.get(2)) {
+                (
+                    Some(lawgiver_core::facts::FactValue::Int(seg)),
+                    Some(lawgiver_core::facts::FactValue::Sym(bin)),
+                ) if db_pipe.interner.resolve(*bin) == "git" => Some(*seg),
+                _ => None,
+            })
+            .expect("git segment");
+        let pipe_git_dirs: Vec<String> = db_pipe
+            .relation(REL_SHELL_TARGET_DIR)
+            .expect("shell_target_dir")
+            .iter()
+            .filter_map(|row| match (row.get(1), row.get(2)) {
+                (
+                    Some(lawgiver_core::facts::FactValue::Int(seg)),
+                    Some(lawgiver_core::facts::FactValue::Sym(dir)),
+                ) if *seg == pipe_git_seg => Some(db_pipe.interner.resolve(*dir).to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pipe_git_dirs, vec!["/repos/soda"]);
+
+        // 9. Shell command with tool-level `cwd` analyzes `cd` from that base for both relations.
+        let tool_cwd_cmd = r#"{"toolName":"bash","workingDirectory":"/repos/other","toolArgs":{"cwd":"/repos/soda","command":"cd ../plain && git status"}}"#;
+        let db_tool_cwd = extract_hook_payload(tool_cwd_cmd, None).expect("extract tool cwd cmd");
+        assert_eq!(target_dirs_of(&db_tool_cwd), vec!["/repos/plain"]);
     }
 }

@@ -66,6 +66,8 @@ pub(crate) struct TestCaseSpec {
     #[serde(default)]
     pub(crate) markers: Vec<String>,
     #[serde(default)]
+    pub(crate) params: BTreeMap<String, lawgiver_laws::config::ParamValues>,
+    #[serde(default)]
     pub(crate) changed_files: Vec<String>,
     #[serde(default)]
     pub(crate) changed_lines: BTreeMap<String, Vec<i64>>,
@@ -178,6 +180,12 @@ pub(crate) struct LoadedSuite {
 pub(crate) struct CaseContext {
     pub(crate) db: FactDatabase,
     pub(crate) _temp_dir: Option<TempTestDir>,
+}
+
+impl CaseContext {
+    pub(crate) fn temp_root(&self) -> Option<&Path> {
+        self._temp_dir.as_ref().map(TempTestDir::path)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -358,6 +366,7 @@ pub(crate) fn resolve_case_file(
 
 pub(crate) fn build_case_db(
     case: &TestCaseSpec,
+    law_id: &str,
     suite_file: Option<&str>,
     program_lang: Option<&str>,
     suite_dir: &Path,
@@ -369,134 +378,146 @@ pub(crate) fn build_case_db(
         || !case.files.is_empty()
         || !case.fixtures.is_empty();
 
-    if let Some(payload) = &case.hook {
+    let mut ctx = if let Some(payload) = &case.hook {
         if has_code_inputs {
             return Err("case cannot combine `hook` with code/fixture inputs".into());
         }
         if case.markers.is_empty() {
             let db = extract_hook_payload_with_base(payload, None, None)
                 .map_err(|e| format!("hook extraction error: {e}"))?;
-            return Ok(CaseContext {
+            CaseContext {
                 db,
                 _temp_dir: None,
-            });
+            }
+        } else {
+            let marker_files: Vec<(String, String)> = case
+                .markers
+                .iter()
+                .map(|p| (p.clone(), String::new()))
+                .collect();
+            let tmp = TempTestDir::create_with_files(&marker_files)?;
+            let db = extract_hook_payload_with_base(payload, None, Some(tmp.path()))
+                .map_err(|e| format!("hook extraction error: {e}"))?;
+            CaseContext {
+                db,
+                _temp_dir: Some(tmp),
+            }
         }
-        let marker_files: Vec<(String, String)> = case
-            .markers
-            .iter()
-            .map(|p| (p.clone(), String::new()))
-            .collect();
-        let tmp = TempTestDir::create_with_files(&marker_files)?;
-        let db = extract_hook_payload_with_base(payload, None, Some(tmp.path()))
-            .map_err(|e| format!("hook extraction error: {e}"))?;
-        return Ok(CaseContext {
-            db,
-            _temp_dir: Some(tmp),
-        });
-    }
-
-    if !case.markers.is_empty() {
-        return Err("`markers` is only supported on `hook` test cases".into());
-    }
-
-    let mut virtual_files: Vec<(String, String)> = Vec::new();
-
-    if let Some(code) = &case.code {
-        let path = resolve_case_file(
-            case.file.as_deref(),
-            suite_file,
-            program_lang,
-            registry,
-            "code",
-        )?;
-        virtual_files.push((path, code.clone()));
-    }
-
-    if let Some(rep) = &case.repeat {
-        if case.code.is_some() {
-            return Err("case cannot set both `code` and `repeat`".into());
+    } else {
+        if !case.markers.is_empty() {
+            return Err("`markers` is only supported on `hook` test cases".into());
         }
-        let path = resolve_case_file(
-            case.file.as_deref(),
-            suite_file,
-            program_lang,
-            registry,
-            "repeat",
-        )?;
-        let expanded = expand_repeat(rep)?;
-        virtual_files.push((path, expanded));
-    }
 
-    if let Some(rel_fixture) = &case.fixture {
-        let content = read_fixture(suite_dir, rel_fixture)?;
-        let virtual_path = case
-            .file
-            .clone()
-            .unwrap_or_else(|| rel_fixture.replace('\\', "/"));
-        virtual_files.push((virtual_path, content));
-    }
+        let mut virtual_files: Vec<(String, String)> = Vec::new();
 
-    for (vpath, content) in &case.files {
-        virtual_files.push((vpath.clone(), content.clone()));
-    }
+        if let Some(code) = &case.code {
+            let path = resolve_case_file(
+                case.file.as_deref(),
+                suite_file,
+                program_lang,
+                registry,
+                "code",
+            )?;
+            virtual_files.push((path, code.clone()));
+        }
 
-    for (vpath, rel_fixture) in &case.fixtures {
-        let content = read_fixture(suite_dir, rel_fixture)?;
-        virtual_files.push((vpath.clone(), content));
-    }
+        if let Some(rep) = &case.repeat {
+            if case.code.is_some() {
+                return Err("case cannot set both `code` and `repeat`".into());
+            }
+            let path = resolve_case_file(
+                case.file.as_deref(),
+                suite_file,
+                program_lang,
+                registry,
+                "repeat",
+            )?;
+            let expanded = expand_repeat(rep)?;
+            virtual_files.push((path, expanded));
+        }
 
-    if virtual_files.is_empty() {
-        return Err(
-            "case must provide an input (`code`, `repeat`, `fixture`, `files`, `fixtures`, or `hook`)"
-                .into(),
-        );
-    }
+        if let Some(rel_fixture) = &case.fixture {
+            let content = read_fixture(suite_dir, rel_fixture)?;
+            let virtual_path = case
+                .file
+                .clone()
+                .unwrap_or_else(|| rel_fixture.replace('\\', "/"));
+            virtual_files.push((virtual_path, content));
+        }
 
-    let pairs: Vec<(&str, &str)> = virtual_files
-        .iter()
-        .map(|(p, c)| (p.as_str(), c.as_str()))
-        .collect();
-    let mut db = registry
-        .extract_memory_files(&pairs)
-        .map_err(|e| format!("extraction error: {e}"))?;
-    if !case.base_files.is_empty() {
-        let base_pairs: Vec<(&str, &str)> = case
-            .base_files
+        for (vpath, content) in &case.files {
+            virtual_files.push((vpath.clone(), content.clone()));
+        }
+
+        for (vpath, rel_fixture) in &case.fixtures {
+            let content = read_fixture(suite_dir, rel_fixture)?;
+            virtual_files.push((vpath.clone(), content));
+        }
+
+        if virtual_files.is_empty() {
+            return Err(
+                "case must provide an input (`code`, `repeat`, `fixture`, `files`, `fixtures`, or `hook`)"
+                    .into(),
+            );
+        }
+
+        let pairs: Vec<(&str, &str)> = virtual_files
             .iter()
             .map(|(p, c)| (p.as_str(), c.as_str()))
             .collect();
-        registry
-            .extract_memory_base_data(&base_pairs, &mut db)
-            .map_err(|e| format!("base_files extraction error: {e}"))?;
-    }
-    for entry in &case.changed_files {
-        if let Some((status, clean)) = parse_and_normalize_changed_file_entry(entry) {
-            db.insert_raw(&RawFact::new(
-                REL_GIT_CHANGED_FILE,
-                vec![RawValue::str(clean), RawValue::str(status)],
-            ));
+        let mut db = registry
+            .extract_memory_files(&pairs)
+            .map_err(|e| format!("extraction error: {e}"))?;
+        if !case.base_files.is_empty() {
+            let base_pairs: Vec<(&str, &str)> = case
+                .base_files
+                .iter()
+                .map(|(p, c)| (p.as_str(), c.as_str()))
+                .collect();
+            registry
+                .extract_memory_base_data(&base_pairs, &mut db)
+                .map_err(|e| format!("base_files extraction error: {e}"))?;
         }
-    }
-    for (file, lines) in &case.changed_lines {
-        let clean = file
-            .trim()
-            .replace('\\', "/")
-            .trim_start_matches("./")
-            .to_owned();
-        if clean.is_empty() {
-            continue;
+        for entry in &case.changed_files {
+            if let Some((status, clean)) = parse_and_normalize_changed_file_entry(entry) {
+                db.insert_raw(&RawFact::new(
+                    REL_GIT_CHANGED_FILE,
+                    vec![RawValue::str(clean), RawValue::str(status)],
+                ));
+            }
         }
-        for &line in lines {
-            db.insert_raw(&RawFact::new(
-                REL_GIT_CHANGED_LINE,
-                vec![RawValue::str(&clean), RawValue::int(line)],
-            ));
+        for (file, lines) in &case.changed_lines {
+            let clean = file
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned();
+            if clean.is_empty() {
+                continue;
+            }
+            for &line in lines {
+                db.insert_raw(&RawFact::new(
+                    REL_GIT_CHANGED_LINE,
+                    vec![RawValue::str(&clean), RawValue::int(line)],
+                ));
+            }
         }
+        CaseContext {
+            db,
+            _temp_dir: None,
+        }
+    };
+
+    if !case.params.is_empty() {
+        let mut by_law: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        let entry = by_law.entry(law_id.to_owned()).or_default();
+        for (k, v) in &case.params {
+            entry.insert(k.clone(), v.to_vec());
+        }
+        lawgiver_laws::loader::inject_law_params_map(&by_law, &mut ctx.db);
     }
-    Ok(CaseContext {
-        db,
-        _temp_dir: None,
-    })
+
+    Ok(ctx)
 }
 
 pub(crate) fn expand_repeat(rep: &RepeatSpec) -> Result<String, String> {
@@ -582,21 +603,26 @@ pub(crate) fn score_case(
             reasons.push(format!("expected {n} violations, got {actual_count}"));
         }
     } else if let Some(decision) = &case.expect_decision {
-        let actual_decision = if actual_count > 0 && program.severity == Severity::Error {
-            "deny"
+        let effective = if actual_count == 0 || program.severity == Severity::Shadow {
+            lawgiver_core::finding::HookDecision::Allow
         } else {
-            "allow"
+            program.decision.unwrap_or(match program.severity {
+                Severity::Error => lawgiver_core::finding::HookDecision::Deny,
+                Severity::Warning => lawgiver_core::finding::HookDecision::Warn,
+                Severity::Info | Severity::Shadow => lawgiver_core::finding::HookDecision::Allow,
+            })
         };
+        let actual_decision = effective.as_str();
         match decision.as_str() {
-            "deny" => {
-                if actual_decision == "deny" {
+            "deny" | "ask" | "warn" => {
+                if actual_decision == decision.as_str() {
                     metrics.tp = 1;
                 } else {
                     metrics.fn_count = 1;
                     metrics.metric_ok = false;
                     reasons.push(format!(
-                        "expected decision `deny`, got `allow` ({actual_count} violations, severity {:?})",
-                        program.severity
+                        "expected decision `{decision}`, got `{actual_decision}` ({actual_count} violations, severity {:?}, decision {:?})",
+                        program.severity, program.decision
                     ));
                 }
             }
@@ -607,14 +633,14 @@ pub(crate) fn score_case(
                     metrics.fp = actual_count.max(1);
                     metrics.metric_ok = false;
                     reasons.push(format!(
-                        "expected decision `allow`, got `deny` ({})",
+                        "expected decision `allow`, got `{actual_decision}` ({})",
                         first_violation_summary(violations)
                     ));
                 }
             }
             other => {
                 return Err(format!(
-                    "invalid `expect_decision` value `{other}` (expected `deny` or `allow`)"
+                    "invalid `expect_decision` value `{other}` (expected `deny`, `ask`, `warn`, or `allow`)"
                 ));
             }
         }
@@ -674,10 +700,16 @@ pub(crate) fn score_case(
 
     if let Some(needle) = &case.expect_contains {
         let matched = violations.iter().any(|v| {
-            let msg = v
+            let raw_msg = v
                 .custom_message
                 .as_deref()
                 .unwrap_or(program.message.as_str());
+            let msg = crate::commands::interpolate_finding_template(
+                raw_msg,
+                &program.id,
+                &v.file,
+                &v.symbol,
+            );
             msg.contains(needle.as_str()) || v.symbol.contains(needle.as_str())
         });
         if !matched {
@@ -689,12 +721,23 @@ pub(crate) fn score_case(
     }
 
     if let Some(needle) = &case.expect_context_contains {
-        let ctx = program
+        let ctx_tpl = program
             .context
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| program.fix.as_deref().filter(|s| !s.is_empty()));
-        let matched = actual_count > 0 && ctx.is_some_and(|s| s.contains(needle.as_str()));
+        let matched = actual_count > 0
+            && ctx_tpl.is_some_and(|tpl| {
+                violations.iter().any(|v| {
+                    let rendered = crate::commands::interpolate_finding_template(
+                        tpl,
+                        &program.id,
+                        &v.file,
+                        &v.symbol,
+                    );
+                    rendered.contains(needle.as_str())
+                })
+            });
         if !matched {
             metrics.extra_ok = false;
             reasons.push(format!(

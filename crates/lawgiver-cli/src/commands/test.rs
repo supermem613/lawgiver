@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lawgiver_datalog::ast::LawProgram;
-use lawgiver_datalog::eval::evaluate_law;
+use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
 use lawgiver_extract::ExtractorRegistry;
 use lawgiver_laws::loader::{load_workspace_laws, LoadOptions};
 
@@ -644,6 +644,7 @@ pub fn run<W: Write>(
 
             let case_ctx = match build_case_db(
                 case,
+                &law_id,
                 suite.spec.file.as_deref(),
                 program.lang.as_deref(),
                 suite_dir,
@@ -696,7 +697,11 @@ pub fn run<W: Write>(
                 }
             };
 
-            let violations = match evaluate_law(program, &case_ctx.db) {
+            let mut eval_cache = match case_ctx.temp_root() {
+                Some(root) => EvalCache::with_ancestor_root(root.to_path_buf()),
+                None => EvalCache::new(),
+            };
+            let violations = match evaluate_law_with_cache(program, &case_ctx.db, &mut eval_cache) {
                 Ok(v) => v,
                 Err(err) => {
                     s_failed += 1;
@@ -784,7 +789,12 @@ pub fn run<W: Write>(
                                 continue;
                             };
 
-                            let mutant_violations = match evaluate_law(&mutant, &case_ctx.db) {
+                            let mut mutant_cache = match case_ctx.temp_root() {
+                                Some(root) => EvalCache::with_ancestor_root(root.to_path_buf()),
+                                None => EvalCache::new(),
+                            };
+                            let mutant_violations =
+                                match evaluate_law_with_cache(&mutant, &case_ctx.db, &mut mutant_cache) {
                                 Ok(v) => v,
                                 Err(err) => {
                                     s_failed += 1;
@@ -1239,6 +1249,7 @@ violation(F, L, C, N) :- call(F, L, C, N), N = "bad".
             fixtures: BTreeMap::new(),
             hook: None,
             markers: Vec::new(),
+            params: BTreeMap::new(),
             changed_files: Vec::new(),
             changed_lines: BTreeMap::new(),
             expect: None,

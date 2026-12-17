@@ -66,6 +66,7 @@ pub struct ApproveOpts {
     pub uses: u32,
     pub list: bool,
     pub revoke: Option<String>,
+    pub global: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +100,8 @@ pub enum HookInstallAgent {
 pub struct HookInstallOpts {
     pub agent: HookInstallAgent,
     pub dry_run: bool,
+    pub global: bool,
+    pub json_hooks: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -968,6 +971,7 @@ fn parse_approve(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
         uses: 1,
         list: false,
         revoke: None,
+        global: false,
     };
 
     let mut i = 0usize;
@@ -980,6 +984,7 @@ fn parse_approve(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
             "-l" => opts.law = Some(take_value(args, &mut i, "-l", Some("approve"))?),
             "-c" => opts.command = Some(take_value(args, &mut i, "-c", Some("approve"))?),
             "-p" => opts.path = Some(take_value(args, &mut i, "-p", Some("approve"))?),
+            "-g" => opts.global = true,
             "-t" => {
                 let raw = take_value(args, &mut i, "-t", Some("approve"))?;
                 opts.ttl_secs = raw.parse::<u64>().map_err(|_| MatrixError {
@@ -1132,6 +1137,8 @@ fn parse_hook_install(
     let mut opts = HookInstallOpts {
         agent: HookInstallAgent::All,
         dry_run: false,
+        global: false,
+        json_hooks: false,
     };
 
     let mut i = 0usize;
@@ -1142,6 +1149,8 @@ fn parse_hook_install(
             "-Z" => global.perf = PerfMode::Verbose,
             "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("hook-install"))?),
             "-n" => opts.dry_run = true,
+            "-g" => opts.global = true,
+            "-j" => opts.json_hooks = true,
             "-a" => {
                 let raw = take_value(args, &mut i, "-a", Some("hook-install"))?;
                 opts.agent = parse_agent_value(&raw, "hook-install")?;

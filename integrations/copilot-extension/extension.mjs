@@ -18,6 +18,8 @@ const session = await joinSession({
   onPermissionRequest: async (request) => bridge.permissionRequest(request),
   hooks: {
     onPreToolUse: async (input) => bridge.preToolUse(input),
+    onPostToolUse: async (input) => bridge.postToolUse(input),
+    onSessionStart: async (input) => bridge.sessionStart(input),
   },
 });
 

@@ -334,12 +334,13 @@ fn insert_programs(
         let ov = overrides.get(&p.id);
         let is_disabled = ov.and_then(|o| o.enabled) == Some(false);
         let severity = ov.and_then(|o| o.severity).unwrap_or(p.severity);
+        let decision = ov.and_then(|o| o.decision).or(p.decision);
         let locked = ov.and_then(|o| o.locked).unwrap_or(p.locked);
         map.insert(
             p.id,
             LawSnapshot {
                 severity,
-                decision: p.decision,
+                decision,
                 locked,
                 disabled: is_disabled,
             },

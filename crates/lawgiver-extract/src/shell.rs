@@ -1,5 +1,6 @@
 use lawgiver_core::facts::{
     FactDatabase, RawFact, RawValue, REL_SHELL_ARG, REL_SHELL_CMD, REL_SHELL_IO, REL_SHELL_OPAQUE,
+    REL_SHELL_TARGET_DIR,
 };
 
 // Bounded worklist caps to guarantee linear-time hook evaluation without stack overflow.
@@ -8,11 +9,114 @@ const MAX_SHELL_DEPTH: i64 = 8;
 const MAX_WORKLIST_ITEMS: usize = 64;
 const MAX_SNIPPET_BYTES: usize = 160;
 
+pub(crate) fn is_abs_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.starts_with('/') || s.starts_with('\\') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+pub(crate) fn resolve_candidate_dir(base_dir: Option<&str>, candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_abs_path(trimmed) {
+        return Some(normalize_lexical_path(trimmed));
+    }
+    let base = base_dir?;
+    Some(normalize_lexical_path(&join_lexical(base, trimmed)))
+}
+
+pub(crate) fn join_lexical(base: &str, rel: &str) -> String {
+    let b = base.replace('\\', "/");
+    let r = rel.replace('\\', "/");
+    if b.ends_with('/') {
+        format!("{b}{r}")
+    } else {
+        format!("{b}/{r}")
+    }
+}
+
+pub(crate) fn normalize_lexical_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let (prefix, rest) = if let Some(stripped) = replaced.strip_prefix("//") {
+        // UNC prefix: //server/share/...
+        let mut parts = stripped.splitn(3, '/');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        let tail = parts.next().unwrap_or("");
+        (format!("//{server}/{share}"), tail)
+    } else if replaced.len() >= 2
+        && replaced.as_bytes()[0].is_ascii_alphabetic()
+        && replaced.as_bytes()[1] == b':'
+    {
+        let drive = &replaced[..2];
+        let after = replaced[2..].trim_start_matches('/');
+        (format!("{drive}/"), after)
+    } else if let Some(after) = replaced.strip_prefix('/') {
+        ("/".to_owned(), after)
+    } else {
+        (String::new(), replaced.as_str())
+    };
+
+    let is_rooted = !prefix.is_empty();
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = stack.last() {
+                if last != ".." {
+                    stack.pop();
+                    continue;
+                }
+            }
+            if !is_rooted {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+
+    if prefix.is_empty() {
+        if stack.is_empty() {
+            ".".into()
+        } else {
+            stack.join("/")
+        }
+    } else if prefix == "/" {
+        format!("/{}", stack.join("/"))
+    } else if prefix.ends_with('/') {
+        format!("{prefix}{}", stack.join("/"))
+    } else if stack.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}/{}", stack.join("/"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SepKind {
+    And,
+    Or,
+    Seq,
+    Pipe,
+    End,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Word(WordToken),
     Pipe,
-    Sep,
+    Sep(SepKind),
     Redirect(RedirKind),
 }
 
@@ -46,27 +150,154 @@ struct Segment {
     words: Vec<WordToken>,
     redirs: Vec<(RedirKind, String)>,
     piped_to_next: bool,
+    in_pipeline: bool,
+    next_sep: SepKind,
 }
 
 struct ShellEmitCtx<'a> {
     tool_name: &'a str,
     next_seg_idx: i64,
-    worklist: Vec<(String, i64)>,
+    worklist: Vec<(String, i64, Vec<String>)>,
+    fallback_dirs: &'a [String],
     db: &'a mut FactDatabase,
 }
 
 /// Pure iterative zero-regex shell lexer & normalizer that emits neutral `shell_cmd`,
-/// `shell_arg`, `shell_io`, and `shell_opaque` facts for a shell command string.
+/// `shell_arg`, `shell_io`, `shell_opaque`, and `shell_target_dir` facts for a shell command string.
 pub fn extract_shell_facts(tool_name: &str, command: &str, db: &mut FactDatabase) {
+    extract_shell_facts_with_dirs(tool_name, command, None, &[], db);
+}
+
+/// Extracts shell facts while tracking segment-scoped effective working directories (`shell_target_dir`).
+pub fn extract_shell_facts_with_dirs(
+    tool_name: &str,
+    command: &str,
+    base_dir: Option<&str>,
+    fallback_dirs: &[String],
+    db: &mut FactDatabase,
+) {
+    let initial_dirs: Vec<String> = base_dir.map(normalize_lexical_path).into_iter().collect();
     let mut ctx = ShellEmitCtx {
         tool_name,
         next_seg_idx: 0,
-        worklist: vec![(command.to_owned(), 0)],
+        worklist: vec![(command.to_owned(), 0, initial_dirs)],
+        fallback_dirs,
         db,
     };
+    drain_shell_worklist(&mut ctx);
+}
+
+/// Collects all possible effective target directories across non-chdir shell segments using the
+/// same full AND-OR branch tracking and command-specific `-C` rules as `shell_target_dir`.
+pub(crate) fn collect_shell_target_dirs(
+    command: &str,
+    base_dir: Option<&str>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    let (tokens, _) = lex_shell(command);
+    let segments = split_segments(tokens);
+    let initial_dirs: Vec<String> = base_dir.map(normalize_lexical_path).into_iter().collect();
+    let mut chain = DirChainState::new(initial_dirs.clone());
+    let mut saw_non_chdir = false;
+
+    for seg in &segments {
+        if seg.words.is_empty() {
+            continue;
+        }
+        let seg_is_chdir = is_chdir_segment(&seg.words);
+        if !seg_is_chdir {
+            saw_non_chdir = true;
+            let seg_dirs = apply_segment_c_flags(&chain.entry_dirs, &seg.words);
+            for d in seg_dirs {
+                out.insert(d);
+            }
+        }
+        chain.advance(&seg.words, seg.next_sep, seg.in_pipeline, &initial_dirs);
+    }
+
+    if !saw_non_chdir {
+        for d in chain.all_reachable() {
+            out.insert(d);
+        }
+    }
+    if chain.overflowed {
+        for d in initial_dirs {
+            out.insert(d);
+        }
+    }
+}
+
+/// Resolves the effective working directory for a structured exec call (`{ tool, args, cwd }`)
+/// using the exact same command-specific `-C` position rules as `shell_target_dir`.
+pub(crate) fn resolve_structured_exec_target_dir(
+    binary_raw: &str,
+    args: &[String],
+    base_dir: Option<&str>,
+) -> Option<String> {
+    let trimmed = binary_raw.trim();
+    if trimmed.is_empty() {
+        return base_dir.map(normalize_lexical_path);
+    }
+    let mut words = Vec::with_capacity(args.len() + 1);
+    words.push(WordToken {
+        value: trimmed.to_owned(),
+        has_unquoted_var: false,
+        subshells: Vec::new(),
+    });
+    for arg in args {
+        words.push(WordToken {
+            value: arg.clone(),
+            has_unquoted_var: false,
+            subshells: Vec::new(),
+        });
+    }
+    resolve_segment_c_flags(base_dir, &words)
+}
+
+/// Extracts `shell_cmd`, `shell_arg`, and `shell_target_dir` facts for structured process-exec tools
+/// such as `atrium-run` (`{ tool, args, cwd }`) without requiring a shell command string.
+pub fn extract_structured_exec_facts(
+    tool_name: &str,
+    binary_raw: &str,
+    args: &[String],
+    base_dir: Option<&str>,
+    fallback_dirs: &[String],
+    db: &mut FactDatabase,
+) {
+    let trimmed = binary_raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut words = Vec::with_capacity(args.len() + 1);
+    words.push(WordToken {
+        value: trimmed.to_owned(),
+        has_unquoted_var: false,
+        subshells: Vec::new(),
+    });
+    for arg in args {
+        words.push(WordToken {
+            value: arg.clone(),
+            has_unquoted_var: false,
+            subshells: Vec::new(),
+        });
+    }
+    let initial_dirs: Vec<String> = base_dir.map(normalize_lexical_path).into_iter().collect();
+    let seg_dirs = apply_segment_c_flags(&initial_dirs, &words);
+    let mut ctx = ShellEmitCtx {
+        tool_name,
+        next_seg_idx: 1,
+        worklist: Vec::new(),
+        fallback_dirs,
+        db,
+    };
+    emit_segment_and_unwrap(&mut ctx, 0, 0, &words, &[], None, &seg_dirs);
+    drain_shell_worklist(&mut ctx);
+}
+
+fn drain_shell_worklist(ctx: &mut ShellEmitCtx<'_>) {
     let mut processed = 0usize;
 
-    while let Some((script, depth)) = ctx.worklist.pop() {
+    while let Some((script, depth, inherited_dirs)) = ctx.worklist.pop() {
         if depth > MAX_SHELL_DEPTH {
             emit_opaque(ctx.db, ctx.tool_name, "depth_limit", &script);
             continue;
@@ -82,24 +313,19 @@ pub fn extract_shell_facts(tool_name: &str, command: &str, db: &mut FactDatabase
             emit_opaque(ctx.db, ctx.tool_name, "unclosed_quote", &script);
         }
 
-        // Queue any command substitutions `$(...)` or `` `...` `` discovered inside words.
-        for tok in &tokens {
-            if let Token::Word(w) = tok {
-                for sub in &w.subshells {
-                    let trimmed = sub.trim();
-                    if !trimmed.is_empty() {
-                        ctx.worklist.push((trimmed.to_owned(), depth + 1));
-                    }
-                }
-            }
-        }
-
         let segments = split_segments(tokens);
         // Precompute normalized leading binary of each segment so pipes know their sink binary.
         let seg_binaries: Vec<Option<String>> = segments
             .iter()
             .map(|seg| leading_binary_of_words(&seg.words))
             .collect();
+
+        let initial_dirs: Vec<String> = inherited_dirs
+            .into_iter()
+            .map(|d| normalize_lexical_path(&d))
+            .collect();
+        let mut chain = DirChainState::new(initial_dirs.clone());
+        let mut emitted_dir_overflow = false;
 
         for (i, seg) in segments.iter().enumerate() {
             if seg.words.is_empty() && seg.redirs.is_empty() {
@@ -108,6 +334,27 @@ pub fn extract_shell_facts(tool_name: &str, command: &str, db: &mut FactDatabase
             let seg_idx = ctx.next_seg_idx;
             ctx.next_seg_idx += 1;
 
+            let mut seg_dirs = apply_segment_c_flags(&chain.entry_dirs, &seg.words);
+            if chain.overflowed {
+                for d in &initial_dirs {
+                    if !seg_dirs.iter().any(|existing| existing == d) {
+                        seg_dirs.push(d.clone());
+                    }
+                }
+            }
+
+            // Queue any command substitutions `$(...)` or `` `...` `` discovered inside words
+            // with this segment's effective directory set.
+            for w in &seg.words {
+                for sub in &w.subshells {
+                    let trimmed = sub.trim();
+                    if !trimmed.is_empty() {
+                        ctx.worklist
+                            .push((trimmed.to_owned(), depth + 1, seg_dirs.clone()));
+                    }
+                }
+            }
+
             let pipe_sink = if seg.piped_to_next {
                 seg_binaries.get(i + 1).and_then(|b| b.clone())
             } else {
@@ -115,13 +362,386 @@ pub fn extract_shell_facts(tool_name: &str, command: &str, db: &mut FactDatabase
             };
 
             emit_segment_and_unwrap(
-                &mut ctx,
+                ctx,
                 seg_idx,
                 depth,
                 &seg.words,
                 &seg.redirs,
                 pipe_sink.as_deref(),
+                &seg_dirs,
             );
+
+            // Advance full AND-OR chain state so mixed `&&`, `||`, `;`, and `|` paths
+            // preserve every reachable working directory across subsequent segments.
+            chain.advance(&seg.words, seg.next_sep, seg.in_pipeline, &initial_dirs);
+            if chain.overflowed && !emitted_dir_overflow {
+                emitted_dir_overflow = true;
+                emit_opaque(ctx.db, ctx.tool_name, "dir_branch_limit", &script);
+            }
+        }
+    }
+}
+
+const MAX_TRACKED_DIRS: usize = 8;
+
+struct DirChainState {
+    /// Directories reachable on entry to the current segment.
+    entry_dirs: Vec<String>,
+    /// Directories from earlier segments in the current AND-OR list that short-circuited
+    /// with exit status 0 (will skip subsequent `||` segments and join at `;`/end).
+    chain_ok: Vec<String>,
+    /// Directories from earlier segments in the current AND-OR list that short-circuited
+    /// with non-zero exit status (will skip subsequent `&&` segments and resume at `||` or `;`).
+    chain_fail: Vec<String>,
+    /// True if any branch set hit `MAX_TRACKED_DIRS`, signaling uncertainty loudly.
+    overflowed: bool,
+}
+
+impl DirChainState {
+    fn new(initial_dirs: Vec<String>) -> Self {
+        Self {
+            entry_dirs: initial_dirs,
+            chain_ok: Vec::new(),
+            chain_fail: Vec::new(),
+            overflowed: false,
+        }
+    }
+
+    fn push_dir(dirs: &mut Vec<String>, dir: String, overflowed: &mut bool) {
+        if dirs.iter().any(|existing| existing == &dir) {
+            return;
+        }
+        if dirs.len() < MAX_TRACKED_DIRS {
+            dirs.push(dir);
+        } else {
+            *overflowed = true;
+        }
+    }
+
+    fn extend_dirs(dirs: &mut Vec<String>, other: &[String], overflowed: &mut bool) {
+        for d in other {
+            Self::push_dir(dirs, d.clone(), overflowed);
+        }
+    }
+
+    fn all_reachable(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut ov = false;
+        Self::extend_dirs(&mut out, &self.entry_dirs, &mut ov);
+        Self::extend_dirs(&mut out, &self.chain_ok, &mut ov);
+        Self::extend_dirs(&mut out, &self.chain_fail, &mut ov);
+        out
+    }
+
+    fn advance(
+        &mut self,
+        words: &[WordToken],
+        next_sep: SepKind,
+        in_pipeline: bool,
+        initial_dirs: &[String],
+    ) {
+        // Compute exit-0 (`seg_ok`) and non-zero (`seg_fail`) directory sets for this segment.
+        // Pipeline stages (including the final stage under default POSIX/bash subshell semantics)
+        // never change the parent shell's working directory.
+        let (seg_ok, seg_fail) = if !in_pipeline && is_chdir_segment(words) {
+            let mut after_success = Vec::new();
+            if self.entry_dirs.is_empty() {
+                if let Some(d) = next_dir_if_chdir(words, None) {
+                    Self::push_dir(&mut after_success, d, &mut self.overflowed);
+                }
+            } else {
+                for base in &self.entry_dirs {
+                    if let Some(d) = next_dir_if_chdir(words, Some(base)) {
+                        Self::push_dir(&mut after_success, d, &mut self.overflowed);
+                    }
+                }
+            }
+            if after_success.is_empty() {
+                // Dynamic/unresolvable target (`cd $VAR` or bare `cd`): keep current dirs conservatively.
+                (self.entry_dirs.clone(), self.entry_dirs.clone())
+            } else {
+                (after_success, self.entry_dirs.clone())
+            }
+        } else {
+            (self.entry_dirs.clone(), self.entry_dirs.clone())
+        };
+
+        match next_sep {
+            // `cmd1 && cmd2`: `cmd2` runs on `seg_ok ∪ chain_ok`; `seg_fail` short-circuits into `chain_fail`.
+            SepKind::And => {
+                Self::extend_dirs(&mut self.chain_fail, &seg_fail, &mut self.overflowed);
+                let mut next_entry = seg_ok;
+                Self::extend_dirs(&mut next_entry, &self.chain_ok, &mut self.overflowed);
+                self.chain_ok.clear();
+                self.entry_dirs = next_entry;
+            }
+            // `cmd1 || cmd2`: `cmd2` runs on `seg_fail ∪ chain_fail`; `seg_ok` short-circuits into `chain_ok`.
+            SepKind::Or => {
+                Self::extend_dirs(&mut self.chain_ok, &seg_ok, &mut self.overflowed);
+                let mut next_entry = seg_fail;
+                Self::extend_dirs(&mut next_entry, &self.chain_fail, &mut self.overflowed);
+                self.chain_fail.clear();
+                self.entry_dirs = next_entry;
+            }
+            // `cmd1 | cmd2`: sibling pipeline stage starts from the same directory set.
+            SepKind::Pipe => {}
+            // `cmd1 ; cmd2` / newline / end: all outcomes of the AND-OR list merge for the next list.
+            SepKind::Seq | SepKind::End => {
+                let mut merged = seg_ok;
+                Self::extend_dirs(&mut merged, &seg_fail, &mut self.overflowed);
+                Self::extend_dirs(&mut merged, &self.chain_ok, &mut self.overflowed);
+                Self::extend_dirs(&mut merged, &self.chain_fail, &mut self.overflowed);
+                self.chain_ok.clear();
+                self.chain_fail.clear();
+                self.entry_dirs = merged;
+            }
+        }
+
+        // Never drop initial dirs silently if the tracked set hit the branch cap.
+        if self.overflowed {
+            for d in initial_dirs {
+                if !self.entry_dirs.iter().any(|existing| existing == d) {
+                    self.entry_dirs.push(d.clone());
+                }
+            }
+        }
+    }
+}
+
+fn push_unique_dir(dirs: &mut Vec<String>, dir: String) {
+    if dirs.len() < MAX_TRACKED_DIRS && !dirs.iter().any(|existing| existing == &dir) {
+        dirs.push(dir);
+    }
+}
+
+fn is_chdir_segment(words: &[WordToken]) -> bool {
+    let mut start = 0usize;
+    while start < words.len() && is_env_assignment(&words[start].value) {
+        start += 1;
+    }
+    let Some(head_word) = words.get(start) else {
+        return false;
+    };
+    let head = normalize_binary(&head_word.value);
+    matches!(
+        head.as_str(),
+        "cd" | "chdir" | "sl" | "pushd" | "set-location"
+    )
+}
+
+fn apply_segment_c_flags(base_dirs: &[String], words: &[WordToken]) -> Vec<String> {
+    let mut out = Vec::new();
+    if base_dirs.is_empty() {
+        if let Some(d) = resolve_segment_c_flags(None, words) {
+            push_unique_dir(&mut out, d);
+        }
+    } else {
+        for base in base_dirs {
+            if let Some(d) = resolve_segment_c_flags(Some(base), words) {
+                push_unique_dir(&mut out, d);
+            }
+        }
+    }
+    out
+}
+
+fn next_dir_if_chdir(words: &[WordToken], current_dir: Option<&str>) -> Option<String> {
+    let mut start = 0usize;
+    while start < words.len() && is_env_assignment(&words[start].value) {
+        start += 1;
+    }
+    let head = normalize_binary(&words.get(start)?.value);
+    if !matches!(
+        head.as_str(),
+        "cd" | "chdir" | "sl" | "pushd" | "set-location"
+    ) {
+        return None;
+    }
+    let args = &words[start + 1..];
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx].value.as_str();
+        let lower = tok.to_ascii_lowercase();
+        if lower == "-path" || lower == "-literalpath" {
+            let target = args.get(idx + 1)?.value.as_str();
+            return resolve_candidate_dir(current_dir, target);
+        }
+        if lower == "/d" || tok == "--" || lower == "-l" || lower == "-p" {
+            idx += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return resolve_candidate_dir(current_dir, tok);
+    }
+    None
+}
+
+fn resolve_segment_c_flags(current_dir: Option<&str>, words: &[WordToken]) -> Option<String> {
+    let mut effective = current_dir.map(normalize_lexical_path);
+    let mut idx = 0usize;
+    while idx < words.len() && is_env_assignment(&words[idx].value) {
+        idx += 1;
+    }
+    let Some(head_word) = words.get(idx) else {
+        return effective;
+    };
+    let head = normalize_binary(&head_word.value);
+    // Skip leading binary word.
+    idx += 1;
+    match head.as_str() {
+        // For `git` and `sd`, `-C <dir>` is a global option before the subcommand only.
+        // Subcommand `-C` flags (for example `git commit -C HEAD`) are not directory changes.
+        "git" | "sd" => {
+            while idx < words.len() {
+                let tok = words[idx].value.as_str();
+                if tok == "--" {
+                    break;
+                }
+                if tok == "-C" {
+                    if let Some(dir_arg) = words.get(idx + 1) {
+                        if let Some(resolved) =
+                            resolve_candidate_dir(effective.as_deref(), &dir_arg.value)
+                        {
+                            effective = Some(resolved);
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(attached) = tok.strip_prefix("-C") {
+                    if !attached.is_empty() {
+                        if let Some(resolved) =
+                            resolve_candidate_dir(effective.as_deref(), attached)
+                        {
+                            effective = Some(resolved);
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                if matches!(
+                    tok,
+                    "-c" | "--git-dir"
+                        | "--work-tree"
+                        | "--namespace"
+                        | "--super-prefix"
+                        | "--config-env"
+                        | "--list-cmds"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                // First positional token is the subcommand; stop scanning global options.
+                break;
+            }
+        }
+        // For `cargo`, `-C <dir>` is a top-level option before the subcommand only.
+        "cargo" => {
+            while idx < words.len() {
+                let tok = words[idx].value.as_str();
+                if tok == "--" {
+                    break;
+                }
+                if tok == "-C" {
+                    if let Some(dir_arg) = words.get(idx + 1) {
+                        if let Some(resolved) =
+                            resolve_candidate_dir(effective.as_deref(), &dir_arg.value)
+                        {
+                            effective = Some(resolved);
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(attached) = tok.strip_prefix("-C") {
+                    if !attached.is_empty() {
+                        if let Some(resolved) =
+                            resolve_candidate_dir(effective.as_deref(), attached)
+                        {
+                            effective = Some(resolved);
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                if matches!(tok, "--color" | "--config" | "-Z" | "--explain") {
+                    idx += 2;
+                    continue;
+                }
+                if tok.starts_with('-') || tok.starts_with('+') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        // `make` and `tar` accept `-C <dir>` options anywhere before `--`.
+        "make" | "tar" => {
+            while idx < words.len() {
+                let tok = words[idx].value.as_str();
+                if tok == "--" {
+                    break;
+                }
+                if tok == "-C" {
+                    if let Some(dir_arg) = words.get(idx + 1) {
+                        if let Some(resolved) =
+                            resolve_candidate_dir(effective.as_deref(), &dir_arg.value)
+                        {
+                            effective = Some(resolved);
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                } else if let Some(attached) = tok.strip_prefix("-C") {
+                    if !attached.is_empty() {
+                        if let Some(resolved) =
+                            resolve_candidate_dir(effective.as_deref(), attached)
+                        {
+                            effective = Some(resolved);
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        _ => {}
+    }
+    effective
+}
+
+fn emit_segment_target_dirs(ctx: &mut ShellEmitCtx<'_>, seg_idx: i64, seg_dirs: &[String]) {
+    if !seg_dirs.is_empty() {
+        for dir in seg_dirs {
+            ctx.db.insert_raw(&RawFact::new(
+                REL_SHELL_TARGET_DIR,
+                vec![
+                    RawValue::str(ctx.tool_name),
+                    RawValue::Int(seg_idx),
+                    RawValue::str(dir),
+                ],
+            ));
+        }
+    } else {
+        for dir in ctx.fallback_dirs {
+            ctx.db.insert_raw(&RawFact::new(
+                REL_SHELL_TARGET_DIR,
+                vec![
+                    RawValue::str(ctx.tool_name),
+                    RawValue::Int(seg_idx),
+                    RawValue::str(dir),
+                ],
+            ));
         }
     }
 }
@@ -133,6 +753,7 @@ fn emit_segment_and_unwrap(
     words: &[WordToken],
     redirs: &[(RedirKind, String)],
     pipe_sink: Option<&str>,
+    seg_dirs: &[String],
 ) {
     // Skip leading `KEY=VALUE` environment variable assignments.
     let mut start = 0usize;
@@ -192,6 +813,7 @@ fn emit_segment_and_unwrap(
             RawValue::Int(depth),
         ],
     ));
+    emit_segment_target_dirs(ctx, seg_idx, seg_dirs);
 
     for (arg_idx, arg) in args.iter().enumerate() {
         ctx.db.insert_raw(&RawFact::new(
@@ -240,7 +862,7 @@ fn emit_segment_and_unwrap(
         let joined = join_words(args);
         emit_opaque(ctx.db, ctx.tool_name, "eval", &joined);
         if !joined.trim().is_empty() {
-            ctx.worklist.push((joined, depth + 1));
+            ctx.worklist.push((joined, depth + 1, seg_dirs.to_vec()));
         }
         return;
     }
@@ -248,7 +870,8 @@ fn emit_segment_and_unwrap(
     // Nested shell invocation (`sh -c "..."`, `bash -lc "..."`, `pwsh -Command "..."`, `cmd /c "..."`).
     if let Some(nested_script) = extract_nested_shell_script(&binary, args) {
         if !nested_script.trim().is_empty() {
-            ctx.worklist.push((nested_script, depth + 1));
+            ctx.worklist
+                .push((nested_script, depth + 1, seg_dirs.to_vec()));
         }
         return;
     }
@@ -267,13 +890,16 @@ fn emit_segment_and_unwrap(
         }
         let inner_seg_idx = ctx.next_seg_idx;
         ctx.next_seg_idx += 1;
+        let inner_words = &args[inner_start..];
+        let inner_dirs = apply_segment_c_flags(seg_dirs, inner_words);
         emit_segment_and_unwrap(
             ctx,
             inner_seg_idx,
             depth + 1,
-            &args[inner_start..],
+            inner_words,
             &[],
             pipe_sink,
+            &inner_dirs,
         );
     }
 }
@@ -573,6 +1199,7 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Segment> {
     let mut words = Vec::new();
     let mut redirs = Vec::new();
     let mut pending_redir: Option<RedirKind> = None;
+    let mut piped_from_prev = false;
 
     for tok in tokens {
         match tok {
@@ -592,17 +1219,23 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Segment> {
                     words: std::mem::take(&mut words),
                     redirs: std::mem::take(&mut redirs),
                     piped_to_next: true,
+                    in_pipeline: true,
+                    next_sep: SepKind::Pipe,
                 });
+                piped_from_prev = true;
             }
-            Token::Sep => {
+            Token::Sep(sep_kind) => {
                 pending_redir = None;
                 if !words.is_empty() || !redirs.is_empty() {
                     segments.push(Segment {
                         words: std::mem::take(&mut words),
                         redirs: std::mem::take(&mut redirs),
                         piped_to_next: false,
+                        in_pipeline: piped_from_prev,
+                        next_sep: sep_kind,
                     });
                 }
+                piped_from_prev = false;
             }
         }
     }
@@ -612,6 +1245,8 @@ fn split_segments(tokens: Vec<Token>) -> Vec<Segment> {
             words,
             redirs,
             piped_to_next: false,
+            in_pipeline: piped_from_prev,
+            next_sep: SepKind::End,
         });
     }
 
@@ -644,7 +1279,7 @@ fn lex_shell(input: &str) -> (Vec<Token>, bool) {
 
         // Line breaks and command separators.
         if matches!(bytes[i], b'\n' | b';' | b'(' | b')' | b'{' | b'}') {
-            tokens.push(Token::Sep);
+            tokens.push(Token::Sep(SepKind::Seq));
             i += 1;
             continue;
         }
@@ -652,7 +1287,7 @@ fn lex_shell(input: &str) -> (Vec<Token>, bool) {
         // `||`, `|&`, `|`
         if bytes[i] == b'|' {
             if i + 1 < len && bytes[i + 1] == b'|' {
-                tokens.push(Token::Sep);
+                tokens.push(Token::Sep(SepKind::Or));
                 i += 2;
             } else if i + 1 < len && bytes[i + 1] == b'&' {
                 tokens.push(Token::Pipe);
@@ -667,7 +1302,7 @@ fn lex_shell(input: &str) -> (Vec<Token>, bool) {
         // `&&`, `&>>`, `&>`, `&`
         if bytes[i] == b'&' {
             if i + 1 < len && bytes[i + 1] == b'&' {
-                tokens.push(Token::Sep);
+                tokens.push(Token::Sep(SepKind::And));
                 i += 2;
             } else if i + 2 < len && bytes[i + 1] == b'>' && bytes[i + 2] == b'>' {
                 tokens.push(Token::Redirect(RedirKind::Append));
@@ -676,7 +1311,7 @@ fn lex_shell(input: &str) -> (Vec<Token>, bool) {
                 tokens.push(Token::Redirect(RedirKind::Write));
                 i += 2;
             } else {
-                tokens.push(Token::Sep);
+                tokens.push(Token::Sep(SepKind::Seq));
                 i += 1;
             }
             continue;
@@ -834,8 +1469,12 @@ fn lex_shell(input: &str) -> (Vec<Token>, bool) {
                 let next_byte = bytes[i + 1];
                 if next_byte == b'\n' {
                     i += 2;
-                } else if is_windows_drive_path(&word) {
-                    // Preserve Windows path separator in unquoted `C:\Program Files\Git\cmd\git.exe`.
+                } else if is_windows_drive_path(&word)
+                    || (is_windows_relative_path_prefix(&word)
+                        && !matches!(next_byte, b' ' | b'\t' | b'\'' | b'"'))
+                {
+                    // Preserve Windows path separator in unquoted `C:\Program Files\Git\cmd\git.exe`
+                    // and relative Windows paths like `..\plain` or `.\scripts\run.ps1`.
                     word.push('\\');
                     i += 1;
                 } else {
@@ -866,6 +1505,10 @@ fn lex_shell(input: &str) -> (Vec<Token>, bool) {
     }
 
     (tokens, unclosed)
+}
+
+fn is_windows_relative_path_prefix(prefix: &str) -> bool {
+    prefix == "." || prefix == ".." || prefix.starts_with(".\\") || prefix.starts_with("..\\")
 }
 
 fn is_windows_drive_path(prefix: &str) -> bool {

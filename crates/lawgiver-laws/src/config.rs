@@ -3,13 +3,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lawgiver_core::facts::RelationDomain;
-use lawgiver_core::finding::Severity;
+use lawgiver_core::finding::{HookDecision, Severity};
 use lawgiver_core::schema::{
     legacy_default_schema_version, validate_schema_version, CONFIG_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::LawsError;
+
+/// Accepts either a single string or a list of strings in TOML `[laws."<id>".params]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ParamValues {
+    Single(String),
+    List(Vec<String>),
+}
+
+impl ParamValues {
+    pub fn to_vec(&self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s.clone()],
+            Self::List(list) => list.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LawOverride {
@@ -18,7 +35,25 @@ pub struct LawOverride {
     #[serde(default)]
     pub severity: Option<Severity>,
     #[serde(default)]
+    pub decision: Option<HookDecision>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub fix: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
     pub locked: Option<bool>,
+    #[serde(default)]
+    pub params: BTreeMap<String, ParamValues>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub audit_log: bool,
+    #[serde(default)]
+    pub audit_log_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +86,8 @@ pub struct LawgiverConfig {
     #[serde(default)]
     pub cache_dir: Option<String>,
     #[serde(default)]
+    pub hooks: HooksConfig,
+    #[serde(default)]
     pub laws: BTreeMap<String, LawOverride>,
     #[serde(default)]
     pub extractors: BTreeMap<String, ExternalExtractorConfig>,
@@ -62,6 +99,7 @@ impl Default for LawgiverConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             exclude: Vec::new(),
             cache_dir: None,
+            hooks: HooksConfig::default(),
             laws: BTreeMap::new(),
             extractors: BTreeMap::new(),
         }
