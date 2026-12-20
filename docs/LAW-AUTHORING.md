@@ -23,7 +23,7 @@ Supported directives:
 
 - `@schema <N>`: Optional positive integer law schema version (current: `1`). Place at the top of a `.dl` file to apply to all `@law` blocks in that file, or inside a `@law` block to override the file default. Omitted `@schema` defaults to `1`. Unsupported versions (`0` or greater than the supported maximum) fail parsing.
 - `@law <id>`: Required unique identifier (convention: `<namespace>/<kebab-name>`).
-- `@severity error|warning|info|shadow`: Default is `error`. Only `error` findings cause non-zero exit codes in `enforce`. `shadow` runs in observe-only mode: `enforce` reports counts without failing, and `hook` logs matches to `.lawgiver/shadow.jsonl` while allowing the call.
+- `@severity error|warning|info|shadow`: Default is `error`. Only `error` findings cause non-zero exit codes in `enforce`. `shadow` runs in observe-only mode: `enforce` reports counts without failing, and `hook` logs matches to `~/.lawgiver/state/<worktree-hash>/shadow.jsonl` while allowing the call.
 - `@decision deny|ask|warn|allow`: Optional hook decision override (default inferred from `@severity`: `error` -> `deny`, `warning` -> `warn`, `info`/`shadow` -> `allow`). Use `@decision ask` to route a risky action to an operator confirmation prompt instead of a hard block.
 - `@message "<text>"`: Default diagnostic message when the `violation` head has four arguments.
 - `@fix "<text>"`: Fix guidance attached to each finding.

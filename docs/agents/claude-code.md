@@ -77,7 +77,7 @@ In `-f claude` mode, `lawgiver hook` exits `0` and emits the exact `hookSpecific
   }
   ```
 - **`Stop` allow / block**: `{}` on allow, or `{"decision":"block","reason":"..."}` when a Stop law fires (for example `hooks/require-tests-before-stop` after `PostToolUse` recorded edited files without a passing test run).
-- **Shadow mode, scoped approvals, and repeat-deny escalation**: `@severity shadow` logs to `.lawgiver/shadow.jsonl` without blocking, `lawgiver approve` grants time-boxed single-use or multi-use overrides, and three or more consecutive denials for the same `(session_id, law_id)` append stop-retrying guidance.
+- **Shadow mode, scoped approvals, and repeat-deny escalation**: `@severity shadow` logs to `~/.lawgiver/state/<worktree-hash>/shadow.jsonl` without blocking, `lawgiver approve` grants time-boxed single-use or multi-use overrides, and three or more consecutive denials for the same `(session_id, law_id)` append stop-retrying guidance.
 - **Fail-closed safety**: If a `.dl` file has a syntax error or fails to load, `-f claude` emits a `deny` `hookSpecificOutput` decision with exit code `0` instead of silently allowing the tool call.
 
 ## Writing Shared Laws for Claude Code

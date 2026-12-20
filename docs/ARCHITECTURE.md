@@ -41,8 +41,8 @@ Every persisted Lawgiver artifact carries an explicit schema version (`1` in the
 - `lawgiver.toml` configs: `schema_version = 1` at top level (omitted defaults to `1`).
 - `.lawgiver/baseline.json`: `"version": 2`, the only accepted baseline format. Baseline entries include exact severity and are validated before both read and overwrite. Shadow findings never enter baselines.
 - `.lawgiver/approvals.json`: `"schemaVersion": 1` envelope (`{ "schemaVersion": 1, "approvals": [...] }`, matching Lawgiver's camelCase JSON wire convention with `"schema_version"` as a read alias); legacy bare JSON arrays and omitted-version envelopes are accepted on read and upgraded on write.
-- `.lawgiver/session-state.json`: `"schemaVersion": 1` (omitted defaults to `1`, `"schema_version"` read alias); incompatible versions fail closed during hook evaluation and are never overwritten.
-- `.lawgiver/shadow.jsonl`: `"schemaVersion": 1` on each appended JSONL record (omitted defaults to `1`, `"schema_version"` read alias); incompatible records are rejected before append and flagged by `lawgiver doctor`.
+- `~/.lawgiver/state/<worktree-hash>/session-state.json`: `"schemaVersion": 1` (omitted defaults to `1`, `"schema_version"` read alias); incompatible versions fail closed during hook evaluation and are never overwritten. Writers lock the full update and replace the file atomically.
+- `~/.lawgiver/state/<worktree-hash>/shadow.jsonl`: `"schemaVersion": 1` on each appended JSONL record (omitted defaults to `1`, `"schema_version"` read alias); incompatible records are rejected before append and flagged by `lawgiver doctor`.
 - Cache `repo.json` backlinks: `"schemaVersion": 1` (omitted defaults to `1`, `"schema_version"` read alias); buckets with unsupported versions are preserved untouched on reopen, `clear`, and `lawgiver clean`.
 
 Run `lawgiver schema` or `lawgiver schema -s` to inspect the live `artifactVersions` object, and run `lawgiver doctor` to validate persisted `.lawgiver/` artifacts on disk.

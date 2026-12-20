@@ -73,7 +73,8 @@ In default `-f copilot` host mode, `lawgiver hook` exits `0` and writes the exac
 - Batched `toolCalls`: a JSON map of denied call IDs to reason strings (`{}` when every call passes).
 - `PermissionRequest`: `{"kind":"no-result"}` on allow, or `{"kind":"reject","feedback":"..."}` on block.
 - `Stop` (or `agentStop`): `{}` on allow, or `{"decision":"block","reason":"..."}` on block (same contract across Copilot, Claude Code, and Codex CLI).
-- Lifecycle tracking: `SessionStart` resets session entries in `.lawgiver/session-state.json`, `PostToolUse` records edited file paths (`session_edited`) and shell command outcomes (`session_test_run`), and `PostToolUseFailure` records failed runs. `@severity shadow` laws log matches to `.lawgiver/shadow.jsonl` and never block.
+- Hooks store `session-state.json` and `shadow.jsonl` under `~/.lawgiver/state/<worktree-hash>/`. The hash identifies the canonical worktree root. Checked-in laws and configuration stay in place. Hooks do not read, change, or delete legacy checkout logs.
+- Lifecycle tracking: `SessionStart` resets only the current session. `PostToolUse` records edited file paths (`session_edited`) and shell command outcomes (`session_test_run`). `PostToolUseFailure` records failed runs. `@severity shadow` laws log matches and never block.
 
 ```powershell
 '{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook
@@ -141,7 +142,7 @@ lawgiver baseline -o .lawgiver/baseline.json
 lawgiver enforce -U -b .lawgiver/baseline.json
 ```
 
-Baseline keys use exact severity. A severity change requires a reviewed baseline decision. `@severity shadow` writes `.lawgiver/shadow.jsonl` and emits reports but never promotes automatically.
+Baseline keys use exact severity. A severity change requires a reviewed baseline decision. `@severity shadow` records observations and emits reports but never promotes automatically.
 
 `process_spawn` is static evidence from source or hook parsing. It does not prove runtime execution or an expanded shell result.
 

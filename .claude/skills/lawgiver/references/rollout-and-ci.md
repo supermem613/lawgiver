@@ -2,7 +2,7 @@
 
 ## Shadow
 
-Tag uncertain laws `@severity shadow`. Hook findings append to `.lawgiver/shadow.jsonl`; scan findings append to `.lawgiver/shadow-scan.jsonl`. Shadow reports show observations and do not fail `enforce` or block hooks.
+Tag uncertain laws `@severity shadow`. Hook findings append to `~/.lawgiver/state/<worktree-hash>/shadow.jsonl`; scan findings append to `.lawgiver/shadow-scan.jsonl`. Shadow reports show observations and do not fail `enforce` or block hooks.
 
 Run real repositories and agent sessions, review false positives, and add every false positive to the sibling corpus. Promotion is a manual decision. Shadow mode never auto-promotes a law.
 

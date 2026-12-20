@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use lawgiver_cli::run_with_io;
+use lawgiver_cli::session::{session_state_path, shadow_log_path};
 use serde_json::Value;
 
 fn bin() -> &'static str {
@@ -1751,7 +1752,7 @@ violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "rm".
 
     let root_s = root.to_string_lossy().to_string();
 
-    // 1. Shadow law allows execution and logs to .lawgiver/shadow.jsonl.
+    // 1. Shadow law allows execution and logs to the user's worktree state directory.
     let ls_payload = root.join("ls.json");
     fs::write(
         &ls_payload,
@@ -1770,8 +1771,7 @@ violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "rm".
     ]);
     assert_eq!(code, 0);
     assert_eq!(parse_json(&out)["permissionDecision"], "allow");
-    let shadow_log = fs::read_to_string(root.join(".lawgiver").join("shadow.jsonl"))
-        .expect("shadow.jsonl must exist");
+    let shadow_log = fs::read_to_string(shadow_log_path(root)).expect("shadow.jsonl must exist");
     assert!(shadow_log.contains("hook/shadow-ls"));
     let shadow_entry: serde_json::Value =
         serde_json::from_str(shadow_log.lines().next().expect("shadow line"))
@@ -2901,7 +2901,9 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
 
     // 8. Future `session-state.json` fails doctor, fails closed in hooks (blocking Stop /
     //    returning error in json format), and is never clobbered.
-    let session_file = root.join(".lawgiver").join("session-state.json");
+    let session_file = session_state_path(root);
+    fs::create_dir_all(session_file.parent().expect("session state parent"))
+        .expect("create session state parent");
     let future_session_raw = r#"{"schema_version": 2, "sessions": {}}"#;
     fs::write(&session_file, future_session_raw).expect("write future session");
 
@@ -2997,7 +2999,7 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         "@schema 1\n@law demo/shadow\n@severity shadow\n@lang hook\nviolation(\"<hook>\", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, \"echo shadow\").\n",
     )
     .expect("write shadow.dl");
-    let shadow_file = root.join(".lawgiver").join("shadow.jsonl");
+    let shadow_file = shadow_log_path(root);
     // Omit trailing newline to verify append inserts a newline separator instead of corrupting JSONL.
     let legacy_shadow = "{\"atUnix\":1,\"sessionId\":\"s0\",\"event\":\"PreToolUse\",\"lawId\":\"demo/shadow\",\"file\":\"<hook>\",\"line\":1,\"symbol\":\"x\",\"message\":\"m\"}";
     fs::write(&shadow_file, legacy_shadow).expect("write legacy shadow");
@@ -3637,6 +3639,105 @@ tokens = []
 }
 
 #[test]
+fn hook_session_keeps_linked_worktrees_clean_and_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("main");
+    let linked = dir.path().join("linked");
+    let home = dir.path().join("home");
+    let policy = repo.join(".lawgiver");
+    fs::create_dir_all(policy.join("laws")).unwrap();
+    fs::create_dir(&home).unwrap();
+    fs::write(policy.join("lawgiver.toml"), "schema_version = 1\n").unwrap();
+    fs::write(policy.join("laws").join("observe.dl"),
+        "@law demo/observe\n@severity shadow\n@lang hook\nviolation(\"<hook>\", 1, 1, Cmd) :- hook_command(_, Cmd).\n").unwrap();
+    let git = |root: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", ".lawgiver"]);
+    git(&repo, &["commit", "-qm", "policy"]);
+    git(&repo, &["worktree", "add", "--detach", "../linked"]);
+    fs::write(
+        policy.join("session-state.json"),
+        r#"{"sessions":{"legacy":{}}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", ".lawgiver/session-state.json"]);
+    git(&repo, &["commit", "-qm", "tracked legacy state"]);
+
+    let input = dir.path().join("post.json");
+    for (root, cmd) in [(&repo, "cargo test main"), (&linked, "cargo test linked")] {
+        fs::write(
+            &input,
+            serde_json::json!({
+                "hook_event_name":"PostToolUse","session_id":"same","tool_name":"bash",
+                "tool_input":{"command":cmd},"tool_response":{"exit_code":0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out = Command::new(bin())
+            .current_dir(root)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(["hook", "-U", "-f", "json", "-i"])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(git(root, &["status", "--porcelain", "--untracked-files=all"]).is_empty());
+    }
+    let mut runs = Vec::new();
+    for worktree in fs::read_dir(home.join(".lawgiver").join("state")).unwrap() {
+        let path = worktree.unwrap().path();
+        let store = parse_json(&fs::read_to_string(path.join("session-state.json")).unwrap());
+        let run = &store["sessions"]["same"]["testRuns"][0]["command"];
+        runs.push(run.as_str().unwrap().to_owned());
+        assert!(fs::read_to_string(path.join("shadow.jsonl"))
+            .unwrap()
+            .contains("demo/observe"));
+    }
+    runs.sort();
+    assert_eq!(runs, ["cargo test linked", "cargo test main"]);
+}
+
+#[test]
+fn hook_session_without_profile_does_not_use_checkout_temp() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let temp = root.join("tmp");
+    fs::create_dir(&temp).unwrap();
+    fs::create_dir(root.join(".lawgiver")).unwrap();
+    let input = root.join("start.json");
+    fs::write(
+        &input,
+        r#"{"session_id":"fallback","hook_event_name":"SessionStart"}"#,
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .current_dir(root)
+        .env_remove("USERPROFILE")
+        .env_remove("HOME")
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .env("TMPDIR", &temp)
+        .args(["hook", "-U", "-f", "json", "-i"])
+        .arg(input)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(root.join(".lawgiver")).unwrap().count(), 0);
+}
+
+#[test]
 fn hook_stream_routes_cross_repo_workspaces_and_hot_reloads_laws() {
     use std::io::Write;
     use std::process::Stdio;
@@ -3749,10 +3850,7 @@ violation("<hook>", 1, 1, Cmd) :-
         !repo_b.join(".lawgiver").exists(),
         "hook evaluation must not create .lawgiver/ inside unmanaged repo_b"
     );
-    assert!(
-        user_home.join("state").is_dir(),
-        "unmanaged repo state must be stored under user_home/state"
-    );
+    assert_eq!(fs::read_dir(user_home.join("state")).unwrap().count(), 2);
 }
 
 #[test]

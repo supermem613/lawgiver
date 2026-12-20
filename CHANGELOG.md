@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+Fixed:
+
+- Hooks store session history and shadow logs in `~/.lawgiver/state/<worktree-hash>/` even when the checkout contains `.lawgiver/`. Concurrent sessions keep their updates. Existing checkout logs are not imported, modified, or deleted.
+
 ## 0.5.0
 
 Added:
