@@ -102,7 +102,7 @@ timeout = 10
   }
   ```
 - **`Stop` allow / block**: `{}` on allow, or `{"decision":"block","reason":"..."}` on block (driven by `session_edited` and `session_test_run` tracked across `SessionStart` and `PostToolUse`).
-- **`@decision ask|warn`, `@severity shadow`, and `lawgiver approve`**: Laws can prompt instead of blocking, log silently to `.lawgiver/shadow.jsonl`, or honor time-boxed approvals granted with `lawgiver approve`.
+- **`@decision ask|warn`, `@severity shadow`, and `lawgiver approve`**: Laws can prompt instead of blocking, log silently to `~/.lawgiver/state/<worktree-hash>/shadow.jsonl`, or honor time-boxed approvals granted with `lawgiver approve`.
 - **Fail-closed safety**: Syntax errors or unreadable `.dl` files produce a `deny` `hookSpecificOutput` response with exit `0` rather than allowing execution.
 
 ## Writing Portable Laws Across Codex, Claude, and Copilot

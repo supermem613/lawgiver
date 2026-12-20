@@ -1074,7 +1074,7 @@ fn evaluate_and_write<W: Write>(
     perf.counts.findings = findings.len();
     perf.record_phase("evaluate_laws", phase_start.elapsed(), None);
 
-    // Record shadow findings to `.lawgiver/shadow.jsonl` without blocking or prompting.
+    // Record shadow findings in the user's worktree log without blocking or prompting.
     let event_name = calls
         .first()
         .map(|c| c.event_name.as_str())

@@ -65,7 +65,7 @@ Run `lawgiver hook-install -a copilot` to generate `.github/hooks/lawgiver.json`
 - **`PermissionRequest` allow**: `{"kind":"no-result"}` (passes control back to the normal operator confirmation prompt).
 - **`PermissionRequest` deny**: `{"kind":"reject","feedback":"..."}`.
 - **`Stop` (`agentStop`)**: `{}` on allow, or `{"decision":"block","reason":"..."}` on block (for example when `session_edited` has source edits without a passing `session_test_run`).
-- **Shadow mode and scoped approvals**: Laws marked `@severity shadow` log matches to `.lawgiver/shadow.jsonl` and never block. Use `lawgiver approve -l <law> -c <cmd> -t <secs> -u <uses>` to grant a time-boxed temporary bypass without disabling the law.
+- **Shadow mode and scoped approvals**: Laws marked `@severity shadow` log matches to `~/.lawgiver/state/<worktree-hash>/shadow.jsonl` and never block. Use `lawgiver approve -l <law> -c <cmd> -t <secs> -u <uses>` to grant a time-boxed temporary bypass without disabling the law.
 
 ### Hook, Shell Lexer, and Session Relations
 
@@ -73,7 +73,7 @@ Every hook payload is extracted into eleven neutral relations:
 
 - `hook_event(EventName, ToolName)`, `hook_command(ToolName, Command)`, `hook_path(ToolName, Path)`, `hook_arg(ToolName, Key, Value)`, `hook_target_dir(ToolName, Dir)`: Tracks tool-level `cwd` overrides, outer `workingDirectory`, `possiblePaths`, and lexical shell segments (`cd`, `chdir`, `sl`, `pushd`, `Set-Location`, `-C <dir>`).
 - `shell_cmd(ToolName, SegmentId, Binary, Depth, Wrapper)`, `shell_arg(ToolName, SegmentId, Index, Value)`, `shell_io(ToolName, SegmentId, Kind, Target)`, `shell_opaque(ToolName, Reason, Snippet)`: Bypass-resistant shell lexer that normalizes quotes, backslashes, ANSI-C strings, path-qualified binaries, wrappers (`sudo`, `env`, `timeout`, `xargs`), nested `sh -c`/`bash -lc`/`pwsh -c`, subshells, pipes, and opaque constructs (`eval`, base64-to-shell pipes, dynamic binaries).
-- `session_edited(SessionId, File)` and `session_test_run(SessionId, Command, Status)`: Populated automatically across `SessionStart`, `PostToolUse`, `PostToolUseFailure`, and `Stop` via `.lawgiver/session-state.json`.
+- `session_edited(SessionId, File)` and `session_test_run(SessionId, Command, Status)`: Populated automatically across `SessionStart`, `PostToolUse`, `PostToolUseFailure`, and `Stop` via `~/.lawgiver/state/<worktree-hash>/session-state.json`.
 
 Combine `hook_target_dir` with `ancestor_has(Dir, RelMarker)` and `@context` to write repository-marker guardrails that work identically across `PreToolUse`, `atrium-run`, and `PermissionRequest` while staying fast via `EvalCache`:
 

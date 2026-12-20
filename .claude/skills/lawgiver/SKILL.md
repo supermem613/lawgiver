@@ -46,7 +46,7 @@ Core rollout contract:
 
 - Baseline format v2 is the only supported format.
 - Baselines key exact severity, so changing severity requires a separate baseline decision.
-- Shadow severity captures findings in `.lawgiver/shadow.jsonl` and reports calibration data. Shadow never auto-promotes.
+- Shadow severity captures hook findings in `~/.lawgiver/state/<worktree-hash>/shadow.jsonl` and reports calibration data. Shadow never auto-promotes.
 - `process_spawn` facts are static facts from source or hook parsing, not runtime evidence. Do not infer command execution, expansion, or exit status from them.
 - Root `golden_paths.json` is an optional routing and integrity registry convention. Native Lawgiver JSON parsing and `.dl` laws decide actual validity and enforcement.
 

@@ -59,15 +59,8 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Resolves where hook runtime state (`session-state.json`, `shadow.jsonl`) is stored for
-/// `repo_root`. Repositories that already have a `.lawgiver/` directory keep state locally;
-/// repositories without `.lawgiver/` store state under `~/.lawgiver/state/<repo-hash>/` so
-/// global user guardrails never create untracked `.lawgiver/` directories in foreign repos.
+/// Hook state is per user and canonical worktree, independent of project policy files.
 pub fn resolve_runtime_state_dir(repo_root: &Path) -> PathBuf {
-    let local = repo_root.join(".lawgiver");
-    if local.is_dir() {
-        return local;
-    }
     let norm = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf())
@@ -75,7 +68,41 @@ pub fn resolve_runtime_state_dir(repo_root: &Path) -> PathBuf {
         .replace('\\', "/");
     let hash = blake3::hash(norm.as_bytes()).to_hex();
     let short_hash = &hash.as_str()[..16];
-    default_user_dir().join("state").join(short_hash)
+    let mut user_dir = default_user_dir();
+    if !user_dir.is_absolute() {
+        // Ask the OS for the account profile when the environment omits it.
+        if let Some(home) = std::env::home_dir() {
+            user_dir = home.join(".lawgiver");
+        }
+    }
+    user_dir.join("state").join(short_hash)
+}
+
+fn check_runtime_path(repo_root: &Path, path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("hook state requires an absolute user home directory".into());
+    }
+    let root = repo_root
+        .canonicalize()
+        .map_err(|e| format!("failed to resolve `{}`: {e}", repo_root.display()))?;
+    // Check the nearest existing ancestor before creating any directories.
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(actual) if actual.starts_with(&root) => {
+                return Err(format!(
+                    "hook state must be outside the worktree: `{}`",
+                    path.display()
+                ));
+            }
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("failed to resolve `{}`: {e}", ancestor.display())),
+        }
+    }
+    Err(format!(
+        "cannot resolve hook state path `{}`",
+        path.display()
+    ))
 }
 
 pub fn session_state_path(repo_root: &Path) -> PathBuf {
@@ -165,7 +192,12 @@ pub fn append_hook_audit_entry(
 
 pub fn load_session_store_checked(repo_root: &Path) -> Result<SessionStore, String> {
     let path = session_state_path(repo_root);
-    let raw = match fs::read_to_string(&path) {
+    check_runtime_path(repo_root, &path)?;
+    read_session_store(&path)
+}
+
+fn read_session_store(path: &Path) -> Result<SessionStore, String> {
+    let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SessionStore::default()),
         Err(err) => return Err(format!("failed to read `{}`: {err}", path.display())),
@@ -187,40 +219,78 @@ pub fn load_session_store_checked(repo_root: &Path) -> Result<SessionStore, Stri
     Ok(store)
 }
 
-pub fn save_session_store(repo_root: &Path, store: &SessionStore) -> Result<(), String> {
+fn with_session_lock<T>(
+    repo_root: &Path,
+    action: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
     let path = session_state_path(repo_root);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(store)
+    check_runtime_path(repo_root, &path)?;
+    let parent = path.parent().expect("session state has a parent directory");
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+    // Lock a stable sibling because the JSON file is replaced on every update.
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("json.lock"))
+        .map_err(|e| format!("failed to open lock for `{}`: {e}", path.display()))?;
+    lock.lock()
+        .map_err(|e| format!("failed to lock `{}`: {e}", path.display()))?;
+    action(&path)
+}
+
+fn write_session_store(path: &Path, store: &SessionStore) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = path.parent().expect("session state has a parent directory");
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        format!(
+            "failed to create temporary file in `{}`: {e}",
+            parent.display()
+        )
+    })?;
+    let json = serde_json::to_vec_pretty(store)
         .map_err(|e| format!("failed to serialize session state: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("failed to write `{}`: {e}", path.display()))
+    tmp.write_all(&json)
+        .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| format!("failed to replace `{}`: {e}", path.display()))?;
+    Ok(())
+}
+
+pub fn save_session_store(repo_root: &Path, store: &SessionStore) -> Result<(), String> {
+    with_session_lock(repo_root, |path| write_session_store(path, store))
+}
+
+fn update_session<T>(
+    repo_root: &Path,
+    session_id: &str,
+    update: impl FnOnce(&mut SessionEntry) -> T,
+) -> Result<T, String> {
+    with_session_lock(repo_root, |path| {
+        let mut store = read_session_store(path)?;
+        let entry = store.sessions.entry(session_id.to_owned()).or_default();
+        let result = update(entry);
+        entry.updated_at_unix = now_unix();
+        write_session_store(path, &store)?;
+        Ok(result)
+    })
 }
 
 pub fn reset_session(repo_root: &Path, session_id: &str) -> Result<(), String> {
-    let mut store = load_session_store_checked(repo_root)?;
-    store.schema_version = SESSION_STATE_SCHEMA_VERSION;
-    store.sessions.insert(
-        session_id.to_owned(),
-        SessionEntry {
-            updated_at_unix: now_unix(),
-            ..SessionEntry::default()
-        },
-    );
-    save_session_store(repo_root, &store)
+    update_session(repo_root, session_id, |entry| {
+        *entry = SessionEntry::default()
+    })
 }
 
 pub fn record_denial(repo_root: &Path, session_id: &str, law_id: &str) -> Result<u32, String> {
-    let mut store = load_session_store_checked(repo_root)?;
-    store.schema_version = SESSION_STATE_SCHEMA_VERSION;
-    let entry = store.sessions.entry(session_id.to_owned()).or_default();
-    let count = entry.deny_counts.entry(law_id.to_owned()).or_insert(0);
-    *count += 1;
-    let current = *count;
-    entry.updated_at_unix = now_unix();
-    save_session_store(repo_root, &store)?;
-    Ok(current)
+    update_session(repo_root, session_id, |entry| {
+        let count = entry.deny_counts.entry(law_id.to_owned()).or_default();
+        *count += 1;
+        *count
+    })
 }
 
 pub fn record_edited_file(
@@ -228,12 +298,9 @@ pub fn record_edited_file(
     session_id: &str,
     rel_path: &str,
 ) -> Result<(), String> {
-    let mut store = load_session_store_checked(repo_root)?;
-    store.schema_version = SESSION_STATE_SCHEMA_VERSION;
-    let entry = store.sessions.entry(session_id.to_owned()).or_default();
-    entry.edited_files.insert(rel_path.replace('\\', "/"));
-    entry.updated_at_unix = now_unix();
-    save_session_store(repo_root, &store)
+    update_session(repo_root, session_id, |entry| {
+        entry.edited_files.insert(rel_path.replace('\\', "/"));
+    })
 }
 
 pub fn record_test_run(
@@ -242,21 +309,18 @@ pub fn record_test_run(
     command: &str,
     status: &str,
 ) -> Result<(), String> {
-    let mut store = load_session_store_checked(repo_root)?;
-    store.schema_version = SESSION_STATE_SCHEMA_VERSION;
-    let entry = store.sessions.entry(session_id.to_owned()).or_default();
-    entry.test_runs.push(TestRunRecord {
-        command: command.to_owned(),
-        status: status.to_owned(),
-        at_unix: now_unix(),
-    });
-    // Keep only the latest 64 test runs per session to bound state file growth.
-    if entry.test_runs.len() > 64 {
-        let drain_count = entry.test_runs.len() - 64;
-        entry.test_runs.drain(0..drain_count);
-    }
-    entry.updated_at_unix = now_unix();
-    save_session_store(repo_root, &store)
+    update_session(repo_root, session_id, |entry| {
+        entry.test_runs.push(TestRunRecord {
+            command: command.to_owned(),
+            status: status.to_owned(),
+            at_unix: now_unix(),
+        });
+        // Keep only the latest 64 test runs per session to bound state file growth.
+        if entry.test_runs.len() > 64 {
+            let drain_count = entry.test_runs.len() - 64;
+            entry.test_runs.drain(0..drain_count);
+        }
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +332,7 @@ struct ShadowLogHeader {
 
 pub fn validate_shadow_log(repo_root: &Path) -> Result<(), String> {
     let path = shadow_log_path(repo_root);
+    check_runtime_path(repo_root, &path)?;
     let mut file = match fs::File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -342,6 +407,7 @@ pub fn append_shadow_findings(
         return Ok(());
     }
     let path = shadow_log_path(repo_root);
+    check_runtime_path(repo_root, &path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
@@ -458,6 +524,44 @@ pub fn append_shadow_scan_findings(
 mod tests {
     use super::*;
     use lawgiver_core::finding::{Finding, LawLayer, Severity};
+
+    #[test]
+    fn runtime_state_stays_outside_checkout_when_lawgiver_dir_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(dir.path().join(".lawgiver")).expect("create repo lawgiver dir");
+
+        let path = session_state_path(dir.path());
+
+        assert_ne!(
+            path,
+            dir.path().join(".lawgiver").join("session-state.json"),
+            "session state must not become an opened repository file"
+        );
+        assert!(
+            path.starts_with(default_user_dir().join("state")),
+            "session state must live in the per-user state directory"
+        );
+    }
+
+    #[test]
+    fn concurrent_sessions_keep_each_others_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for id in ["first", "second"] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    record_test_run(root, id, "cargo test", "ok").unwrap();
+                });
+            }
+        });
+        let store = load_session_store_checked(root).unwrap();
+        for id in ["first", "second"] {
+            assert_eq!(store.sessions[id].test_runs[0].command, "cargo test");
+        }
+    }
 
     fn sample_finding(idx: usize) -> Finding {
         Finding {
