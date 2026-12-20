@@ -73,7 +73,7 @@ In default `-f copilot` host mode, `lawgiver hook` exits `0` and writes the exac
 - Batched `toolCalls`: a JSON map of denied call IDs to reason strings (`{}` when every call passes).
 - `PermissionRequest`: `{"kind":"no-result"}` on allow, or `{"kind":"reject","feedback":"..."}` on block.
 - `Stop` (or `agentStop`): `{}` on allow, or `{"decision":"block","reason":"..."}` on block (same contract across Copilot, Claude Code, and Codex CLI).
-- Hooks store `session-state.json` and `shadow.jsonl` under `~/.lawgiver/state/<worktree-hash>/`. The hash identifies the canonical worktree root. Checked-in laws and configuration stay in place. Hooks do not read, change, or delete legacy checkout logs.
+- Hooks store `session-state.json` and `shadow.jsonl` under `~/.lawgiver/state/<worktree-hash>/`. The hash identifies the canonical workspace root, so directory junctions and symbolic links share state. State must stay outside checkouts. A non-checkout user home can use its own global state directory, but cannot redirect state into a checkout. Workspace discovery stops at the user home unless that home has a checkout or project config marker. Soda checkout detection requires `.sd/meta.json`, not the global `~/.sd` directory. Checked-in laws and configuration stay in place. Hooks do not read, change, or delete legacy checkout logs.
 - Lifecycle tracking: `SessionStart` resets only the current session. `PostToolUse` records edited file paths (`session_edited`) and shell command outcomes (`session_test_run`). `PostToolUseFailure` records failed runs. `@severity shadow` laws log matches and never block.
 
 ```powershell

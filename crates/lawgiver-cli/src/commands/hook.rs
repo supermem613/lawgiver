@@ -860,14 +860,21 @@ fn resolve_payload_workspace_root(raw_json: &str, fallback_cwd: &Path) -> PathBu
     };
 
     let user_dir = default_user_dir();
+    let canonical_user_home = user_dir.parent().and_then(|home| home.canonicalize().ok());
     for ancestor in existing_dir.ancestors() {
         let dot_dir = ancestor.join(".lawgiver");
-        let is_user_home = dot_dir == user_dir;
+        let is_user_home = dot_dir == user_dir
+            || canonical_user_home
+                .as_ref()
+                .is_some_and(|home| ancestor.canonicalize().is_ok_and(|dir| dir == *home));
         if (!is_user_home && dot_dir.is_dir()) || ancestor.join("lawgiver.toml").is_file() {
             return ancestor.to_path_buf();
         }
-        if ancestor.join(".git").exists() || ancestor.join(".sd").exists() {
+        if crate::session::has_worktree_marker(ancestor) {
             return ancestor.to_path_buf();
+        }
+        if is_user_home {
+            break;
         }
     }
     existing_dir
