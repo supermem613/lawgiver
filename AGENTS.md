@@ -4,14 +4,16 @@ Deterministic Datalog policy engine for codebases, documentation, agent skills, 
 
 ## Build and Verify
 
-Run these commands from the repository root:
+Run these commands from the repository root. Keep `--locked` so local checks
+reject stale lockfiles instead of rewriting them. After changing workspace
+versions, run `cargo update --workspace` and include `Cargo.lock` in the same commit.
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p lawgiver-cli -- test examples
-cargo run -p lawgiver-cli -- enforce -U -z
-cargo run -p lawgiver-cli -- doctor
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo run --locked -p lawgiver-cli -- test examples
+cargo run --locked -p lawgiver-cli -- enforce -U -z
+cargo run --locked -p lawgiver-cli -- doctor
 ```
 
 On Windows, rebuild and install the release `lawgiver.exe` onto `PATH` via `.\build-install.cmd`.
