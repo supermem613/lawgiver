@@ -78,6 +78,10 @@ pub fn resolve_runtime_state_dir(repo_root: &Path) -> PathBuf {
     user_dir.join("state").join(short_hash)
 }
 
+pub(crate) fn has_worktree_marker(root: &Path) -> bool {
+    root.join(".git").exists() || root.join(".sd").join("meta.json").is_file()
+}
+
 fn check_runtime_path(repo_root: &Path, path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("hook state requires an absolute user home directory".into());
@@ -85,16 +89,26 @@ fn check_runtime_path(repo_root: &Path, path: &Path) -> Result<(), String> {
     let root = repo_root
         .canonicalize()
         .map_err(|e| format!("failed to resolve `{}`: {e}", repo_root.display()))?;
+    let user_dir = default_user_dir();
+    let home = user_dir.parent().and_then(|home| home.canonicalize().ok());
+    let is_unversioned_home =
+        home.as_deref() == Some(root.as_path()) && !has_worktree_marker(&root);
+    let home_state = root.join(".lawgiver").join("state");
     // Check the nearest existing ancestor before creating any directories.
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
-            Ok(actual) if actual.starts_with(&root) => {
+            Ok(actual) => {
+                let in_checkout = actual.ancestors().any(has_worktree_marker);
+                let is_home_state = is_unversioned_home
+                    && (actual.starts_with(&home_state) || home_state.starts_with(&actual));
+                if !in_checkout && (!actual.starts_with(&root) || is_home_state) {
+                    return Ok(());
+                }
                 return Err(format!(
                     "hook state must be outside the worktree: `{}`",
                     path.display()
                 ));
             }
-            Ok(_) => return Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("failed to resolve `{}`: {e}", ancestor.display())),
         }

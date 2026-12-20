@@ -26,6 +26,21 @@ fn parse_json(raw: &str) -> Value {
     serde_json::from_str(raw.trim()).unwrap_or_else(|e| panic!("invalid JSON ({e}):\n{raw}"))
 }
 
+fn directory_alias(alias: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(alias)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, alias).unwrap();
+}
+
 #[test]
 fn matrix_v5_rejects_long_and_multi_char_flags_and_routes_help_to_stderr() {
     let (code, out, _) = run_cli(&["enforce", "--pack", "app"]);
@@ -3709,6 +3724,240 @@ fn hook_session_keeps_linked_worktrees_clean_and_separate() {
 }
 
 #[test]
+fn hook_home_lifecycle_keeps_policy_and_state_across_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let alias = dir.path().join("home-alias");
+    let laws = home.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws).unwrap();
+    fs::create_dir(home.join(".sd")).unwrap();
+    fs::write(
+        laws.join("block.dl"),
+        "@law user/block-token\n@locked true\n@lang hook\nviolation(\"<hook>\", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, \"blocked-token\").\n",
+    )
+    .unwrap();
+    directory_alias(&alias, &home);
+
+    let input = dir.path().join("hook.json");
+    for root in [&home, &alias] {
+        for format in ["claude", "codex"] {
+            for (event, command) in [
+                ("SessionStart", "pwd"),
+                ("PreToolUse", "pwd"),
+                ("PreToolUse", "blocked-token"),
+                ("PostToolUse", "cargo test"),
+                ("Stop", "pwd"),
+            ] {
+                fs::write(
+                    &input,
+                    serde_json::json!({
+                        "hook_event_name": event,
+                        "session_id": format,
+                        "cwd": root,
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                        "tool_response": {"exit_code": 0}
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let out = Command::new(bin())
+                    .env("HOME", &home)
+                    .env("USERPROFILE", &home)
+                    .arg("-C")
+                    .arg(root)
+                    .args(["hook", "-f", format, "-i"])
+                    .arg(&input)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                let response = parse_json(&stdout);
+                if command == "blocked-token" {
+                    assert_eq!(
+                        response["hookSpecificOutput"]["permissionDecision"], "deny",
+                        "{format} {root:?} {event}: {stdout}"
+                    );
+                    assert!(response["hookSpecificOutput"]["permissionDecisionReason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("user/block-token"));
+                } else {
+                    assert_eq!(
+                        response,
+                        serde_json::json!({}),
+                        "{format} {root:?} {event}: {stdout}"
+                    );
+                }
+                assert!(out.status.success(), "{format} {event}: {stdout}");
+            }
+        }
+    }
+    let buckets: Vec<_> = fs::read_dir(home.join(".lawgiver").join("state"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(buckets.len(), 1, "aliases must share canonical state");
+    let store = parse_json(&fs::read_to_string(buckets[0].join("session-state.json")).unwrap());
+    for format in ["claude", "codex"] {
+        assert_eq!(
+            store["sessions"][format]["testRuns"][0]["command"],
+            "cargo test"
+        );
+        assert_eq!(store["sessions"][format]["testRuns"][0]["status"], "ok");
+    }
+}
+
+#[test]
+fn hook_home_global_soda_storage_does_not_merge_workspaces() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let alias = dir.path().join("home-alias");
+    fs::create_dir_all(home.join(".lawgiver").join("laws")).unwrap();
+    fs::create_dir(home.join(".sd")).unwrap();
+    directory_alias(&alias, &home);
+    let mut child = Command::new(bin())
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["hook", "-S", "-f", "json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for name in ["first", "second"] {
+        fs::create_dir(home.join(name)).unwrap();
+        let root = if name == "first" {
+            home.join(name)
+        } else {
+            alias.join(name)
+        };
+        writeln!(
+            child.stdin.as_mut().unwrap(),
+            "{}",
+            serde_json::json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "same",
+                "cwd": root,
+                "tool_name": "Bash",
+                "tool_input": {"command": format!("cargo test {name}")},
+                "tool_response": {"exit_code": 0}
+            })
+        )
+        .unwrap();
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let mut runs = Vec::new();
+    for entry in fs::read_dir(home.join(".lawgiver").join("state")).unwrap() {
+        let state = entry.unwrap().path().join("session-state.json");
+        assert!(state.is_file(), "missing state at {state:?}: {stdout}");
+        let store = parse_json(&fs::read_to_string(state).unwrap());
+        runs.push(
+            store["sessions"]["same"]["testRuns"][0]["command"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    runs.sort();
+    assert_eq!(
+        runs,
+        ["cargo test first", "cargo test second"],
+        "global Soda storage must not select home as both workspaces: {stdout}"
+    );
+    assert!(out.status.success(), "{stdout}");
+}
+
+#[test]
+fn hook_home_checkout_still_rejects_in_tree_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for marker in ["git", "soda"] {
+        let home = dir.path().join(marker);
+        fs::create_dir_all(home.join(".lawgiver").join("laws")).unwrap();
+        let path = if marker == "git" {
+            home.join(".git")
+        } else {
+            home.join(".sd").join("meta.json")
+        };
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "checkout").unwrap();
+        let input = dir.path().join("hook.json");
+        fs::write(
+            &input,
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pwd"}}"#,
+        )
+        .unwrap();
+        let out = Command::new(bin())
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(["hook", "-f", "claude", "-i"])
+            .arg(&input)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let response = parse_json(&stdout);
+        assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(response["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("hook state must be outside the worktree"));
+        assert!(out.status.success(), "{stdout}");
+    }
+}
+
+#[test]
+fn hook_home_state_rejects_alias_into_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    for nested in [true, false] {
+        let root = dir.path().join(if nested { "nested" } else { "external" });
+        let home = root.join("home");
+        let user_dir = home.join(".lawgiver");
+        let checkout = if nested {
+            home.join("checkout")
+        } else {
+            root.join("checkout")
+        };
+        let checkout_state = checkout.join(".lawgiver").join("state");
+        fs::create_dir_all(user_dir.join("laws")).unwrap();
+        fs::create_dir_all(&checkout_state).unwrap();
+        fs::write(checkout.join(".git"), "checkout").unwrap();
+        directory_alias(&user_dir.join("state"), &checkout_state);
+        let input = root.join("hook.json");
+        fs::write(
+            &input,
+            r#"{"hook_event_name":"SessionStart","session_id":"redirected"}"#,
+        )
+        .unwrap();
+        let out = Command::new(bin())
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(["hook", "-f", "claude", "-i"])
+            .arg(&input)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let response = parse_json(&stdout);
+        assert_eq!(
+            response["hookSpecificOutput"]["permissionDecision"], "deny",
+            "state redirected to {checkout:?}: {stdout}"
+        );
+        assert!(response["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("hook state must be outside the worktree"));
+        assert!(fs::read_dir(checkout_state).unwrap().next().is_none());
+        assert!(out.status.success(), "{stdout}");
+    }
+}
+
+#[test]
 fn hook_session_without_profile_does_not_use_checkout_temp() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -4076,4 +4325,3 @@ violation("<hook>", 1, 1, Cmd) :-
         "catch-all matcher must be installed: {claude_json}"
     );
 }
-
