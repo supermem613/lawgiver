@@ -37,15 +37,16 @@ irm https://github.com/supermem613/lawgiver/releases/latest/download/install.ps1
 Or build from source and install `lawgiver.exe` onto your `PATH`:
 
 ```powershell
-.\build-install.cmd
+cargo install --path crates/lawgiver-cli --locked --bin lawgiver --force
 lawgiver -V
 lawgiver doctor
 ```
 
-Run the workspace test suite with:
+Run Clippy and the locked workspace test suite with:
 
 ```powershell
-.\test.cmd
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 ### 2. Onboard a repository with `lawgiver init`

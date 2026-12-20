@@ -21,7 +21,7 @@ The repository ships a zero-dependency Copilot CLI SDK extension under [`integra
 
 1. Build and install `lawgiver.exe` onto `PATH`:
    ```powershell
-   .\build-install.cmd
+   cargo install --path crates/lawgiver-cli --locked --bin lawgiver --force
    ```
 2. Copy starter hook laws into your personal `~/.lawgiver/laws/` directory:
    ```powershell
@@ -108,6 +108,6 @@ lawgiver test examples/hooks.test.toml
 node --test integrations\copilot-extension\tests\copilot-lawgiver-bridge.test.mjs
 ```
 
-- **Windows `.exe` rebuilds**: Because `copilot-lawgiver-bridge.mjs` closes `lawgiver.exe` after 30 seconds of idle time, wait 30 seconds after the last tool call before running `.\build-install.cmd` in an active Copilot session.
+- **Windows `.exe` rebuilds**: Before running `cargo install`, close the active hook process or let `copilot-lawgiver-bridge.mjs` release it after its idle timeout.
 - **Inspecting full findings**: Pass `-f json` (`lawgiver hook -f json`) to inspect raw findings and exit code `2` on block.
 - **Examples**: See [`examples/hooks.dl`](../../examples/hooks.dl) and [`examples/hooks.test.toml`](../../examples/hooks.test.toml) for 10 starter hook laws and 31 unit, adversarial shell bypass, and Stop lifecycle test cases.

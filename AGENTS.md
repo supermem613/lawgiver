@@ -16,7 +16,7 @@ cargo run --locked -p lawgiver-cli -- enforce -U -z
 cargo run --locked -p lawgiver-cli -- doctor
 ```
 
-On Windows, rebuild and install the release `lawgiver.exe` onto `PATH` via `.\build-install.cmd`.
+On Windows, rebuild and install the release `lawgiver.exe` onto `PATH` via `cargo install --path crates/lawgiver-cli --locked --bin lawgiver --force`.
 
 ## Repository Map
 

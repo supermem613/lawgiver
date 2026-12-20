@@ -6,7 +6,7 @@ Lawgiver integrates directly with Claude Code command hooks through `lawgiver ho
 
 1. Build and install `lawgiver` onto `PATH`:
    ```powershell
-   .\build-install.cmd
+   cargo install --path crates/lawgiver-cli --locked --bin lawgiver --force
    ```
 2. Copy starter hook laws into your personal `~/.lawgiver/laws/` directory (or `<repo>/.lawgiver/laws/` for repository-local rules):
    ```powershell
