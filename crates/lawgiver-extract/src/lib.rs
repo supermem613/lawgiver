@@ -1,14 +1,23 @@
+#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 pub mod data_common;
 pub mod external;
 mod git_index;
 pub mod hook;
+#[cfg(feature = "json")]
 pub mod json_facts;
+mod jsonc;
+#[cfg(feature = "rust")]
 pub mod rust;
 pub mod shell;
+#[cfg(feature = "text")]
 pub mod text;
+#[cfg(feature = "toml")]
 pub mod toml_facts;
+#[cfg(any(feature = "c", feature = "cpp", feature = "csharp", feature = "scala"))]
 pub mod treesitter;
+#[cfg(feature = "typescript")]
 pub mod ts;
+#[cfg(feature = "yaml")]
 pub mod yaml_facts;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -43,12 +52,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::external::ExternalExtractor;
 use crate::hook::hook_extractor_info;
+#[cfg(feature = "json")]
 use crate::json_facts::JsonExtractor;
+#[cfg(feature = "rust")]
 use crate::rust::RustExtractor;
+#[cfg(feature = "text")]
 use crate::text::TextExtractor;
+#[cfg(feature = "toml")]
 use crate::toml_facts::TomlExtractor;
-use crate::treesitter::{CExtractor, CSharpExtractor, CppExtractor, ScalaExtractor};
+#[cfg(feature = "c")]
+use crate::treesitter::CExtractor;
+#[cfg(feature = "csharp")]
+use crate::treesitter::CSharpExtractor;
+#[cfg(feature = "cpp")]
+use crate::treesitter::CppExtractor;
+#[cfg(feature = "scala")]
+use crate::treesitter::ScalaExtractor;
+#[cfg(feature = "typescript")]
 use crate::ts::TsExtractor;
+#[cfg(feature = "yaml")]
 use crate::yaml_facts::YamlExtractor;
 
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
@@ -554,20 +576,30 @@ pub struct ExtractorRegistry {
 
 impl ExtractorRegistry {
     pub fn with_builtins() -> Self {
-        let mut registry = Self {
-            extractors: Vec::new(),
-        };
-        registry.register_builtin(Arc::new(RustExtractor::new()));
-        registry.register_builtin(Arc::new(TsExtractor::new()));
-        registry.register_builtin(Arc::new(CExtractor::new()));
-        registry.register_builtin(Arc::new(CppExtractor::new()));
-        registry.register_builtin(Arc::new(CSharpExtractor::new()));
-        registry.register_builtin(Arc::new(ScalaExtractor::new()));
-        registry.register_builtin(Arc::new(TextExtractor::new()));
-        registry.register_builtin(Arc::new(JsonExtractor::new()));
-        registry.register_builtin(Arc::new(YamlExtractor::new()));
-        registry.register_builtin(Arc::new(TomlExtractor::new()));
-        registry
+        Self {
+            extractors: vec![
+                #[cfg(feature = "rust")]
+                (Arc::new(RustExtractor::new()), false),
+                #[cfg(feature = "typescript")]
+                (Arc::new(TsExtractor::new()), false),
+                #[cfg(feature = "c")]
+                (Arc::new(CExtractor::new()), false),
+                #[cfg(feature = "cpp")]
+                (Arc::new(CppExtractor::new()), false),
+                #[cfg(feature = "csharp")]
+                (Arc::new(CSharpExtractor::new()), false),
+                #[cfg(feature = "scala")]
+                (Arc::new(ScalaExtractor::new()), false),
+                #[cfg(feature = "text")]
+                (Arc::new(TextExtractor::new()), false),
+                #[cfg(feature = "json")]
+                (Arc::new(JsonExtractor::new()), false),
+                #[cfg(feature = "yaml")]
+                (Arc::new(YamlExtractor::new()), false),
+                #[cfg(feature = "toml")]
+                (Arc::new(TomlExtractor::new()), false),
+            ],
+        }
     }
 
     pub fn register_builtin(&mut self, extractor: Arc<dyn Extractor>) {
@@ -2614,7 +2646,7 @@ fn load_tsconfig_chain(
     out.append(&mut local_rules);
 
     // Follow single-file local `"extends": "./tsconfig.base.json"` when present.
-    if let Ok(cleaned) = crate::json_facts::strip_jsonc(&raw) {
+    if let Ok(cleaned) = crate::jsonc::strip_jsonc(&raw) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
             if let Some(extends) = val.get("extends").and_then(|v| v.as_str()) {
                 if extends.starts_with("./") || extends.starts_with("../") {
@@ -2631,7 +2663,7 @@ fn load_tsconfig_chain(
 }
 
 fn parse_tsconfig_aliases(source: &str, config_dir: &str) -> Vec<PathAliasRule> {
-    let Ok(cleaned) = crate::json_facts::strip_jsonc(source) else {
+    let Ok(cleaned) = crate::jsonc::strip_jsonc(source) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
@@ -3376,5 +3408,5 @@ fn make_rel_path(repo_root: &Path, abs: &Path) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests;

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+Added:
+
+- Run repository laws in Cargo integration tests with `lawgiver::enforce_workspace()` or `lawgiver::enforce_at(path)`. Select language extractors with Cargo features. The CLI retains all extractors.
+- The Release workflow publishes the libraries to crates.io by default after the approved binary release. Clear `publish_crates` to release only the binaries.
+
 ## 0.5.1
 
 Fixed:

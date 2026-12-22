@@ -1,11 +1,12 @@
 # Lawgiver Architecture
 
-Lawgiver compiles into one standalone binary organized as a five-crate Cargo workspace.
+Lawgiver is a six-crate Cargo workspace with a reusable enforcement library and a standalone CLI.
 
 ## Workspace Layout
 
 | Crate | Responsibility |
 |---|---|
+| `lawgiver` | Shared enforcement pipeline, performance tracing, and repository-only Cargo integration test API |
 | `lawgiver-core` | Canonical relation names, string interning, `Extractor` trait, Tarjan SCC import graph, and `FlatCache` with `repo.json` backlinks |
 | `lawgiver-datalog` | Recursive-descent `.dl` parser, alpha-renamed semantic AST BLAKE3 hasher, and stratified semi-naive Datalog evaluator |
 | `lawgiver-extract` | `ExtractorRegistry`, `rayon` parallel runner, native Rust (`syn`), TS/JS/JSX (`oxc_parser`), Tree-sitter (`C`, `C++`, `C#`, `Scala`), Markdown/text (`md_*`), JSON, YAML, TOML, hook JSON + bypass-resistant shell lexer (`shell.rs`), demand-gated git diff facts, and external process extractors |

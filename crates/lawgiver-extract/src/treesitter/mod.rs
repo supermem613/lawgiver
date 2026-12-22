@@ -1,9 +1,17 @@
+#[cfg(any(feature = "c", feature = "cpp"))]
 mod c_cpp;
+#[cfg(feature = "csharp")]
 mod csharp;
+#[cfg(feature = "scala")]
 mod scala;
 
-pub use c_cpp::{CExtractor, CppExtractor};
+#[cfg(feature = "c")]
+pub use c_cpp::CExtractor;
+#[cfg(feature = "cpp")]
+pub use c_cpp::CppExtractor;
+#[cfg(feature = "csharp")]
 pub use csharp::CSharpExtractor;
+#[cfg(feature = "scala")]
 pub use scala::ScalaExtractor;
 
 use lawgiver_core::facts::{
@@ -122,6 +130,7 @@ impl<'a> WalkCtx<'a> {
         ));
     }
 
+    #[cfg(any(feature = "c", feature = "cpp", feature = "csharp"))]
     pub(super) fn push_await_in_loop(&mut self, node: Node<'_>) {
         if self.loop_depth > 0 {
             let (line, col) = pos(node);
@@ -411,6 +420,7 @@ pub(super) fn short_ident(name: &str) -> &str {
     name.rsplit(['.', ':']).next().unwrap_or(name).trim()
 }
 
+#[cfg(any(feature = "c", feature = "cpp", feature = "scala"))]
 pub(super) fn split_name_args(raw: &str) -> (&str, &str) {
     if let Some(open) = raw.find('(') {
         let name = raw[..open].trim();

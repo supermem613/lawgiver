@@ -2,7 +2,7 @@ pub mod args;
 pub mod catalog;
 pub mod commands;
 pub mod envelope;
-pub mod perf;
+pub use lawgiver::perf;
 pub mod session;
 
 use std::io::Write;

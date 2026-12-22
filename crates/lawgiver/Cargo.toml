@@ -1,0 +1,36 @@
+[package]
+name = "lawgiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Run repository Datalog laws in Rust integration tests."
+repository.workspace = true
+
+[features]
+default = ["rust"]
+rust = ["lawgiver-extract/rust"]
+typescript = ["lawgiver-extract/typescript"]
+c = ["lawgiver-extract/c"]
+cpp = ["lawgiver-extract/cpp"]
+csharp = ["lawgiver-extract/csharp"]
+scala = ["lawgiver-extract/scala"]
+text = ["lawgiver-extract/text"]
+json = ["lawgiver-extract/json"]
+yaml = ["lawgiver-extract/yaml"]
+toml = ["lawgiver-extract/toml"]
+full = ["lawgiver-extract/full"]
+
+[dependencies]
+blake3.workspace = true
+lawgiver-core.workspace = true
+lawgiver-datalog.workspace = true
+lawgiver-extract.workspace = true
+lawgiver-laws.workspace = true
+postcard.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

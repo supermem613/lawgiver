@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "TOML configuration, multi-layer law loading, locked user laws, and three-level deduplication for lawgiver."
 
 [dependencies]
