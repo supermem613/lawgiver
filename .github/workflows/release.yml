@@ -117,7 +117,7 @@ jobs:
       - name: Build release binary
         env:
           SOURCE_DATE_EPOCH: "0"
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C debuginfo=0 -C strip=symbols -C link-arg=/Brepro' || runner.os == 'macOS' && '-C debuginfo=0 -C strip=symbols -C link-arg=-Wl,-no_uuid' || '-C debuginfo=0 -C strip=symbols -C link-arg=-Wl,--build-id=none' }}
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C debuginfo=0 -C strip=symbols -C link-arg=/Brepro' || '-C debuginfo=0 -C strip=symbols -C link-arg=-Wl,--build-id=none' }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p lawgiver-cli
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
@@ -156,67 +156,31 @@ jobs:
 
   build-macos:
     needs: prepare
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.approved_sha }}
           fetch-depth: 1
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Run macOS workspace tests
-        run: cargo test --workspace --locked
-      - name: Build and package macOS binaries
+      - name: Cross-compile and package both macOS binaries
         shell: bash
-        env:
-          SOURCE_DATE_EPOCH: "0"
-          RUSTFLAGS: "-C debuginfo=0 -C strip=symbols -C link-arg=-Wl,-no_uuid"
         run: |
-          mkdir -p dist
-          cargo build --release --locked --target aarch64-apple-darwin -p lawgiver-cli
-          python3 -c '
-          import gzip, io, tarfile
-          source = "target/aarch64-apple-darwin/release/lawgiver"
-          destination = "dist/lawgiver-darwin-aarch64.tar.gz"
-          data = open(source, "rb").read()
-          with open(destination, "wb") as raw:
-              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
-                  with tarfile.open(fileobj=compressed, mode="w|") as archive:
-                      info = tarfile.TarInfo(name="lawgiver")
-                      info.size = len(data)
-                      info.mode = 0o755
-                      info.mtime = 0
-                      info.uid = 0
-                      info.gid = 0
-                      info.uname = ""
-                      info.gname = ""
-                      archive.addfile(info, io.BytesIO(data))
-          '
-          cargo build --release --locked --target x86_64-apple-darwin -p lawgiver-cli
-          python3 -c '
-          import gzip, io, tarfile
-          source = "target/x86_64-apple-darwin/release/lawgiver"
-          destination = "dist/lawgiver-darwin-x86_64.tar.gz"
-          data = open(source, "rb").read()
-          with open(destination, "wb") as raw:
-              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
-                  with tarfile.open(fileobj=compressed, mode="w|") as archive:
-                      info = tarfile.TarInfo(name="lawgiver")
-                      info.size = len(data)
-                      info.mode = 0o755
-                      info.mtime = 0
-                      info.uid = 0
-                      info.gid = 0
-                      info.uname = ""
-                      info.gname = ""
-                      archive.addfile(info, io.BytesIO(data))
-          '
+          python3 -m venv "$RUNNER_TEMP/tools"
+          source "$RUNNER_TEMP/tools/bin/activate"
+          pip install --only-binary=:all: cargo-zigbuild==0.25.1 ziglang==0.15.2
+          bash scripts/build-macos.sh
       - uses: actions/upload-artifact@v7
         with:
           name: lawgiver-darwin
           path: dist/lawgiver-darwin-*.tar.gz
+          if-no-files-found: error
 
   publish:
     needs: [prepare, build, build-macos]
