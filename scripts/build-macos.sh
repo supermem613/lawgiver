@@ -29,10 +29,15 @@ for arch in aarch64 x86_64; do
   done
 
   cargo zigbuild --release --locked --target "$target" -p lawgiver-cli
-  python3 - "$release/lawgiver" "dist/lawgiver-darwin-$arch.tar.gz" <<'PY'
-import gzip, io, pathlib, sys, tarfile
+  python3 - "$release/lawgiver" "dist/lawgiver-darwin-$arch.tar.gz" "$arch" <<'PY'
+import gzip, io, pathlib, struct, sys, tarfile
 
 data = pathlib.Path(sys.argv[1]).read_bytes()
+# Require a thin 64-bit Mach-O executable for the requested CPU.
+cpu = {"aarch64": 0x0100000C, "x86_64": 0x01000007}[sys.argv[3]]
+if struct.unpack_from("<II4xI", data) != (0xFEEDFACF, cpu, 2):
+    sys.exit(f"Unexpected Mach-O format or architecture for {sys.argv[3]}")
+
 with open(sys.argv[2], "wb") as raw:
     with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w|") as archive:
