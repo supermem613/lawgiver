@@ -1,5 +1,6 @@
 [package]
 name = "lawgiver-cli"
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,11 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 blake3.workspace = true
+lawgiver = { workspace = true, features = ["full"] }
 lawgiver-core.workspace = true
 lawgiver-datalog.workspace = true
-lawgiver-extract.workspace = true
+lawgiver-extract = { workspace = true, features = ["full"] }
 lawgiver-laws.workspace = true
-postcard.workspace = true
 rayon.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true

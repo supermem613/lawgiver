@@ -1,6 +1,6 @@
 # Lawgiver
 
-Lawgiver is a single-binary Rust CLI that evaluates Datalog (`.dl`) laws against source code, documentation, JSON registries, and Copilot CLI hook payloads.
+Lawgiver evaluates Datalog (`.dl`) laws against source code, documentation, JSON registries, and Copilot CLI hook payloads. Run it as a standalone CLI or in a Rust integration test.
 
 Lawgiver requires no database engine and no background daemon. It extracts facts in parallel across CPU cores, caches per-file facts as flat BLAKE3-addressed binary files in `~/.lawgiver/cache`, and evaluates laws with a stratified semi-naive Datalog engine.
 
@@ -15,6 +15,41 @@ Lint checks how code uses a language or framework. Law checks whether the reposi
 | Flag promises that code neither awaits nor handles. | **Operated:** Block an agent's `git push --force` before it runs. |
 
 If a native lint rule covers the full requirement, keep it in lint; otherwise, use Lawgiver for contracts that span files, artifacts, diffs, or agent actions.
+
+## Run repository laws with Cargo
+
+After the first crates.io release, add this to a workspace member's `Cargo.toml`:
+
+```toml
+[dev-dependencies]
+lawgiver = "0.6.0"
+```
+
+Put rules in `.lawgiver/laws/` at the workspace root. In the member's `tests/laws.rs`:
+
+```rust
+#[test]
+fn repository_laws() {
+    lawgiver::enforce_workspace().unwrap();
+}
+```
+
+Run `cargo test` once to update the workspace lockfile. Commit the lockfile before running
+`cargo test --release --workspace --all-targets --locked` in CI. No CLI, build script,
+or runtime dependency is needed.
+
+The test scans from the nearest ancestor with `.lawgiver/laws/`, `lawgiver.toml`, or
+`.lawgiver/lawgiver.toml`. Discovery stops at the Git root or before the home directory.
+Use `lawgiver::enforce_at(path)` to select the root without changing the working directory.
+It rejects a root whose `.lawgiver` directory is the personal policy directory.
+Both functions ignore personal rules and config, like `lawgiver enforce -U`, and skip the disk cache.
+Warnings alone return `Ok(Vec<Finding>)`. Error findings return `Error::Violations` with
+the findings. Invalid rules and scan failures return `Error::Execution`.
+
+Only Rust extraction is enabled by default. For Rust and C#, use
+`lawgiver = { version = "0.6.0", features = ["csharp"] }`. Enable the languages your laws
+use. Other features are `typescript` (including JS and JSX), `c`, `cpp`, `scala`, `text`,
+`json`, `yaml`, and `toml`. Use `full` for the same built-in extractors as the CLI.
 
 ## Quick Start
 
@@ -225,6 +260,27 @@ lawgiver clean -a 14    # Prune deleted repos and cache entries older than 14 da
 lawgiver doctor         # Verify extractors, workspace laws, guidance/hook conflicts, config, and cache
 lawgiver update -n      # Dry-run self-update (pulls + rebuilds local checkout, or downloads GitHub Release)
 ```
+
+## Publish the Rust libraries
+
+A GitHub release distributes binaries. `cargo publish` uploads source packages to
+crates.io for Cargo to resolve by version. The manual **Release** workflow publishes
+the libraries by default. Clear `publish_crates` for a binary-only release.
+
+1. Check availability or ownership of all five names below. Use a verified crates.io
+   account. Set the Actions secret `CARGO_REGISTRY_TOKEN` with permission to publish
+   these crates, including new crates for the first release.
+2. Update the workspace version and exact internal dependency versions together.
+   Run `cargo update --workspace` and include `Cargo.lock`. Verify with
+   `cargo package --locked --workspace --exclude lawgiver-cli` on a clean checkout.
+3. Use the approved commit SHA, asset checksums, and matching `v<version>` tag.
+   After the binary release succeeds, the optional job packages that commit and
+   publishes `lawgiver-core`, `lawgiver-datalog`, `lawgiver-extract`, `lawgiver-laws`,
+   then `lawgiver`. The CLI is not part of this dependency chain.
+4. If publication stops, check crates.io for versions already accepted. From the same
+   approved commit, run `cargo publish --locked --registry crates-io -p <name>` only for
+   missing packages in the order above. A published version cannot be overwritten.
+   Corrections require a new version.
 
 ## Example Law Files (`examples/`)
 

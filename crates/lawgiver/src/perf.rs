@@ -60,7 +60,7 @@ pub struct PerfTrace {
 }
 
 pub struct PerfCollector {
-    mode: PerfMode,
+    pub(crate) mode: PerfMode,
     started: Instant,
     phases: Vec<PhaseSample>,
     pub counts: PerfCounts,

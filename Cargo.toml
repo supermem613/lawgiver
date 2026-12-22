@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/lawgiver",
     "crates/lawgiver-core",
     "crates/lawgiver-datalog",
     "crates/lawgiver-extract",
@@ -9,10 +10,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 authors = ["Marcus Markiewicz"]
+repository = "https://github.com/supermem613/lawgiver"
 
 [workspace.dependencies]
 blake3 = "1"
@@ -42,7 +44,8 @@ tree-sitter-cpp = "0.23"
 tree-sitter-scala = "0.24"
 walkdir = "2"
 
-lawgiver-core = { path = "crates/lawgiver-core" }
-lawgiver-datalog = { path = "crates/lawgiver-datalog" }
-lawgiver-extract = { path = "crates/lawgiver-extract" }
-lawgiver-laws = { path = "crates/lawgiver-laws" }
+lawgiver = { path = "crates/lawgiver", version = "=0.6.0" }
+lawgiver-core = { path = "crates/lawgiver-core", version = "=0.6.0" }
+lawgiver-datalog = { path = "crates/lawgiver-datalog", version = "=0.6.0" }
+lawgiver-extract = { path = "crates/lawgiver-extract", version = "=0.6.0", default-features = false }
+lawgiver-laws = { path = "crates/lawgiver-laws", version = "=0.6.0" }

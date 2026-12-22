@@ -8,11 +8,13 @@ use super::{
     short_ident, split_name_args, unquote_string, walk_children, WalkCtx,
 };
 
+#[cfg(feature = "c")]
 pub struct CExtractor {
     extensions: Vec<String>,
     emits: Vec<String>,
 }
 
+#[cfg(feature = "c")]
 impl CExtractor {
     pub fn new() -> Self {
         Self {
@@ -22,12 +24,14 @@ impl CExtractor {
     }
 }
 
+#[cfg(feature = "c")]
 impl Default for CExtractor {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "c")]
 impl Extractor for CExtractor {
     fn id(&self) -> &str {
         "c-ts"
@@ -58,11 +62,13 @@ impl Extractor for CExtractor {
     }
 }
 
+#[cfg(feature = "cpp")]
 pub struct CppExtractor {
     extensions: Vec<String>,
     emits: Vec<String>,
 }
 
+#[cfg(feature = "cpp")]
 impl CppExtractor {
     pub fn new() -> Self {
         Self {
@@ -80,16 +86,19 @@ impl CppExtractor {
     }
 }
 
+#[cfg(feature = "cpp")]
 impl Default for CppExtractor {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "cpp")]
 fn is_c_cpp_shared_header(rel_path: &str) -> bool {
     rel_path.to_ascii_lowercase().ends_with(".h")
 }
 
+#[cfg(feature = "cpp")]
 impl Extractor for CppExtractor {
     fn id(&self) -> &str {
         "cpp-ts"
@@ -485,7 +494,7 @@ fn find_first_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpp"))]
 mod tests {
     use std::path::Path;
 
