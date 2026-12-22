@@ -53,7 +53,9 @@ use. Other features are `typescript` (including JS and JSX), `c`, `cpp`, `scala`
 
 ## Quick Start
 
-Lawgiver ships with no built-in laws enabled. It evaluates only the `.dl` files you place in `~/.lawgiver/laws/` (personal) and `<repo>/.lawgiver/laws/` (repository). Copyable starter laws live in `examples/`.
+Lawgiver ships with no built-in laws enabled. It evaluates only the `.dl` files you place in `~/.lawgiver/laws/` (personal) and `<repo>/.lawgiver/laws/` (repository).
+
+**[Browse Law Examples](docs/LAW-EXAMPLES.md)** by category. Each entry explains what the law checks and links to its definition and tests.
 
 ### 1. Install or build
 
@@ -284,23 +286,24 @@ the libraries by default. Clear `publish_crates` for a binary-only release.
 
 ## Example Law Files (`examples/`)
 
-Every starter law in `examples/` ships as pure `.dl` policy paired with a sibling `*.test.toml` unit test suite (93 starter laws and 201 unit and false-positive cases across 13 suites verified by `lawgiver test examples`). See [docs/LAW-AUTHORING.md](docs/LAW-AUTHORING.md) for minimal unit tests and optional precision/recall suites:
+Each starter pack in [examples/](examples/) pairs a `.dl` file with a sibling `*.test.toml` suite. Run `lawgiver test examples` for current results. See [Law Authoring](docs/LAW-AUTHORING.md) for test syntax and precision/recall suites.
 
 | File | Pillar | Examples |
 |---|---|---|
 | `examples/architecture.dl` | Boundaries and ownership | Circular imports, shared-layer runtime built-ins, host globals, glob re-exports, single-owner writes and schemas |
+| `examples/ci-guard.dl` | CI and dependency boundaries | Malformed config, weakened lint rules, cross-layer imports through aliases |
 | `examples/correctness.dl` | Code hygiene and shape | Lint suppressions, parameter and function-body limits, redundant unit returns, bare `JSON.parse`, production `.unwrap()` |
-| `examples/data-registry.dl` | JSON manifests and registries | JSON parse errors, indexed node queries, required registry fields |
+| `examples/data-registry.dl` | Ownership registries | Command owners, file references, specifications and paired changes |
 | `examples/dead-code.dl` | Reachability and unused code | Unused exported symbols, unused internal modules, unused private functions, unreachable call subgraphs |
 | `examples/docs.dl` | Prose and documentation quality | Emojis, marketing cliches, em-dashes, semicolons, `TODO` and `TBD` placeholders |
 | `examples/hooks.dl` | Agent and CLI runtime guardrails | Bypass-resistant shell lexer (`shell_cmd`/`shell_arg`/`shell_io`/`shell_opaque`), force push, destructive `rm`, pipe-to-shell, opaque `eval`, Stop test-freshness (`session_edited`/`session_test_run`), protected guard edits, secret exfiltration, marker-gated wrapper VCS checks |
 | `examples/performance.dl` | Hot paths and async latency | Sequential `await` in loops, regex compilation in loops, blocking I/O in loops and async functions, deep loop nesting, namespace star imports |
 | `examples/rust-guards.dl` | Rust deep AST invariants | `rust_mod`, `rust_method_chain`, `rust_struct_def`, `rust_const`, visibility and ownership checks |
 | `examples/security.dl` | Trust boundaries and secrets | `unsafe` boundaries, dynamic `eval`, process spawning, raw network egress, env reads, hardcoded secrets, JSX inner-HTML sinks |
-| `examples/skills.dl` | Agent skills and guidance docs | `SKILL.md` frontmatter, name/description budgets, broken relative links, absolute paths, unfilled templates, unsafe skill shell commands, `CLAUDE.md`/`AGENTS.md` size limits |
+| `examples/skills.dl` | Agent skills and guidance docs | Skill names and descriptions, broken links, stale paths and commands, duplicate guidance |
 | `examples/testing.dl` | Test and oracle discipline | Ignored and focused tests, test sleeps, `networkidle` waits, oracle model independence, `golden_paths.json` registry integrity |
 | `examples/toml-manifest.dl` | TOML and Cargo manifests | TOML parse errors, wildcard or git dependencies, workspace manifest hygiene |
-| `examples/yaml-ci.dl` | YAML and GitHub Actions CI | YAML parse errors, unpinned action refs, excessive workflow permissions, `pull_request_target` guards |
+| `examples/yaml-ci.dl` | YAML and GitHub Actions CI | Action pins, required test steps, error handling, container privileges and image tags |
 
 ## Language Guides
 
@@ -334,6 +337,7 @@ This repository ships a portable, lean router skill and specialized sub-agents f
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - [docs/FACT-SCHEMA.md](docs/FACT-SCHEMA.md)
+- [docs/LAW-EXAMPLES.md](docs/LAW-EXAMPLES.md)
 - [docs/LAW-AUTHORING.md](docs/LAW-AUTHORING.md)
 - [docs/AGENT-CONTRACT.md](docs/AGENT-CONTRACT.md)
 - [docs/EXTENDING-LANGUAGES.md](docs/EXTENDING-LANGUAGES.md)

@@ -166,3 +166,26 @@ expect = "pass"
   ]
 }
 """
+
+[[case]]
+name = "right host under the wrong release"
+law = "release/compatible-host"
+expect_lines = [1]
+[case.files]
+"plugin/manifest.json" = '{"version":"2.0.0","minHost":"5.0"}'
+"plugin/versions.json" = '{"1.0.0":"5.0","2.0.0":"4.0"}'
+
+[[case]]
+name = "missing table"
+law = "release/compatible-host"
+expect_lines = [1]
+[case.files]
+"plugin/manifest.json" = '{"version":"2.0.0","minHost":"5.0"}'
+
+[[case]]
+name = "current and historical releases coexist"
+law = "release/compatible-host"
+expect = "pass"
+[case.files]
+"plugin/manifest.json" = '{"version":"2.0.0","minHost":"5.0"}'
+"plugin/versions.json" = '{"1.0.0":"4.0","2.0.0":"5.0"}'

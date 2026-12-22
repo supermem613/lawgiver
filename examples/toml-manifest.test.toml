@@ -163,3 +163,31 @@ dependencies = [
 ]
 """
 expect_lines = [5, 7]
+
+[[case]]
+name = "missing opt-in"
+law = "workspace/inherit-lints"
+file = "crates/app/Cargo.toml"
+code = "[package]\nname = 'app'"
+expect_lines = [1]
+
+[[case]]
+name = "a string is not a Boolean"
+law = "workspace/inherit-lints"
+file = "crates/app/Cargo.toml"
+code = "[lints]\nworkspace = 'true'"
+expect_lines = [1]
+
+[[case]]
+name = "member opts in"
+law = "workspace/inherit-lints"
+file = "crates/app/Cargo.toml"
+code = "[lints]\nworkspace = true"
+expect = "pass"
+
+[[case]]
+name = "root sets policy instead of inheriting it"
+law = "workspace/inherit-lints"
+file = "Cargo.toml"
+code = "[workspace.lints.rust]\nunsafe_code = 'deny'"
+expect = "pass"

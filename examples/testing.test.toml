@@ -148,3 +148,17 @@ law = "testing/golden-registry-self-guarded"
 file = "golden_paths.json"
 code = '{"guard_paths": ["golden_paths.json"]}'
 expect = "pass"
+
+[[case]]
+name = "flags a positive CI retry count"
+law = "testing/no-profile-retries"
+file = ".config/nextest.toml"
+code = "[profile.ci]\nretries = 2"
+expect_lines = [2]
+
+[[case]]
+name = "allows retries only in the local profile"
+law = "testing/no-profile-retries"
+file = ".config/nextest.toml"
+code = "[profile.ci]\nretries = 0\n[profile.local]\nretries = 2"
+expect = "pass"

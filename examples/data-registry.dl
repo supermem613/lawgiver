@@ -91,3 +91,19 @@ violation(File, Line, 1, Watched) :-
     data_scalar(File, _, ItemPath, Watched, "string"),
     git_changed_file(Watched, _),
     !entry_oracle_updated(File, EntryPath).
+
+@law release/compatible-host
+@severity warning
+@lang json
+@message "The release has no matching host version in plugin/versions.json."
+@fix "Map the manifest version to its minHost in plugin/versions.json."
+
+listed() :-
+    data_scalar("plugin/manifest.json", _, "version", Version, "string"),
+    data_scalar("plugin/manifest.json", _, "minHost", Host, "string"),
+    data_field("plugin/versions.json", _, "$", Version, Node, "string"),
+    data_scalar("plugin/versions.json", _, Node, Host, "string").
+
+violation("plugin/manifest.json", 1, 1, "minHost") :-
+    repo_file("plugin/manifest.json"),
+    !listed().

@@ -146,3 +146,24 @@ law = "correctness/no-todo-comments"
 file = "src/lib.rs"
 code = "// Handles bounded retry timeout.\npub fn run() {}\n"
 expect = "pass"
+
+[[case]]
+name = "flags clock and random calls in rendering"
+law = "render/explicit-inputs"
+file = "src/render/page.ts"
+code = "const time = Date.now();\nconst id = Math.random();"
+expect_lines = [1, 2]
+
+[[case]]
+name = "allows clock text in generated script strings"
+law = "render/explicit-inputs"
+file = "src/render/page.ts"
+code = "export const script = 'const time = Date.now();';"
+expect = "pass"
+
+[[case]]
+name = "allows the preview to read the clock"
+law = "render/explicit-inputs"
+file = "src/preview/page.ts"
+code = "const time = Date.now();"
+expect = "pass"

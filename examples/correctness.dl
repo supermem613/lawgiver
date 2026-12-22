@@ -81,3 +81,17 @@ violation(File, Line, Col, Method) :-
 violation(File, Line, Col, Text) :-
     comment(File, Line, Col, Text),
     matches(Text, "(?i)\\b(TODO|FIXME|XXX)\\b").
+
+@law render/explicit-inputs
+@severity warning
+@lang ts
+@message "The renderer reads the clock or a random number."
+@fix "Pass a timestamp or stable identifier to the renderer."
+
+variable_input("Date.now").
+variable_input("Math.random").
+
+violation(File, Line, Col, Callee) :-
+    call(File, Line, Col, Callee, false),
+    starts_with(File, "src/render/"),
+    variable_input(Callee).

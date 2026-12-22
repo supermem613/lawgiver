@@ -103,3 +103,37 @@ violation(File, Line, Col, Name) :-
 violation(File, Line, Col, Val) :-
     ts_jsx_attr(File, Line, Col, "Button", "className", Val),
     matches(Val, "(^|\\s)(bg-|px-|py-|rounded-|text-)").
+
+@law arch/domain-dependencies
+@severity warning
+@lang toml
+@message "The domain crate depends on an application crate."
+@fix "Move the shared types into the domain crate."
+
+violation(File, Line, 1, Dep) :-
+    data_field(File, Line, "dependencies", Dep, _, _),
+    File == "crates/domain/Cargo.toml",
+    starts_with(Dep, "app-").
+
+@law app/settings-writer
+@severity warning
+@lang ts
+@message "Only the settings store may write settings.json."
+@fix "Call saveSettings from src/settings/store.ts."
+
+violation(File, Line, Col, Path) :-
+    ts_call_arg(File, Line, Col, "fs.writeFileSync", 0, "string", Path, false),
+    Path == "settings.json",
+    File != "src/settings/store.ts".
+
+@law storage/format-owner
+@severity warning
+@lang rust
+@message "A second module defines FORMAT_VERSION."
+@fix "Import FORMAT_VERSION from crate::format."
+
+violation(File, Line, Col, Name) :-
+    rust_const(File, Line, Col, Name, _, false),
+    Name == "FORMAT_VERSION",
+    starts_with(File, "src/"),
+    File != "src/format.rs".

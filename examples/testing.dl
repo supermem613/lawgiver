@@ -83,3 +83,14 @@ violation(File, 1, 1, "golden_paths.json") :-
     file(File, "json"),
     matches(File, "(^|/)golden_paths\\.json$"),
     !json_value(File, "guard_paths[]", "golden_paths.json").
+
+@law testing/no-profile-retries
+@severity warning
+@lang toml
+@message "The CI profile retries tests."
+@fix "Set retries to zero in the nextest CI profile."
+
+violation(File, Line, 1, Value) :-
+    data_scalar(File, Line, "profile.ci.retries", Value, "int"),
+    File == ".config/nextest.toml",
+    Value != "0".

@@ -103,3 +103,17 @@ violation(File, Line, 1, Spec) :-
     data_array_item(File, Line, DepsPath, _, ItemPath, "string"),
     data_scalar(File, _, ItemPath, Spec, "string"),
     !matches(Spec, "(==|>=|<=|~=|!=|>|<|@)").
+
+@law workspace/inherit-lints
+@severity warning
+@lang toml
+@message "This crate does not inherit the workspace lints."
+@fix "Set workspace = true in the member's [lints] table."
+
+inherits(File) :-
+    data_scalar(File, _, "lints.workspace", "true", "bool").
+
+violation(File, 1, 1, "lints.workspace") :-
+    file(File, "toml"),
+    matches(File, "^crates/[^/]+/Cargo[.]toml$"),
+    !inherits(File).

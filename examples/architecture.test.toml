@@ -169,3 +169,66 @@ law = "arch/no-owned-style-override"
 file = "src/App.tsx"
 code = "export function App() { return <Button variant=\"danger\" />; }\n"
 expect = "pass"
+
+[[case]]
+name = "keeps app dependencies out of the domain crate"
+law = "arch/domain-dependencies"
+file = "crates/domain/Cargo.toml"
+code = "[dependencies]\napp-ui = { path = '../ui' }"
+expect_lines = [2]
+
+[[case]]
+name = "allows third-party dependencies in the domain crate"
+law = "arch/domain-dependencies"
+file = "crates/domain/Cargo.toml"
+code = "[dependencies]\nserde = '1'"
+expect = "pass"
+
+[[case]]
+name = "allows the desktop crate to use the UI"
+law = "arch/domain-dependencies"
+file = "crates/desktop/Cargo.toml"
+code = "[dependencies]\napp-ui = { path = '../ui' }"
+expect = "pass"
+
+[[case]]
+name = "second writer in the same directory"
+law = "app/settings-writer"
+file = "src/settings/reset.ts"
+code = """
+import fs from 'node:fs';
+fs.writeFileSync('settings.json', '{}');
+"""
+expect_lines = [2]
+
+[[case]]
+name = "owner can save"
+law = "app/settings-writer"
+file = "src/settings/store.ts"
+code = "fs.writeFileSync('settings.json', '{}');"
+expect = "pass"
+
+[[case]]
+name = "reading settings and writing a different file are legal"
+law = "app/settings-writer"
+file = "src/settings/reset.ts"
+code = """
+fs.readFileSync('settings.json');
+fs.writeFileSync('log.txt', 'settings.json');
+"""
+expect = "pass"
+
+[[case]]
+name = "a second declaration is not an import"
+law = "storage/format-owner"
+file = "src/format_backup.rs"
+code = "pub const FORMAT_VERSION: u32 = 3;"
+expect_lines = [1]
+
+[[case]]
+name = "owner defines and reader imports"
+law = "storage/format-owner"
+expect = "pass"
+[case.files]
+"src/format.rs" = "pub const FORMAT_VERSION: u32 = 3;"
+"src/reader.rs" = "use crate::format::FORMAT_VERSION;"

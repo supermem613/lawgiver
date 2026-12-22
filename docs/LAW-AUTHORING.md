@@ -109,7 +109,7 @@ lawgiver test examples
 lawgiver test -l perf/no-await-in-loop examples/performance.test.toml
 ```
 
-See the 13 pure `.dl` starter files and sibling `*.test.toml` suites in `examples/` (`architecture`, `correctness`, `data-registry`, `dead-code`, `docs`, `hooks`, `performance`, `rust-guards`, `security`, `skills`, `testing`, `toml-manifest`, and `yaml-ci`) for both minimal unit tests and false-positive boundary suites.
+Browse [Law Examples](LAW-EXAMPLES.md) by category or open the [starter laws and test suites](../examples/).
 
 ## Violation Head Shapes
 
