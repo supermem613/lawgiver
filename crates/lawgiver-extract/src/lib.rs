@@ -2813,6 +2813,15 @@ fn join_git_diff(
     handle.join().unwrap_or_else(|_| Ok(CollectedGitDiff::default()))
 }
 
+fn git_porcelain_status(repo_root: &Path) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .args(["--no-optional-locks", "status", "--porcelain", "-uall", "-z"])
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
 fn collect_git_diff_raw(
     repo_root: &Path,
     git_base_ref: Option<&str>,
@@ -2828,6 +2837,9 @@ fn collect_git_diff_raw(
                 message: "explicit git base ref (`-r`) cannot be blank".into(),
             });
         }
+        // Untracked (`??`) files do not depend on the base ref, so list them beside the diff.
+        let status_root = repo_root.to_path_buf();
+        let untracked = std::thread::spawn(move || git_porcelain_status(&status_root));
         let merge_base = resolve_git_merge_base(repo_root, base_ref)?;
 
         // Diff directly from merge-base to the scanned working tree with explicit prefixes and
@@ -2867,44 +2879,29 @@ fn collect_git_diff_raw(
             out.unified_diff = Some(diff_patch_bytes);
         }
 
-        // Also capture untracked (`??`) files in the working tree.
-        if let Ok(output) = std::process::Command::new("git")
-            .args(["--no-optional-locks", "status", "--porcelain", "-uall", "-z"])
-            .current_dir(repo_root)
-            .output()
-        {
-            if output.status.success() {
-                out.porcelain_nul = Some((output.stdout, true));
-            }
-        }
-    } else if let Ok(output) = std::process::Command::new("git")
-        .args(["--no-optional-locks", "status", "--porcelain", "-uall", "-z"])
-        .current_dir(repo_root)
-        .output()
-    {
-        if output.status.success() {
-            let has_status = !output.stdout.is_empty();
-            out.porcelain_nul = Some((output.stdout, false));
+        out.porcelain_nul = untracked.join().ok().flatten().map(|stdout| (stdout, true));
+    } else if let Some(stdout) = git_porcelain_status(repo_root) {
+        let has_status = !stdout.is_empty();
+        out.porcelain_nul = Some((stdout, false));
 
-            if need_changed_lines && has_status {
-                if let Ok(diff_out) = std::process::Command::new("git")
-                    .args([
-                        "--no-optional-locks",
-                        "-c",
-                        "core.quotepath=false",
-                        "diff",
-                        "--no-ext-diff",
-                        "--src-prefix=a/",
-                        "--dst-prefix=b/",
-                        "-U0",
-                        "HEAD",
-                    ])
-                    .current_dir(repo_root)
-                    .output()
-                {
-                    if diff_out.status.success() {
-                        out.unified_diff = Some(diff_out.stdout);
-                    }
+        if need_changed_lines && has_status {
+            if let Ok(diff_out) = std::process::Command::new("git")
+                .args([
+                    "--no-optional-locks",
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "-U0",
+                    "HEAD",
+                ])
+                .current_dir(repo_root)
+                .output()
+            {
+                if diff_out.status.success() {
+                    out.unified_diff = Some(diff_out.stdout);
                 }
             }
         }
