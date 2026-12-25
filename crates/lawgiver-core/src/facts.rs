@@ -2536,43 +2536,48 @@ impl FactRelation {
     }
 
     /// Sorts and deduplicates tuples in place after bulk loading.
+    ///
+    /// One relation can hold half of all rows, so sorting whole relations side by side is not enough.
+    /// Rayon sorts small slices on the calling thread.
     pub fn sort_and_dedup(&mut self) {
+        use rayon::slice::ParallelSliceMut;
+
         match &mut self.storage {
             RelationStorage::Empty => {}
             RelationStorage::Arity1(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
             RelationStorage::Arity2(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
             RelationStorage::Arity3(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
             RelationStorage::Arity4(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
             RelationStorage::Arity5(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
             RelationStorage::Arity6(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
             RelationStorage::Arity7(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
             RelationStorage::Arity8(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
             RelationStorage::General(v) => {
-                v.sort_unstable();
+                v.par_sort_unstable();
                 v.dedup();
             }
         }
