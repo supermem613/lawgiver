@@ -322,6 +322,21 @@ enum ExtractorPathNeed {
     Full,
 }
 
+fn demands_need_git(demands: Option<&[LawDemand]>) -> bool {
+    demands.is_none_or(|list| {
+        list.iter().any(|demand| {
+            demand.relations.is_empty()
+                || [
+                    REL_GIT_CHANGED_FILE,
+                    REL_GIT_CHANGED_LINE,
+                    REL_GIT_BASE_DATA_VALUE,
+                ]
+                .iter()
+                .any(|rel| demand.relations.contains(*rel))
+        })
+    })
+}
+
 #[inline]
 fn demand_needs_relation(demand: &LawDemand, rel: &str, rel_path: &str) -> bool {
     if demand.relations.is_empty() {
@@ -648,6 +663,56 @@ impl ExtractorRegistry {
     }
 
     pub fn extract_paths_with_preloaded(
+        &self,
+        repo_root: &Path,
+        targets: &[PathBuf],
+        cache: Option<&FlatCache>,
+        options: &ExtractOptions,
+        pre_walk: Option<WalkOutput>,
+        preloaded_snapshot: Option<(String, PreloadedSnapshot)>,
+    ) -> Result<ExtractOutput, CoreError> {
+        let has_git_options = options.git_base_ref.is_some() || !options.changed_files.is_empty();
+        if !has_git_options || demands_need_git(options.law_demands.as_deref()) {
+            return self.extract_paths_for_options(
+                repo_root,
+                targets,
+                cache,
+                options,
+                pre_walk,
+                preloaded_snapshot,
+            );
+        }
+        // No law reads what the git options would load, so this is an ordinary scan. A wrong base
+        // ref must still be an error, not a silent pass.
+        let without_git = ExtractOptions {
+            git_base_ref: None,
+            changed_files: Vec::new(),
+            ..options.clone()
+        };
+        std::thread::scope(|scope| {
+            let ref_check = options
+                .git_base_ref
+                .as_deref()
+                .map(|base_ref| scope.spawn(move || check_git_base_ref(repo_root, base_ref)));
+            let output = self.extract_paths_for_options(
+                repo_root,
+                targets,
+                cache,
+                &without_git,
+                pre_walk,
+                preloaded_snapshot,
+            );
+            if let Some(handle) = ref_check {
+                match handle.join() {
+                    Ok(checked) => checked?,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            output
+        })
+    }
+
+    fn extract_paths_for_options(
         &self,
         repo_root: &Path,
         targets: &[PathBuf],
@@ -1130,12 +1195,15 @@ impl ExtractorRegistry {
                 // Overlap read-only git status/diff subprocesses with directory walking and
                 // workspace snapshot loading when `-r <ref>` or non-snapshot scans are active.
                 let pending_git_diff = need_git_diff.then(spawn_git_diff);
-                let walk = collect_files_with_walk(
-                    repo_root,
-                    targets,
-                    &exclude_set,
-                    &dir_prune_set,
-                )?;
+                let walk = match pre_walk {
+                    Some(walk) => walk,
+                    None => collect_files_with_walk(
+                        repo_root,
+                        targets,
+                        &exclude_set,
+                        &dir_prune_set,
+                    )?,
+                };
                 let loaded_snap = match (cache, &snapshot_key) {
                     (Some(cache), Some(snap_key)) => {
                         validate_workspace_snapshot(cache, snap_key, repo_root, &walk.files)
@@ -2856,12 +2924,6 @@ fn collect_git_diff_raw(
 
     if let Some(raw_base) = git_base_ref {
         let base_ref = raw_base.trim();
-        if base_ref.is_empty() {
-            return Err(CoreError::Extract {
-                path: String::new(),
-                message: "explicit git base ref (`-r`) cannot be blank".into(),
-            });
-        }
         // Untracked (`??`) files do not depend on the base ref, so list them beside the diff.
         let status_root = repo_root.to_path_buf();
         let untracked = std::thread::spawn(move || git_porcelain_status(&status_root));
@@ -3004,7 +3066,18 @@ fn normalize_repo_rel_path(raw: &str) -> String {
         .to_owned()
 }
 
+/// Fails when `base_ref` is blank, unknown, or shares no history with `HEAD`.
+pub fn check_git_base_ref(repo_root: &Path, base_ref: &str) -> Result<(), CoreError> {
+    resolve_git_merge_base(repo_root, base_ref.trim()).map(|_| ())
+}
+
 fn resolve_git_merge_base(repo_root: &Path, base_ref: &str) -> Result<String, CoreError> {
+    if base_ref.is_empty() {
+        return Err(CoreError::Extract {
+            path: String::new(),
+            message: "explicit git base ref (`-r`) cannot be blank".into(),
+        });
+    }
     let bytes = run_git_checked(repo_root, &["merge-base", base_ref, "HEAD"], base_ref)?;
     let sha = String::from_utf8_lossy(&bytes).trim().to_owned();
     if sha.is_empty() {

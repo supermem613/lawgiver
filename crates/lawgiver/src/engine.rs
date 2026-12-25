@@ -6,7 +6,7 @@ use lawgiver_core::finding::{Finding, HookDecision, LawLayer, Severity};
 use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache, RawViolation};
 use lawgiver_extract::{
-    preload_snapshot_for_key, validate_workspace_state_with_walk, walk_workspace_files,
+    check_git_base_ref, preload_snapshot_for_key, validate_workspace_state_with_walk, walk_workspace_files,
     ExtractOptions, LawDemand, RelationPathFilter, WorkspaceValidationState,
 };
 use lawgiver_extract::{ExternalExtractorSpec, ExtractorRegistry};
@@ -412,7 +412,6 @@ pub fn scan(
     // whenever config, `.dl` files, workspace files, and git state all match before `safe_cutoff`.
     let eligible_for_findings_cache = opts.use_cache
         && opts.paths.is_empty()
-        && opts.base_ref.is_none()
         && perf.mode != PerfMode::Verbose;
     let mut early_manifest = None;
     let mut early_cache: Option<FlatCache> = None;
@@ -468,6 +467,11 @@ pub fn scan(
                     (walk_res, meta)
                 });
 
+                // The key does not contain the base ref, so an entry can answer a run with one only
+                // when no law reads git facts.
+                let cached_entry = cached_entry
+                    .filter(|entry| opts.base_ref.is_none() || !entry.workspace.need_git_diff);
+
                 if let Ok(walk) = walk_res {
                     if let Some(entry) = cached_entry {
                         let safe_cutoff = entry.written_at_secs.saturating_sub(1);
@@ -491,6 +495,10 @@ pub fn scan(
                                 collect_timings,
                             );
                             if hit {
+                                if let Some(base_ref) = opts.base_ref.as_deref() {
+                                    check_git_base_ref(cwd, base_ref)
+                                        .map_err(|err| ScanError::Extract(err.to_string()))?;
+                                }
                                 perf.counts.active_laws = entry.laws_evaluated;
                                 perf.counts.deduped_laws = entry.deduped_laws;
                                 perf.counts.files_scanned = entry.files_scanned;

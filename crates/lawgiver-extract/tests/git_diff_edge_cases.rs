@@ -1,7 +1,9 @@
 use std::process::Command;
 
 use lawgiver_core::facts::{FactDatabase, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE};
-use lawgiver_extract::extract_git_diff_facts_with_options;
+use lawgiver_extract::{
+    extract_git_diff_facts_with_options, ExtractOptions, ExtractorRegistry, LawDemand,
+};
 
 fn run_git(root: &std::path::Path, args: &[&str]) {
     let out = Command::new("git")
@@ -306,5 +308,55 @@ fn git_diff_hunk_containing_header_like_content_does_not_misattribute_subsequent
             !has_ctx_line("real.txt", unchanged),
             "unchanged context line {unchanged} must not be marked changed under diff.interHunkContext"
         );
+    }
+}
+
+#[test]
+fn git_options_load_facts_only_when_a_law_needs_them() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    run_git(root, &["init"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+    run_git(root, &["config", "user.name", "Test"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").expect("write a");
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "base"]);
+    std::fs::write(root.join("a.rs"), "fn a() {}\nfn a2() {}\n").expect("modify a");
+
+    let registry = ExtractorRegistry::with_builtins();
+    let extract = |relation: Option<&str>, base_ref: Option<&str>, changed: &[&str]| {
+        let options = ExtractOptions {
+            law_demands: relation.map(|name| {
+                vec![LawDemand {
+                    relations: [name.to_owned()].into(),
+                    ..LawDemand::default()
+                }]
+            }),
+            git_base_ref: base_ref.map(str::to_owned),
+            changed_files: changed.iter().map(|c| (*c).to_owned()).collect(),
+            ..ExtractOptions::default()
+        };
+        registry
+            .extract_paths(root, &[], None, &options)
+            .map(|out| {
+                let rows = |name| out.db.relation(name).map_or(0, |r| r.len());
+                (rows("def"), rows(REL_GIT_CHANGED_FILE), rows(REL_GIT_CHANGED_LINE))
+            })
+    };
+
+    // A law that reads no git facts gets none, and still gets its own facts.
+    assert_eq!(extract(Some("def"), Some("HEAD"), &[]).expect("ref"), (2, 0, 0));
+    assert_eq!(extract(Some("def"), None, &["x.rs"]).expect("list"), (2, 0, 0));
+    // A law that reads them, or a caller without law demands, still gets them.
+    let changed = Some(REL_GIT_CHANGED_FILE);
+    assert_eq!(extract(changed, Some("HEAD"), &[]).expect("ref").1, 1);
+    assert_eq!(extract(changed, None, &["x.rs"]).expect("list").1, 2);
+    assert_eq!(extract(None, Some("HEAD"), &[]).expect("no demands").1, 1);
+    // A wrong ref is an error in both cases.
+    for relation in ["def", REL_GIT_CHANGED_FILE] {
+        for (bad, reason) in [("no-such-ref", "no-such-ref"), ("  ", "blank")] {
+            let err = extract(Some(relation), Some(bad), &[]).expect_err("wrong ref");
+            assert!(err.to_string().contains(reason), "{relation}: {err}");
+        }
     }
 }

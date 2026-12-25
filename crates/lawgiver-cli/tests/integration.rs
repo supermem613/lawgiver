@@ -4325,3 +4325,75 @@ violation("<hook>", 1, 1, Cmd) :-
         "catch-all matcher must be installed: {claude_json}"
     );
 }
+
+#[test]
+fn findings_result_cache_serves_base_ref_runs_only_without_git_laws() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_tmp = tempfile::tempdir().expect("cache tempdir");
+    let root = tmp.path();
+    let root_s = root.to_str().expect("utf8 root").to_owned();
+    let cache_s = cache_tmp.path().to_str().expect("utf8 cache").to_owned();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    let law = root.join(".lawgiver").join("laws").join("one.dl");
+    fs::create_dir_all(law.parent().expect("laws dir")).expect("mkdir laws");
+    fs::write(
+        &law,
+        "@law one\n@severity error\n@message \"m\"\nviolation(F, L, C, N) :- def(F, L, C, N).\n",
+    )
+    .expect("write law");
+    fs::write(root.join("a.rs"), "fn a() {}\n").expect("write a.rs");
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+    // Cached results need inputs that are at least two seconds old.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let run = |extra: &[&str]| {
+        let mut args = vec!["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s];
+        args.extend_from_slice(extra);
+        let (code, out, _) = run_cli(&args);
+        let json = parse_json(&out);
+        let hit = json["perf"]["phases"].as_array().is_some_and(|phases| {
+            phases.iter().any(|p| {
+                p["name"] == "findings_cache"
+                    && p["detail"].as_str().is_some_and(|d| d.starts_with("hit"))
+            })
+        });
+        (code, hit, json["data"]["findings"].clone(), out)
+    };
+
+    let plain = run(&[]);
+    assert_eq!((plain.0, plain.1), (1, false), "{}", plain.3);
+    let with_ref = run(&["-r", "HEAD"]);
+    assert_eq!((with_ref.0, with_ref.1), (1, true), "{}", with_ref.3);
+    assert_eq!(with_ref.2, plain.2);
+    let bad_ref = run(&["-r", "no-such-ref"]);
+    assert_eq!(bad_ref.0, 2, "{}", bad_ref.3);
+    assert!(bad_ref.3.contains("no-such-ref"), "{}", bad_ref.3);
+
+    // With a git law, the result without a ref must not answer a run with one.
+    fs::write(
+        &law,
+        "@law one\n@severity error\n@message \"m\"\nviolation(F, 1, 1, S) :- git_changed_file(F, S).\n",
+    )
+    .expect("write git law");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "git law"]);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let clean = run(&[]);
+    assert_eq!(clean.0, 0, "{}", clean.3);
+    assert!(run(&[]).1, "the run without a ref is cached");
+    for _ in 0..2 {
+        let changed = run(&["-r", "HEAD~1"]);
+        assert_eq!((changed.0, changed.1), (1, false), "{}", changed.3);
+    }
+}
