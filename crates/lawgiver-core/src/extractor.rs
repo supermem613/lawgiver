@@ -35,4 +35,17 @@ pub trait Extractor: Send + Sync {
     }
 
     fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError>;
+
+    /// Extracts at least every fact whose relation satisfies `needed`.
+    ///
+    /// Implementations may skip work for other relations, but they may also return extra facts,
+    /// so callers must still filter the result. Never write this partial result to a cache that
+    /// serves other demands.
+    fn extract_needed(
+        &self,
+        input: &ExtractInput<'_>,
+        _needed: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<RawFact>, CoreError> {
+        self.extract(input)
+    }
 }

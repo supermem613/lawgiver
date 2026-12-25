@@ -74,6 +74,39 @@ impl Default for RustExtractor {
     }
 }
 
+/// Selects the high-volume relations to build. Rare relations are always built.
+struct RustNeeds {
+    comment: bool,
+    attr: bool,
+    string_lit: bool,
+    path_ref: bool,
+    call: bool,
+    call_edge: bool,
+    loop_call: bool,
+    call_arg: bool,
+    method_call: bool,
+    method_chain: bool,
+    macro_call: bool,
+}
+
+impl RustNeeds {
+    fn new(needed: &dyn Fn(&str) -> bool) -> Self {
+        Self {
+            comment: needed(REL_COMMENT),
+            attr: needed(REL_ATTR) || needed(REL_SUPPRESSION) || needed(REL_IGNORED_TEST),
+            string_lit: needed(REL_STRING_LIT),
+            path_ref: needed(REL_RUST_PATH_REF),
+            call: needed(REL_CALL),
+            call_edge: needed(REL_CALL_EDGE),
+            loop_call: needed(REL_LOOP_CALL),
+            call_arg: needed(REL_RUST_CALL_ARG),
+            method_call: needed(REL_METHOD_CALL),
+            method_chain: needed(REL_RUST_METHOD_CHAIN),
+            macro_call: needed(REL_RUST_MACRO_CALL),
+        }
+    }
+}
+
 impl Extractor for RustExtractor {
     fn id(&self) -> &str {
         "rust-syn"
@@ -100,6 +133,15 @@ impl Extractor for RustExtractor {
     }
 
     fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
+        self.extract_needed(input, &|_| true)
+    }
+
+    fn extract_needed(
+        &self,
+        input: &ExtractInput<'_>,
+        needed: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<RawFact>, CoreError> {
+        let needs = RustNeeds::new(needed);
         let mut facts = Vec::new();
         let line_count = input.source.lines().count() as i64;
         facts.push(RawFact::new(
@@ -111,7 +153,9 @@ impl Extractor for RustExtractor {
             vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
         ));
 
-        comments::extract_rust_comments(input.rel_path, input.source, &mut facts);
+        if needs.comment {
+            comments::extract_rust_comments(input.rel_path, input.source, &mut facts);
+        }
 
         let Ok(syntax) = syn::parse_file(input.source) else {
             return Ok(facts);
@@ -121,6 +165,7 @@ impl Extractor for RustExtractor {
         let mut visitor = RustVisitor {
             rel_path: input.rel_path,
             facts: &mut facts,
+            needs,
             in_test: in_test_path,
             current_fn: None,
             loop_depth: 0,
@@ -145,6 +190,7 @@ impl Extractor for RustExtractor {
 struct RustVisitor<'a> {
     rel_path: &'a str,
     facts: &'a mut Vec<RawFact>,
+    needs: RustNeeds,
     in_test: bool,
     current_fn: Option<String>,
     loop_depth: i64,
@@ -163,6 +209,9 @@ impl<'a> RustVisitor<'a> {
     }
 
     fn record_attr(&mut self, attr: &syn::Attribute, fn_name: Option<&str>) {
+        if !self.needs.attr {
+            return;
+        }
         let (line, col) = Self::line_col(attr.pound_token.span);
         let name = path_to_string(attr.path());
         let raw = quote_attr_tokens(attr);
@@ -222,6 +271,10 @@ impl<'a> RustVisitor<'a> {
 
     fn push_cfg_guards(&mut self, attrs: &[syn::Attribute]) -> usize {
         let saved = self.cfg_guards.len();
+        // Only path references report cfg guards.
+        if !self.needs.path_ref {
+            return saved;
+        }
         for attr in attrs {
             if attr.path().is_ident("cfg") {
                 if let syn::Meta::List(list) = &attr.meta {
@@ -237,6 +290,9 @@ impl<'a> RustVisitor<'a> {
     }
 
     fn push_path_ref(&mut self, span: Span, path: &str, context: &str, is_borrowed: bool) {
+        if !self.needs.path_ref {
+            return;
+        }
         let (line, col) = Self::line_col(span);
         let cfg = self.cfg_guard_string();
         self.facts.push(RawFact::new(
@@ -426,6 +482,9 @@ impl<'a> RustVisitor<'a> {
         callee: &str,
         args: impl Iterator<Item = &'b syn::Expr>,
     ) {
+        if !self.needs.call_arg {
+            return;
+        }
         for (idx, arg) in args.enumerate() {
             let (kind, text) = self.classify_arg(arg);
             self.facts.push(RawFact::new(
@@ -1025,17 +1084,21 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
-        let (resolved, _) = self.resolve_path_with_flag(&node.path);
-        let context = if self.in_fn_param { "fn_param" } else { "type" };
-        self.push_path_ref(path_start(&node.path), &resolved, context, self.borrowed_depth > 0);
+        if self.needs.path_ref {
+            let (resolved, _) = self.resolve_path_with_flag(&node.path);
+            let context = if self.in_fn_param { "fn_param" } else { "type" };
+            self.push_path_ref(path_start(&node.path), &resolved, context, self.borrowed_depth > 0);
+        }
         visit::visit_type_path(self, node);
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        let raw = path_to_string(&node.path);
-        let (resolved, was_expanded) = self.resolve_path_with_flag(&node.path);
-        if raw.contains("::") || was_expanded {
-            self.push_path_ref(path_start(&node.path), &resolved, "expr_path", false);
+        if self.needs.path_ref {
+            let raw = path_to_string(&node.path);
+            let (resolved, was_expanded) = self.resolve_path_with_flag(&node.path);
+            if raw.contains("::") || was_expanded {
+                self.push_path_ref(path_start(&node.path), &resolved, "expr_path", false);
+            }
         }
         visit::visit_expr_path(self, node);
     }
@@ -1186,28 +1249,32 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        let start = item_start(&node.attrs, None, &[], expr_start(&node.func));
-        if let syn::Expr::Path(expr_path) = node.func.as_ref() {
+        let needs = &self.needs;
+        let any_needed = needs.call || needs.call_edge || needs.loop_call || needs.call_arg;
+        if let (true, syn::Expr::Path(expr_path)) = (any_needed, node.func.as_ref()) {
+            let start = item_start(&node.attrs, None, &[], expr_start(&node.func));
             let callee = self.resolve_path(&expr_path.path);
             let (line, col) = Self::line_col(start);
-            self.facts.push(RawFact::new(
-                REL_CALL,
-                vec![
-                    RawValue::str(self.rel_path),
-                    RawValue::int(line),
-                    RawValue::int(col),
-                    RawValue::str(&callee),
-                    RawValue::bool(self.in_test),
-                ],
-            ));
-            if let Some(caller) = &self.current_fn {
+            if self.needs.call {
+                self.facts.push(RawFact::new(
+                    REL_CALL,
+                    vec![
+                        RawValue::str(self.rel_path),
+                        RawValue::int(line),
+                        RawValue::int(col),
+                        RawValue::str(&callee),
+                        RawValue::bool(self.in_test),
+                    ],
+                ));
+            }
+            if let (true, Some(caller)) = (self.needs.call_edge, &self.current_fn) {
                 self.facts.push(RawFact::new(
                     REL_CALL_EDGE,
                     vec![RawValue::str(caller), RawValue::str(&callee)],
                 ));
             }
             let effective_loop_depth = self.loop_depth + self.callback_loop_depth;
-            if effective_loop_depth > 0 {
+            if self.needs.loop_call && effective_loop_depth > 0 {
                 self.facts.push(RawFact::new(
                     REL_LOOP_CALL,
                     vec![
@@ -1228,42 +1295,46 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let start = item_start(&node.attrs, None, &[], expr_start(&node.receiver));
         let method = node.method.to_string();
-        let receiver = receiver_hint(&node.receiver);
-        let (root, full_chain) = self.resolve_method_chain(&node.receiver, &method);
         let (line, col) = Self::line_col(start);
         let (method_line, method_col) = Self::line_col(node.method.span());
-        self.facts.push(RawFact::new(
-            REL_METHOD_CALL,
-            vec![
-                RawValue::str(self.rel_path),
-                RawValue::int(line),
-                RawValue::int(col),
-                RawValue::str(&method),
-                RawValue::str(&receiver),
-                RawValue::bool(self.in_test),
-            ],
-        ));
-        self.facts.push(RawFact::new(
-            REL_RUST_METHOD_CHAIN,
-            vec![
-                RawValue::str(self.rel_path),
-                RawValue::int(method_line),
-                RawValue::int(method_col),
-                RawValue::str(&root),
-                RawValue::str(&method),
-                RawValue::str(&full_chain),
-                RawValue::bool(self.in_test),
-            ],
-        ));
+        if self.needs.method_call {
+            let receiver = receiver_hint(&node.receiver);
+            self.facts.push(RawFact::new(
+                REL_METHOD_CALL,
+                vec![
+                    RawValue::str(self.rel_path),
+                    RawValue::int(line),
+                    RawValue::int(col),
+                    RawValue::str(&method),
+                    RawValue::str(&receiver),
+                    RawValue::bool(self.in_test),
+                ],
+            ));
+        }
+        if self.needs.method_chain {
+            let (root, full_chain) = self.resolve_method_chain(&node.receiver, &method);
+            self.facts.push(RawFact::new(
+                REL_RUST_METHOD_CHAIN,
+                vec![
+                    RawValue::str(self.rel_path),
+                    RawValue::int(method_line),
+                    RawValue::int(method_col),
+                    RawValue::str(&root),
+                    RawValue::str(&method),
+                    RawValue::str(&full_chain),
+                    RawValue::bool(self.in_test),
+                ],
+            ));
+        }
         self.emit_call_args(method_line, method_col, &method, node.args.iter());
-        if let Some(caller) = &self.current_fn {
+        if let (true, Some(caller)) = (self.needs.call_edge, &self.current_fn) {
             self.facts.push(RawFact::new(
                 REL_CALL_EDGE,
                 vec![RawValue::str(caller), RawValue::str(&method)],
             ));
         }
         let effective_loop_depth = self.loop_depth + self.callback_loop_depth;
-        if effective_loop_depth > 0 {
+        if self.needs.loop_call && effective_loop_depth > 0 {
             self.facts.push(RawFact::new(
                 REL_LOOP_CALL,
                 vec![
@@ -1299,23 +1370,30 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        let name = path_to_string(&node.path);
-        let (line, col) = Self::line_col(path_start(&node.path));
-        self.facts.push(RawFact::new(
-            REL_RUST_MACRO_CALL,
-            vec![
-                RawValue::str(self.rel_path),
-                RawValue::int(line),
-                RawValue::int(col),
-                RawValue::str(name),
-                RawValue::bool(self.in_test),
-            ],
-        ));
-        self.extract_macro_string_lits(node.tokens.clone());
+        if self.needs.macro_call {
+            let name = path_to_string(&node.path);
+            let (line, col) = Self::line_col(path_start(&node.path));
+            self.facts.push(RawFact::new(
+                REL_RUST_MACRO_CALL,
+                vec![
+                    RawValue::str(self.rel_path),
+                    RawValue::int(line),
+                    RawValue::int(col),
+                    RawValue::str(name),
+                    RawValue::bool(self.in_test),
+                ],
+            ));
+        }
+        if self.needs.string_lit {
+            self.extract_macro_string_lits(node.tokens.clone());
+        }
         visit::visit_macro(self, node);
     }
 
     fn visit_lit_str(&mut self, node: &'ast syn::LitStr) {
+        if !self.needs.string_lit {
+            return;
+        }
         let (line, col) = Self::line_col(node.span());
         self.facts.push(RawFact::new(
             REL_STRING_LIT,

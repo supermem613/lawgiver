@@ -1917,7 +1917,20 @@ impl ExtractorRegistry {
             source: &source,
             content_hash: &content_hash,
         };
-        let facts = extractor.extract(&input)?;
+        // The per-file cache serves other law sets, so its entries must hold every fact.
+        let facts = if use_per_file_cache {
+            extractor.extract(&input)?
+        } else {
+            extractor.extract_needed(&input, &|rel| {
+                fact_needed_for_path(
+                    rel,
+                    rel_path,
+                    options.law_demands.as_deref(),
+                    demanded_relations,
+                    need_scc,
+                )
+            })?
+        };
         let mut file_facts = FileFacts {
             path: rel_path.clone(),
             language: extractor.language().to_owned(),

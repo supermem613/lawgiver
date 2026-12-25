@@ -648,3 +648,35 @@ fn item_and_loop_facts_start_where_syn_spans_start() {
     assert_eq!(actual, expected.0);
     assert!(actual.len() >= 14, "covered {}", actual.len());
 }
+
+#[test]
+fn needed_relations_match_the_full_extraction() {
+    let source = format!("{SPAN_SHAPES}\n{}", include_str!("../rust.rs").replace("mod tests;", ""));
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: &source,
+        content_hash: "h",
+    };
+    let extractor = RustExtractor::new();
+    let full = extractor.extract(&input).expect("full extract");
+    let only = |facts: &[RawFact], relation: &str| -> Vec<RawFact> {
+        facts.iter().filter(|f| f.relation == relation).cloned().collect()
+    };
+
+    let mut covered = 0;
+    for relation in extractor.emits() {
+        let needed = extractor
+            .extract_needed(&input, &|rel| rel == relation.as_str())
+            .expect("needed extract");
+        let expected = only(&full, relation);
+        covered += usize::from(!expected.is_empty());
+        assert_eq!(only(&needed, relation), expected, "{relation}");
+    }
+    assert!(covered >= 20, "covered {covered}");
+
+    let defs = extractor
+        .extract_needed(&input, &|rel| rel == REL_RUST_DEF)
+        .expect("needed extract");
+    assert!(defs.len() * 4 < full.len(), "{} of {}", defs.len(), full.len());
+}
