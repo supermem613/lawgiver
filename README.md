@@ -22,7 +22,7 @@ After the first crates.io release, add this to a workspace member's `Cargo.toml`
 
 ```toml
 [dev-dependencies]
-lawgiver = "0.6.0"
+lawgiver = "0.7.0"
 ```
 
 Put rules in `.lawgiver/laws/` at the workspace root. In the member's `tests/laws.rs`:
