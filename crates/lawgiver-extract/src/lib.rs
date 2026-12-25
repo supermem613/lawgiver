@@ -767,7 +767,16 @@ impl ExtractorRegistry {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let (walk, collected_git_diff) =
+        // Git runs on its own thread, so that a scan without a usable snapshot can parse files
+        // while git works. Dropping the handle after an early error only detaches a read-only query.
+        let spawn_git_diff = || {
+            let repo_root = repo_root.to_path_buf();
+            let base_ref = options.git_base_ref.clone();
+            std::thread::spawn(move || {
+                collect_git_diff_raw(&repo_root, base_ref.as_deref(), need_git_changed_line)
+            })
+        };
+        let (walk, pending_git_diff) =
             if snapshot_key.is_some() && options.git_base_ref.is_none() {
                 let matching_preloaded = preloaded_snapshot.and_then(|(k, p)| {
                     if snapshot_key.as_deref() == Some(k.as_str()) {
@@ -1119,50 +1128,26 @@ impl ExtractorRegistry {
             } else {
                 // Overlap read-only git status/diff subprocesses with directory walking and
                 // workspace snapshot loading when `-r <ref>` or non-snapshot scans are active.
-                let (walk_and_snap, prefetched_git_diff) = std::thread::scope(|scope| {
-                    let git_handle = need_git_diff.then(|| {
-                        let base_ref = options.git_base_ref.as_deref();
-                        scope.spawn(move || {
-                            collect_git_diff_raw(repo_root, base_ref, need_git_changed_line)
-                        })
-                    });
-
-                    let walk_result = (|| -> Result<_, CoreError> {
-                        let walk = collect_files_with_walk(
-                            repo_root,
-                            targets,
-                            &exclude_set,
-                            &dir_prune_set,
-                        )?;
-                        let loaded_snap = match (cache, &snapshot_key) {
-                            (Some(cache), Some(snap_key)) => {
-                                validate_workspace_snapshot(cache, snap_key, repo_root, &walk.files)
-                                    .and_then(|snap| {
-                                        decode_workspace_snapshot_body(snap, false, &mut Vec::new())
-                                    })
-                            }
-                            _ => None,
-                        };
-                        Ok((walk, loaded_snap))
-                    })();
-
-                    let git_result = git_handle.map(|h| match h.join() {
-                        Ok(res) => res,
-                        Err(_) => Ok(CollectedGitDiff::default()),
-                    });
-
-                    (walk_result, git_result)
-                });
-
-                let (walk, loaded_snap) = walk_and_snap?;
-                let collected_git_diff = match prefetched_git_diff {
-                    Some(res) => Some(res?),
-                    None => None,
+                let pending_git_diff = need_git_diff.then(spawn_git_diff);
+                let walk = collect_files_with_walk(
+                    repo_root,
+                    targets,
+                    &exclude_set,
+                    &dir_prune_set,
+                )?;
+                let loaded_snap = match (cache, &snapshot_key) {
+                    (Some(cache), Some(snap_key)) => {
+                        validate_workspace_snapshot(cache, snap_key, repo_root, &walk.files)
+                            .and_then(|snap| {
+                                decode_workspace_snapshot_body(snap, false, &mut Vec::new())
+                            })
+                    }
+                    _ => None,
                 };
 
                 if let Some((mut db, files_scanned, files_skipped, languages_seen)) = loaded_snap {
-                    if let Some(ref collected) = collected_git_diff {
-                        apply_collected_git_diff(&options.changed_files, collected, &mut db);
+                    if let Some(collected) = pending_git_diff.map(join_git_diff).transpose()? {
+                        apply_collected_git_diff(&options.changed_files, &collected, &mut db);
                     }
                     if need_base_data {
                         self.extract_git_base_data_facts(
@@ -1186,7 +1171,7 @@ impl ExtractorRegistry {
                     });
                 }
 
-                (walk, collected_git_diff)
+                (walk, pending_git_diff)
             };
 
         let candidate_files = &walk.files;
@@ -1196,12 +1181,9 @@ impl ExtractorRegistry {
         let writes = AtomicUsize::new(0);
         let skipped = AtomicUsize::new(0);
 
-        let (merged, deferred_git_diff) = std::thread::scope(|scope| {
-            let git_handle = (need_git_diff && collected_git_diff.is_none()).then(|| {
-                let base_ref = options.git_base_ref.as_deref();
-                scope.spawn(move || collect_git_diff_raw(repo_root, base_ref, need_git_changed_line))
-            });
-
+        let pending_git_diff =
+            pending_git_diff.or_else(|| need_git_diff.then(spawn_git_diff));
+        let merged = std::thread::scope(|scope| {
             let racy_cutoff_secs = snapshot_started
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs().saturating_sub(1))
@@ -1230,23 +1212,12 @@ impl ExtractorRegistry {
                     let _ = sender.send((index, file_facts));
                     Ok(())
                 });
-            let merged = match merge_handle.join() {
+            match merge_handle.join() {
                 Ok(merged) => extracted.map(|()| merged),
                 Err(panic) => std::panic::resume_unwind(panic),
-            };
-
-            let git_result = git_handle.map(|h| match h.join() {
-                Ok(res) => res,
-                Err(_) => Ok(CollectedGitDiff::default()),
-            });
-
-            (merged, git_result)
+            }
         });
-        let collected_git_diff = match (collected_git_diff, deferred_git_diff) {
-            (Some(c), _) => Some(c),
-            (None, Some(res)) => Some(res?),
-            (None, None) => None,
-        };
+        let collected_git_diff = pending_git_diff.map(join_git_diff).transpose()?;
 
         let MergedFacts {
             mut db,
@@ -2834,6 +2805,12 @@ struct CollectedGitDiff {
     name_status_nul: Option<Vec<u8>>,
     porcelain_nul: Option<(Vec<u8>, bool)>,
     unified_diff: Option<Vec<u8>>,
+}
+
+fn join_git_diff(
+    handle: std::thread::JoinHandle<Result<CollectedGitDiff, CoreError>>,
+) -> Result<CollectedGitDiff, CoreError> {
+    handle.join().unwrap_or_else(|_| Ok(CollectedGitDiff::default()))
 }
 
 fn collect_git_diff_raw(
