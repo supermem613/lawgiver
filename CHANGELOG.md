@@ -5,7 +5,7 @@
 Changed:
 
 - Uncached `lawgiver enforce` is faster on Rust repositories. On Windows, a 370-file repository went from 784 ms to 436 ms. Cached runs are unchanged.
-- The CLI uses the mimalloc allocator. The libraries do not depend on it.
+- On Windows, the CLI uses the mimalloc allocator. The libraries do not depend on it.
 
 ## 0.6.0
 
