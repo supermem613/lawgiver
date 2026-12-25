@@ -1217,7 +1217,6 @@ impl ExtractorRegistry {
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         });
-        let collected_git_diff = pending_git_diff.map(join_git_diff).transpose()?;
 
         let MergedFacts {
             mut db,
@@ -1283,6 +1282,9 @@ impl ExtractorRegistry {
 
         let files_skipped = skipped.load(Ordering::Relaxed);
         let languages_seen: Vec<String> = lang_set.into_iter().collect();
+
+        // Join git only here: sorting and the import graph above do not need its facts.
+        let collected_git_diff = pending_git_diff.map(join_git_diff).transpose()?;
 
         // Save the clean workspace snapshot BEFORE adding live git-diff / git-base-data facts,
         // attaching a stat- and `.git/index`-validated `CachedGitStatus` when available.
