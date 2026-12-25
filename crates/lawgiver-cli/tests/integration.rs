@@ -1106,7 +1106,7 @@ fn all_example_pillar_laws_pass_toml_tests() {
     let json = parse_json(&out);
     assert_eq!(json["ok"], true);
     assert_eq!(json["command"], "test");
-    assert_eq!(json["data"]["summary"]["suitesRun"], 15);
+    assert_eq!(json["data"]["summary"]["suitesRun"], 16);
     assert_eq!(json["data"]["summary"]["lawsUntested"], 0);
     assert_eq!(json["data"]["summary"]["casesFailed"], 0);
     assert_eq!(json["data"]["summary"]["precision"], 1.0);

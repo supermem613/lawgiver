@@ -1,0 +1,156 @@
+schema_version = 1
+laws = ["cli-switches.dl"]
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "flags long and multiple-letter switches in the catalog"
+law = "cli/single-letter-switches"
+file = "cli-catalog.json"
+code = """
+{
+  "globalSwitches": [
+    { "name": "--home" }
+  ],
+  "commands": [{ "name": "diff", "switches": [
+    { "name": "-c" },
+    { "name": "-cl" },
+    { "name": "-0" }
+  ] }]
+}
+"""
+expect_lines = [3, 7]
+
+[[case]]
+name = "allows single letters and digits in the catalog"
+law = "cli/single-letter-switches"
+file = "cli-catalog.json"
+code = """
+{ "globalSwitches": [{ "name": "-z" }], "commands": [{ "name": "--not-a-switch", "switches": [{ "name": "-0" }] }] }
+"""
+expect = "pass"
+
+[[case]]
+name = "flags undocumented long switches in a parser"
+law = "cli/no-long-switch-in-parser"
+file = "src/submit.rs"
+code = """
+fn parse(flag: &str) -> bool {
+    match flag {
+        "-n" => true,
+        "--dry-run" => true,
+        "-dry" => true,
+        "--" => false,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn rejected() -> &'static str {
+        "--unknown"
+    }
+}
+"""
+expect_lines = [4, 5]
+
+[[case]]
+name = "allows long arguments for another program"
+law = "cli/no-long-switch-in-parser"
+file = "src/update.rs"
+code = """
+fn arguments() -> [&'static str; 3] {
+    ["install", "--path", "--locked"]
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags a command that reuses a global switch"
+law = "cli/no-global-switch-reuse"
+file = "cli-catalog.json"
+code = """
+{
+  "globalSwitches": [{ "name": "-g" }],
+  "commands": [{ "name": "config", "switches": [
+    { "name": "-p" },
+    { "name": "-g" }
+  ] }]
+}
+"""
+expect_lines = [5]
+
+[[case]]
+name = "allows two commands to share a switch that is not global"
+law = "cli/no-global-switch-reuse"
+file = "cli-catalog.json"
+code = """
+{ "globalSwitches": [{ "name": "-g" }], "commands": [
+  { "name": "pull", "switches": [{ "name": "-n" }] },
+  { "name": "push", "switches": [{ "name": "-n" }] }
+] }
+"""
+expect = "pass"
+
+[[case]]
+name = "flags a command parser that reads the performance switch"
+law = "cli/reserved-switch-owner"
+file = "src/sidequest.rs"
+code = """
+fn is_sparse(flag: &str) -> bool {
+    flag == "-z"
+}
+
+#[cfg(test)]
+mod tests {
+    fn sample() -> &'static str {
+        "-z"
+    }
+}
+"""
+expect_lines = [2]
+
+[[case]]
+name = "allows the owner to read the performance switch"
+law = "cli/reserved-switch-owner"
+file = "src/perf.rs"
+code = """
+fn requested(flag: &str) -> bool {
+    flag == "-z"
+}
+"""
+expect = "pass"
+
+[[case]]
+name = "flags a different meaning and a different value shape"
+law = "cli/switch-one-meaning"
+file = "cli-catalog.json"
+code = """
+{ "commands": [
+  { "name": "pull", "switches": [
+    { "name": "-n", "takesValue": false, "summary": "Preview the pull." }
+  ] },
+  { "name": "history", "switches": [
+    { "name": "-n", "takesValue": false, "summary": "Hide merged commits." },
+    { "name": "-m", "takesValue": false, "summary": "Maximum detail." }
+  ] },
+  { "name": "files", "switches": [
+    { "name": "-f", "takesValue": true, "summary": "Read paths from a file." }
+  ] }
+] }
+"""
+expect_lines = [6, 7, 10]
+
+[[case]]
+name = "allows the reserved meanings and an unreserved letter"
+law = "cli/switch-one-meaning"
+file = "cli-catalog.json"
+code = """
+{ "commands": [{ "name": "clean", "switches": [
+  { "name": "-n", "takesValue": false, "summary": "Preview the files to delete." },
+  { "name": "-f", "takesValue": false, "summary": "Force deletion of open files." },
+  { "name": "-m", "takesValue": true, "summary": "Maximum number of files." },
+  { "name": "-x", "takesValue": false, "summary": "Include ignored files." }
+] }] }
+"""
+expect = "pass"

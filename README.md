@@ -292,6 +292,7 @@ Each starter pack in [examples/](examples/) pairs a `.dl` file with a sibling `*
 |---|---|---|
 | `examples/architecture.dl` | Boundaries and ownership | Circular imports, shared-layer runtime built-ins, host globals, glob re-exports, single-owner writes and schemas |
 | `examples/ci-guard.dl` | CI and dependency boundaries | Malformed config, weakened lint rules, cross-layer imports through aliases |
+| `examples/cli-switches.dl` | Command-line switches | Single-letter names, long names in parsers, global switch reuse, a reserved switch owner, one meaning per letter |
 | `examples/correctness.dl` | Code hygiene and shape | Lint suppressions, parameter and function-body limits, redundant unit returns, bare `JSON.parse`, production `.unwrap()` |
 | `examples/data-registry.dl` | Ownership registries | Command owners, file references, specifications and paired changes |
 | `examples/dead-code.dl` | Reachability and unused code | Unused exported symbols, unused internal modules, unused private functions, unreachable call subgraphs |

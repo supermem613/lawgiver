@@ -10,6 +10,7 @@ Select **Cases** to see what the law accepts and what it reports.
 | --- | --- |
 | [Architecture](#architecture) | Keep dependency layers, public APIs and host bridges separate. |
 | [Ownership](#ownership) | Give a parser, schema, file write or command one owner. |
+| [Command-line switches](#command-line-switches) | Keep switch names short and give each letter one meaning. |
 | [Manifests and releases](#manifests-and-releases) | Check package metadata, workspace settings and version compatibility. |
 | [CI and deployment](#ci-and-deployment) | Preserve required checks and control deployment settings. |
 | [Change contracts](#change-contracts) | Pair implementation changes with the right specification or test. |
@@ -48,6 +49,16 @@ Select **Cases** to see what the law accepts and what it reports.
 | [`registry/no-duplicate-command-owners`](../examples/data-registry.dl#L24) | Give each CLI command one entry ID in the ownership registry. | [Cases](../examples/data-registry.test.toml#L64) |
 | [`app/settings-writer`](../examples/architecture.dl#L118) | Reserve `fs.writeFileSync` calls with the literal path `settings.json` for the settings store. | [Cases](../examples/architecture.test.toml#L196) |
 | [`storage/format-owner`](../examples/architecture.dl#L129) | Keep the definition of `FORMAT_VERSION` in `src/format.rs` instead of other Rust source modules. | [Cases](../examples/architecture.test.toml#L223) |
+
+## Command-line switches
+
+| Law | Purpose | Tests |
+| --- | --- | --- |
+| [`cli/single-letter-switches`](../examples/cli-switches.dl#L7) | Require one dash and one letter or digit for each published switch. | [Cases](../examples/cli-switches.test.toml#L8) |
+| [`cli/no-long-switch-in-parser`](../examples/cli-switches.dl#L22) | Find long switches that a Rust parser accepts and the catalog omits. | [Cases](../examples/cli-switches.test.toml#L35) |
+| [`cli/no-global-switch-reuse`](../examples/cli-switches.dl#L48) | Stop a command from giving a global switch a second meaning. | [Cases](../examples/cli-switches.test.toml#L70) |
+| [`cli/reserved-switch-owner`](../examples/cli-switches.dl#L64) | Let one module read a reserved switch such as `-z`. | [Cases](../examples/cli-switches.test.toml#L97) |
+| [`cli/switch-one-meaning`](../examples/cli-switches.dl#L81) | Keep one meaning and one value shape for shared switches such as `-n`, `-f` and `-m`. | [Cases](../examples/cli-switches.test.toml#L126) |
 
 ## Manifests and releases
 

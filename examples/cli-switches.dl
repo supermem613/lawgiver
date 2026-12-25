@@ -1,0 +1,111 @@
+@schema 1
+
+// These laws read a command catalog. Change the file name and node paths to match your own:
+// { "globalSwitches": [{ "name", "takesValue", "summary" }],
+//   "commands": [{ "name", "switches": [{ "name", "takesValue", "summary" }] }] }
+
+@law cli/single-letter-switches
+@severity error
+@message "A published switch must be one dash and one letter or digit."
+@fix "Use a free single-letter switch and delete the long name."
+@lang any
+
+violation(File, Line, 1, Name) :-
+    data_scalar(File, Line, NodePath, Name, "string"),
+    matches(File, "(^|/)cli-catalog\\.json$"),
+    matches(NodePath, "^(globalSwitches|commands\\[\\d+\\]\\.switches)\\[\\d+\\]\\.name$"),
+    !matches(Name, "^-[A-Za-z0-9]$").
+
+// A catalog check cannot see a switch that the parser accepts and the catalog omits. A file counts
+// as a parser when its production code names a single-letter switch, so a file that only builds
+// arguments for another program does not match.
+@law cli/no-long-switch-in-parser
+@severity error
+@message "A switch parser accepts a long or multiple-letter switch."
+@fix "Delete the long name. If the file builds arguments for another program, move them to their own file."
+@lang rust
+
+in_test_module(File, Line) :-
+    string_lit(File, Line, _, _),
+    rust_mod(File, ModLine, _, _, true, true),
+    ModLine < Line.
+
+production_switch(File, Line, Col, Text) :-
+    string_lit(File, Line, Col, Text),
+    starts_with(File, "src/"),
+    matches(Text, "^-{1,2}[A-Za-z0-9_]"),
+    !in_test_module(File, Line).
+
+parses_switches(File) :-
+    production_switch(File, _, _, Text),
+    matches(Text, "^-[A-Za-z0-9]$").
+
+violation(File, Line, Col, Text) :-
+    parses_switches(File),
+    production_switch(File, Line, Col, Text),
+    matches(Text, "^(--[A-Za-z_]|-[A-Za-z][A-Za-z0-9])[A-Za-z0-9_=-]*$").
+
+@law cli/no-global-switch-reuse
+@severity error
+@message "A command gives a second meaning to a global switch."
+@fix "Choose a free letter for the command. A global switch means the same thing everywhere."
+@lang any
+
+global_switch(File, Name) :-
+    data_scalar(File, _, NodePath, Name, "string"),
+    matches(File, "(^|/)cli-catalog\\.json$"),
+    matches(NodePath, "^globalSwitches\\[\\d+\\]\\.name$").
+
+violation(File, Line, 1, Name) :-
+    global_switch(File, Name),
+    data_scalar(File, Line, NodePath, Name, "string"),
+    matches(NodePath, "^commands\\[\\d+\\]\\.switches\\[\\d+\\]\\.name$").
+
+@law cli/reserved-switch-owner
+@severity error
+@message "Only src/perf.rs may read the performance switch -z."
+@fix "Choose another letter, or call the performance module."
+@lang rust
+
+in_test_module(File, Line) :-
+    string_lit(File, Line, _, _),
+    rust_mod(File, ModLine, _, _, true, true),
+    ModLine < Line.
+
+violation(File, Line, Col, "-z") :-
+    string_lit(File, Line, Col, "-z"),
+    starts_with(File, "src/"),
+    File != "src/perf.rs",
+    !in_test_module(File, Line).
+
+@law cli/switch-one-meaning
+@severity error
+@message "A shared switch does not have its reserved meaning."
+@fix "Start the summary with the reserved verb and match the value shape, or choose another letter."
+@lang any
+
+// Switch, whether it takes a value, and the required start of its summary.
+reserved("-n", "false", "^Preview ").
+reserved("-f", "false", "^Force ").
+reserved("-m", "true", "^Maximum ").
+
+command_switch(File, Line, Name, TakesValue, Summary) :-
+    matches(File, "(^|/)cli-catalog\\.json$"),
+    data_array_item(File, _, List, _, Item, "object"),
+    matches(List, "^commands\\[\\d+\\]\\.switches$"),
+    data_field(File, Line, Item, "name", NamePath, _),
+    data_scalar(File, _, NamePath, Name, _),
+    data_field(File, _, Item, "takesValue", ValuePath, _),
+    data_scalar(File, _, ValuePath, TakesValue, _),
+    data_field(File, _, Item, "summary", SummaryPath, _),
+    data_scalar(File, _, SummaryPath, Summary, _).
+
+violation(File, Line, 1, Name) :-
+    command_switch(File, Line, Name, _, Summary),
+    reserved(Name, _, Meaning),
+    !matches(Summary, Meaning).
+
+violation(File, Line, 1, Name) :-
+    command_switch(File, Line, Name, TakesValue, _),
+    reserved(Name, Expected, _),
+    TakesValue != Expected.
