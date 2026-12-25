@@ -33,7 +33,7 @@ use lawgiver_core::cache::{
     stat_snapshot_path, CacheStats, CachedGitStatus, FlatCache, SnapshotFileStat,
     WorkspaceSnapshotHeader, WorkspaceSnapshotInput,
 };
-use lawgiver_core::extractor::{ExtractInput, Extractor};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     relation_has_file_col0, ColumnSpec, FactDatabase, FactRelation, FactValue, FileFacts, RawFact,
     RawValue, RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
@@ -1915,26 +1915,28 @@ impl ExtractorRegistry {
             content_hash: &content_hash,
         };
         // The per-file cache serves other law sets, so its entries must hold every fact.
-        let facts = if use_per_file_cache {
-            extractor.extract(&input)?
-        } else {
-            extractor.extract_needed(&input, &|rel| {
-                fact_needed_for_path(
-                    rel,
-                    rel_path,
-                    options.law_demands.as_deref(),
-                    demanded_relations,
-                    need_scc,
-                )
-            })?
+        let needed = |rel: &str| {
+            fact_needed_for_path(
+                rel,
+                rel_path,
+                options.law_demands.as_deref(),
+                demanded_relations,
+                need_scc,
+            )
         };
+        let mut facts = if use_per_file_cache {
+            FactSink::all()
+        } else {
+            FactSink::new(&needed)
+        };
+        extractor.extract(&input, &mut facts)?;
         let mut file_facts = FileFacts {
             path: rel_path.clone(),
             language: extractor.language().to_owned(),
             extractor_id: extractor.id().to_owned(),
             extractor_version: extractor.version().to_owned(),
             content_hash,
-            facts,
+            facts: facts.into_facts(),
         };
         if use_per_file_cache {
             if let Some(cache) = cache {
@@ -1942,19 +1944,7 @@ impl ExtractorRegistry {
                     writes.fetch_add(1, Ordering::Relaxed);
                 }
             }
-        }
-        if demanded_relations.is_some() || options.law_demands.is_some() {
-            let demands_slice = options.law_demands.as_deref();
-            let allowed_ref = demanded_relations;
-            file_facts.facts.retain(|fact| {
-                fact_needed_for_path(
-                    fact.relation.as_str(),
-                    rel_path,
-                    demands_slice,
-                    allowed_ref,
-                    need_scc,
-                )
-            });
+            file_facts.facts.retain(|fact| needed(&fact.relation));
         }
         Ok(Some(file_facts))
     }
@@ -2069,8 +2059,9 @@ impl ExtractorRegistry {
                     source,
                     content_hash: &content_hash,
                 };
-                let facts = extractor.extract(&input)?;
-                for fact in &facts {
+                let mut facts = FactSink::all();
+                extractor.extract(&input, &mut facts)?;
+                for fact in &facts.into_facts() {
                     db.insert_raw(fact);
                 }
             }
@@ -2109,9 +2100,10 @@ impl ExtractorRegistry {
                 source,
                 content_hash: &content_hash,
             };
-            let facts = extractor.extract(&input)?;
-            for fact in facts {
-                if fact.relation == REL_DATA_VALUE && fact.args.len() == 3 {
+            let mut facts = FactSink::new(&|rel| rel == REL_DATA_VALUE);
+            extractor.extract(&input, &mut facts)?;
+            for fact in facts.into_facts() {
+                if fact.args.len() == 3 {
                     db.insert_raw(&RawFact::new(REL_GIT_BASE_DATA_VALUE, fact.args));
                 }
             }
@@ -2198,9 +2190,10 @@ impl ExtractorRegistry {
                 source: &source,
                 content_hash: &content_hash,
             };
-            let facts = extractor.extract(&input)?;
-            for fact in facts {
-                if fact.relation == REL_DATA_VALUE && fact.args.len() == 3 {
+            let mut facts = FactSink::new(&|rel| rel == REL_DATA_VALUE);
+            extractor.extract(&input, &mut facts)?;
+            for fact in facts.into_facts() {
+                if fact.args.len() == 3 {
                     db.insert_raw(&RawFact::new(REL_GIT_BASE_DATA_VALUE, fact.args));
                 }
             }

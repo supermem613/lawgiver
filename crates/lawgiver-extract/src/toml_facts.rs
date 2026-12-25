@@ -1,6 +1,6 @@
-use lawgiver_core::extractor::{ExtractInput, Extractor};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawFact, RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
+    RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
     REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_LINE_COUNT,
     REL_TOML_PARSE_ERROR, REL_TOML_VALUE,
 };
@@ -67,23 +67,24 @@ impl Extractor for TomlExtractor {
         &self.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        let mut facts = Vec::new();
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
         let line_count = input.source.lines().count() as i64;
-        facts.push(RawFact::new(
-            REL_FILE,
-            vec![RawValue::str(input.rel_path), RawValue::str("toml")],
-        ));
-        facts.push(RawFact::new(
-            REL_LINE_COUNT,
-            vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
-        ));
+        facts.push(REL_FILE, || {
+            vec![RawValue::str(input.rel_path), RawValue::str("toml")]
+        });
+        facts.push(REL_LINE_COUNT, || {
+            vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
+        });
+
+        if !facts.wants_beyond(&self.emits, &[REL_FILE, REL_LINE_COUNT]) {
+            return Ok(());
+        }
 
         let lines = LineIndex::new(input.source);
         match ImDocument::parse(input.source) {
             Ok(doc) => {
                 let root = convert_table(doc.as_table(), &lines, 1);
-                emit_data_documents(input.rel_path, Some(REL_TOML_VALUE), &[root], &mut facts);
+                emit_data_documents(input.rel_path, Some(REL_TOML_VALUE), &[root], facts);
             }
             Err(err) => {
                 let line = err
@@ -95,12 +96,12 @@ impl Extractor for TomlExtractor {
                     REL_TOML_PARSE_ERROR,
                     line,
                     err.message(),
-                    &mut facts,
+                    facts,
                 );
             }
         }
 
-        Ok(facts)
+        Ok(())
     }
 }
 
@@ -197,11 +198,13 @@ fn convert_value(val: &Value, lines: &LineIndex, fallback_line: i64) -> SpannedN
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::ExtractAll;
+    use lawgiver_core::facts::RawFact;
     use std::path::Path;
 
     fn extract(path: &str, src: &str) -> Vec<RawFact> {
         TomlExtractor::new()
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: path,
                 abs_path: Path::new(path),
                 source: src,

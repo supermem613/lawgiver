@@ -1,12 +1,13 @@
-use lawgiver_core::extractor::{ExtractInput, Extractor};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawFact, RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_COMMENT,
-    REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
+    RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_COMMENT, REL_DEF,
+    REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
     REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL,
     REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION, REL_TS_CALL_ARG, REL_TS_GLOBAL_ACCESS,
     REL_TS_JSX_ATTR,
 };
 use lawgiver_core::CoreError;
+
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AwaitExpression, BindingPatternKind, CallExpression, Declaration, DoWhileStatement,
@@ -97,36 +98,50 @@ impl Extractor for TsExtractor {
         &self.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        let mut facts = Vec::new();
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
         let line_count = input.source.lines().count() as i64;
-        facts.push(RawFact::new(
-            REL_FILE,
-            vec![RawValue::str(input.rel_path), RawValue::str("ts")],
-        ));
-        facts.push(RawFact::new(
-            REL_LINE_COUNT,
-            vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
-        ));
+        facts.push(REL_FILE, || {
+            vec![RawValue::str(input.rel_path), RawValue::str("ts")]
+        });
+        facts.push(REL_LINE_COUNT, || {
+            vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
+        });
 
         let line_starts = compute_line_starts(input.source);
-        extract_ts_comments_and_suppressions(input.rel_path, input.source, &mut facts);
+        if facts.wants(REL_COMMENT) || facts.wants(REL_SUPPRESSION) {
+            extract_ts_comments_and_suppressions(input.rel_path, input.source, facts);
+        }
+        let text_only = [REL_FILE, REL_LINE_COUNT, REL_COMMENT, REL_SUPPRESSION];
+        if !facts.wants_beyond(&self.emits, &text_only) {
+            return Ok(());
+        }
 
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(input.rel_path).unwrap_or_default();
         let parsed = Parser::new(&allocator, input.source, source_type).parse();
 
-        let process_calls = if parsed.errors.is_empty() {
+        let process_calls = if parsed.errors.is_empty() && facts.wants(REL_PROCESS_SPAWN) {
             collect_process_spawn_calls(&parsed.program)
         } else {
             BTreeMap::new()
         };
 
+        let needs_calls = [
+            REL_CALL,
+            REL_METHOD_CALL,
+            REL_CALL_EDGE,
+            REL_LOOP_CALL,
+            REL_TS_CALL_ARG,
+            REL_IGNORED_TEST,
+        ]
+        .into_iter()
+        .any(|relation| facts.wants(relation));
+        let needs_members = facts.wants(REL_TS_GLOBAL_ACCESS) || facts.wants(REL_IGNORED_TEST);
         let mut visitor = TsVisitor {
             rel_path: input.rel_path,
             source: input.source,
             line_starts: &line_starts,
-            facts: &mut facts,
+            facts,
             in_test: is_ts_test_path(input.rel_path),
             current_fn: None,
             loop_depth: 0,
@@ -136,26 +151,27 @@ impl Extractor for TsExtractor {
             process_spawn_offsets: BTreeSet::new(),
             value_imports: BTreeSet::new(),
             type_only_imports: BTreeSet::new(),
+            needs_calls,
+            needs_members,
         };
         visitor.visit_program(&parsed.program);
         for spec in visitor.type_only_imports {
             if !visitor.value_imports.contains(&spec) {
-                visitor.facts.push(RawFact::new(
-                    REL_IMPORT_TYPE,
-                    vec![RawValue::str(input.rel_path), RawValue::str(&spec)],
-                ));
+                visitor.facts.push(REL_IMPORT_TYPE, || {
+                    vec![RawValue::str(input.rel_path), RawValue::str(&spec)]
+                });
             }
         }
 
-        Ok(facts)
+        Ok(())
     }
 }
 
-struct TsVisitor<'a> {
+struct TsVisitor<'a, 'n> {
     rel_path: &'a str,
     source: &'a str,
     line_starts: &'a [usize],
-    facts: &'a mut Vec<RawFact>,
+    facts: &'a mut FactSink<'n>,
     in_test: bool,
     current_fn: Option<String>,
     loop_depth: i64,
@@ -165,9 +181,12 @@ struct TsVisitor<'a> {
     process_spawn_offsets: BTreeSet<u32>,
     value_imports: BTreeSet<String>,
     type_only_imports: BTreeSet<String>,
+    // Building callee and receiver names allocates for every call and member expression.
+    needs_calls: bool,
+    needs_members: bool,
 }
 
-impl<'a> TsVisitor<'a> {
+impl<'a, 'n> TsVisitor<'a, 'n> {
     fn offset_line_col(&self, offset: u32) -> (i64, i64) {
         let off = offset as usize;
         let idx = match self.line_starts.binary_search(&off) {
@@ -191,52 +210,48 @@ impl<'a> TsVisitor<'a> {
         }
         if let Some((module, api)) = self.process_calls.get(&offset).cloned() {
             let (line, col) = self.offset_line_col(offset);
-            self.facts.push(RawFact::new(
-                REL_PROCESS_SPAWN,
+            self.facts.push(REL_PROCESS_SPAWN, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::str(&module),
                     RawValue::str(&api),
-                ],
-            ));
+                ]
+            });
         }
     }
 
     fn push_export(&mut self, offset: u32, name: &str, kind: &str) {
         let (line, col) = self.offset_line_col(offset);
-        self.facts.push(RawFact::new(
-            REL_EXPORT,
+        self.facts.push(REL_EXPORT, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
                 RawValue::int(col),
                 RawValue::str(name),
                 RawValue::str(kind),
-            ],
-        ));
+            ]
+        });
     }
 
     fn push_loop_stmt(&mut self, offset: u32, kind: &str) {
         let (line, col) = self.offset_line_col(offset);
-        self.facts.push(RawFact::new(
-            REL_LOOP_STMT,
+        self.facts.push(REL_LOOP_STMT, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
                 RawValue::int(col),
                 RawValue::int(self.loop_depth),
                 RawValue::str(kind),
-            ],
-        ));
+            ]
+        });
     }
 
     fn push_loop_call(&mut self, line: i64, col: i64, callee: &str) {
         let depth = self.loop_depth + self.callback_loop_depth;
         if depth > 0 {
-            self.facts.push(RawFact::new(
-                REL_LOOP_CALL,
+            self.facts.push(REL_LOOP_CALL, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -244,16 +259,18 @@ impl<'a> TsVisitor<'a> {
                     RawValue::str(callee),
                     RawValue::int(depth),
                     RawValue::bool(self.in_test),
-                ],
-            ));
+                ]
+            });
         }
     }
 
     fn push_call_args(&mut self, line: i64, col: i64, callee: &str, args: &[Argument<'_>]) {
+        if !self.facts.wants(REL_TS_CALL_ARG) {
+            return;
+        }
         for (idx, arg) in args.iter().enumerate() {
             let (kind, text) = classify_ts_call_arg(arg, self.source);
-            self.facts.push(RawFact::new(
-                REL_TS_CALL_ARG,
+            self.facts.push(REL_TS_CALL_ARG, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -263,8 +280,8 @@ impl<'a> TsVisitor<'a> {
                     RawValue::str(kind),
                     RawValue::str(text),
                     RawValue::bool(self.in_test),
-                ],
-            ));
+                ]
+            });
         }
     }
 }
@@ -367,7 +384,7 @@ fn classify_ts_expr_arg(expr: &Expression<'_>, source: &str) -> (&'static str, S
     }
 }
 
-impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
+impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     fn visit_import_declaration(&mut self, node: &ImportDeclaration<'b>) {
         let spec = node.source.value.as_str();
         let is_type_only = node.import_kind == ImportOrExportKind::Type
@@ -386,10 +403,9 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
         } else {
             self.value_imports.insert(spec.to_owned());
         }
-        self.facts.push(RawFact::new(
-            REL_IMPORT,
-            vec![RawValue::str(self.rel_path), RawValue::str(spec)],
-        ));
+        self.facts.push(REL_IMPORT, || {
+            vec![RawValue::str(self.rel_path), RawValue::str(spec)]
+        });
         match &node.specifiers {
             Some(specs) if !specs.is_empty() => {
                 for item in specs {
@@ -400,25 +416,23 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                         ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => "default",
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => "*",
                     };
-                    self.facts.push(RawFact::new(
-                        REL_IMPORT_SYMBOL,
+                    self.facts.push(REL_IMPORT_SYMBOL, || {
                         vec![
                             RawValue::str(self.rel_path),
                             RawValue::str(spec),
                             RawValue::str(sym),
-                        ],
-                    ));
+                        ]
+                    });
                 }
             }
             _ => {
-                self.facts.push(RawFact::new(
-                    REL_IMPORT_SYMBOL,
+                self.facts.push(REL_IMPORT_SYMBOL, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::str(spec),
                         RawValue::str("*"),
-                    ],
-                ));
+                    ]
+                });
             }
         }
         walk::walk_import_declaration(self, node);
@@ -427,10 +441,9 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
     fn visit_import_expression(&mut self, node: &ImportExpression<'b>) {
         if let Some(spec) = static_string_expr(&node.source) {
             self.value_imports.insert(spec.clone());
-            self.facts.push(RawFact::new(
-                REL_IMPORT,
-                vec![RawValue::str(self.rel_path), RawValue::str(spec)],
-            ));
+            self.facts.push(REL_IMPORT, || {
+                vec![RawValue::str(self.rel_path), RawValue::str(spec)]
+            });
         }
         walk::walk_import_expression(self, node);
     }
@@ -449,20 +462,18 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
             } else {
                 self.value_imports.insert(spec.to_owned());
             }
-            self.facts.push(RawFact::new(
-                REL_IMPORT,
-                vec![RawValue::str(self.rel_path), RawValue::str(spec)],
-            ));
+            self.facts.push(REL_IMPORT, || {
+                vec![RawValue::str(self.rel_path), RawValue::str(spec)]
+            });
             for s in &node.specifiers {
                 let imported = s.local.name().as_str();
-                self.facts.push(RawFact::new(
-                    REL_IMPORT_SYMBOL,
+                self.facts.push(REL_IMPORT_SYMBOL, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::str(spec),
                         RawValue::str(imported),
-                    ],
-                ));
+                    ]
+                });
             }
         }
         for s in &node.specifiers {
@@ -545,18 +556,16 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
         } else {
             self.value_imports.insert(spec.to_owned());
         }
-        self.facts.push(RawFact::new(
-            REL_IMPORT,
-            vec![RawValue::str(self.rel_path), RawValue::str(spec)],
-        ));
-        self.facts.push(RawFact::new(
-            REL_IMPORT_SYMBOL,
+        self.facts.push(REL_IMPORT, || {
+            vec![RawValue::str(self.rel_path), RawValue::str(spec)]
+        });
+        self.facts.push(REL_IMPORT_SYMBOL, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::str(spec),
                 RawValue::str("*"),
-            ],
-        ));
+            ]
+        });
         let name = node
             .exported
             .as_ref()
@@ -575,17 +584,15 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
             let param_count =
                 (node.params.items.len() + usize::from(node.params.rest.is_some())) as i64;
             let body_lines = self.span_lines(node.span.start, node.span.end);
-            self.facts.push(RawFact::new(
-                REL_DEF,
+            self.facts.push(REL_DEF, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::str(&name),
-                ],
-            ));
-            self.facts.push(RawFact::new(
-                REL_FN_META,
+                ]
+            });
+            self.facts.push(REL_FN_META, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -595,8 +602,8 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                     RawValue::bool(self.in_export),
                     RawValue::int(param_count),
                     RawValue::int(body_lines),
-                ],
-            ));
+                ]
+            });
             self.current_fn = Some(name);
         }
         // Nested functions inside an exported function are not themselves exported.
@@ -619,17 +626,15 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                             + usize::from(arrow.params.rest.is_some()))
                             as i64;
                         let body_lines = self.span_lines(arrow.span.start, arrow.span.end);
-                        self.facts.push(RawFact::new(
-                            REL_DEF,
+                        self.facts.push(REL_DEF, || {
                             vec![
                                 RawValue::str(self.rel_path),
                                 RawValue::int(line),
                                 RawValue::int(col),
                                 RawValue::str(&name),
-                            ],
-                        ));
-                        self.facts.push(RawFact::new(
-                            REL_FN_META,
+                            ]
+                        });
+                        self.facts.push(REL_FN_META, || {
                             vec![
                                 RawValue::str(self.rel_path),
                                 RawValue::int(line),
@@ -639,8 +644,8 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                                 RawValue::bool(self.in_export),
                                 RawValue::int(param_count),
                                 RawValue::int(body_lines),
-                            ],
-                        ));
+                            ]
+                        });
                         self.current_fn = Some(name);
                     }
                     Expression::FunctionExpression(func) => {
@@ -650,17 +655,15 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                             + usize::from(func.params.rest.is_some()))
                             as i64;
                         let body_lines = self.span_lines(func.span.start, func.span.end);
-                        self.facts.push(RawFact::new(
-                            REL_DEF,
+                        self.facts.push(REL_DEF, || {
                             vec![
                                 RawValue::str(self.rel_path),
                                 RawValue::int(line),
                                 RawValue::int(col),
                                 RawValue::str(&name),
-                            ],
-                        ));
-                        self.facts.push(RawFact::new(
-                            REL_FN_META,
+                            ]
+                        });
+                        self.facts.push(REL_FN_META, || {
                             vec![
                                 RawValue::str(self.rel_path),
                                 RawValue::int(line),
@@ -670,8 +673,8 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                                 RawValue::bool(self.in_export),
                                 RawValue::int(param_count),
                                 RawValue::int(body_lines),
-                            ],
-                        ));
+                            ]
+                        });
                         self.current_fn = Some(name);
                     }
                     _ => {}
@@ -722,15 +725,14 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
     fn visit_await_expression(&mut self, node: &AwaitExpression<'b>) {
         if self.loop_depth > 0 {
             let (line, col) = self.offset_line_col(node.span.start);
-            self.facts.push(RawFact::new(
-                REL_AWAIT_IN_LOOP,
+            self.facts.push(REL_AWAIT_IN_LOOP, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::int(self.loop_depth),
-                ],
-            ));
+                ]
+            });
         }
         walk::walk_await_expression(self, node);
     }
@@ -739,16 +741,15 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
         if let Expression::Identifier(id) = &node.callee {
             let (line, col) = self.offset_line_col(node.span.start);
             let callee = format!("new {}", id.name.as_str());
-            self.facts.push(RawFact::new(
-                REL_CALL,
+            self.facts.push(REL_CALL, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::str(&callee),
                     RawValue::bool(self.in_test),
-                ],
-            ));
+                ]
+            });
             self.push_loop_call(line, col, &callee);
         }
         walk::walk_new_expression(self, node);
@@ -758,35 +759,33 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
         let (line, col) = self.offset_line_col(node.span.start);
         self.push_process_spawn(node.span.start);
         match &node.callee {
+            _ if !self.needs_calls => {}
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
-                self.facts.push(RawFact::new(
-                    REL_CALL,
+                self.facts.push(REL_CALL, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
                         RawValue::int(col),
                         RawValue::str(name),
                         RawValue::bool(self.in_test),
-                    ],
-                ));
+                    ]
+                });
                 if let Some(caller) = &self.current_fn {
-                    self.facts.push(RawFact::new(
-                        REL_CALL_EDGE,
-                        vec![RawValue::str(caller), RawValue::str(name)],
-                    ));
+                    self.facts.push(REL_CALL_EDGE, || {
+                        vec![RawValue::str(caller), RawValue::str(name)]
+                    });
                 }
                 self.push_loop_call(line, col, name);
                 if name == "xit" || name == "xdescribe" || name == "xtest" {
-                    self.facts.push(RawFact::new(
-                        REL_IGNORED_TEST,
+                    self.facts.push(REL_IGNORED_TEST, || {
                         vec![
                             RawValue::str(self.rel_path),
                             RawValue::int(line),
                             RawValue::int(col),
                             RawValue::str(name),
-                        ],
-                    ));
+                        ]
+                    });
                 }
                 self.push_call_args(line, col, name, &node.arguments);
             }
@@ -794,8 +793,7 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                 let receiver = expr_chain(&member.object);
                 let method = member.property.name.as_str();
                 let full = format!("{receiver}.{method}");
-                self.facts.push(RawFact::new(
-                    REL_METHOD_CALL,
+                self.facts.push(REL_METHOD_CALL, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
@@ -803,23 +801,21 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                         RawValue::str(method),
                         RawValue::str(&receiver),
                         RawValue::bool(self.in_test),
-                    ],
-                ));
-                self.facts.push(RawFact::new(
-                    REL_CALL,
+                    ]
+                });
+                self.facts.push(REL_CALL, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
                         RawValue::int(col),
                         RawValue::str(&full),
                         RawValue::bool(self.in_test),
-                    ],
-                ));
+                    ]
+                });
                 if let Some(caller) = &self.current_fn {
-                    self.facts.push(RawFact::new(
-                        REL_CALL_EDGE,
-                        vec![RawValue::str(caller), RawValue::str(&full)],
-                    ));
+                    self.facts.push(REL_CALL_EDGE, || {
+                        vec![RawValue::str(caller), RawValue::str(&full)]
+                    });
                 }
                 self.push_loop_call(line, col, &full);
                 self.push_call_args(line, col, &full, &node.arguments);
@@ -855,15 +851,14 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
             let name_str = name.as_ref();
             if name_str != "constructor" {
                 let (line, col) = self.offset_line_col(node.key.span().start);
-                self.facts.push(RawFact::new(
-                    REL_DEF,
+                self.facts.push(REL_DEF, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
                         RawValue::int(col),
                         RawValue::str(name_str),
-                    ],
-                ));
+                    ]
+                });
             }
         }
         walk::walk_method_definition(self, node);
@@ -876,15 +871,14 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
         ) {
             if let Some(name) = node.key.static_name() {
                 let (line, col) = self.offset_line_col(node.key.span().start);
-                self.facts.push(RawFact::new(
-                    REL_DEF,
+                self.facts.push(REL_DEF, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
                         RawValue::int(col),
                         RawValue::str(name.as_ref()),
-                    ],
-                ));
+                    ]
+                });
             }
         }
         walk::walk_property_definition(self, node);
@@ -892,32 +886,31 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
 
     fn visit_member_expression(&mut self, node: &MemberExpression<'b>) {
         match node {
+            _ if !self.needs_members => {}
             MemberExpression::StaticMemberExpression(member) => {
                 let receiver = expr_chain(&member.object);
                 let prop = member.property.name.as_str();
                 if receiver == "window" || receiver == "globalThis" {
                     let (line, col) = self.offset_line_col(member.span.start);
-                    self.facts.push(RawFact::new(
-                        REL_TS_GLOBAL_ACCESS,
+                    self.facts.push(REL_TS_GLOBAL_ACCESS, || {
                         vec![
                             RawValue::str(self.rel_path),
                             RawValue::int(line),
                             RawValue::int(col),
                             RawValue::str(format!("{receiver}.{prop}")),
-                        ],
-                    ));
+                        ]
+                    });
                 }
                 if is_ignored_test_member(&receiver, prop) {
                     let (line, col) = self.offset_line_col(member.span.start);
-                    self.facts.push(RawFact::new(
-                        REL_IGNORED_TEST,
+                    self.facts.push(REL_IGNORED_TEST, || {
                         vec![
                             RawValue::str(self.rel_path),
                             RawValue::int(line),
                             RawValue::int(col),
                             RawValue::str(format!("{receiver}.{prop}")),
-                        ],
-                    ));
+                        ]
+                    });
                 }
             }
             MemberExpression::ComputedMemberExpression(member) => {
@@ -925,15 +918,14 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                     let receiver = expr_chain(&member.object);
                     if is_ignored_test_member(&receiver, &prop) {
                         let (line, col) = self.offset_line_col(member.span.start);
-                        self.facts.push(RawFact::new(
-                            REL_IGNORED_TEST,
+                        self.facts.push(REL_IGNORED_TEST, || {
                             vec![
                                 RawValue::str(self.rel_path),
                                 RawValue::int(line),
                                 RawValue::int(col),
                                 RawValue::str(format!("{receiver}.{prop}")),
-                            ],
-                        ));
+                            ]
+                        });
                     }
                 }
             }
@@ -958,8 +950,7 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                     _ => String::new(),
                 };
                 let (line, col) = self.offset_line_col(a.span.start);
-                self.facts.push(RawFact::new(
-                    REL_TS_JSX_ATTR,
+                self.facts.push(REL_TS_JSX_ATTR, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
@@ -967,24 +958,26 @@ impl<'a, 'b> Visit<'b> for TsVisitor<'a> {
                         RawValue::str(&tag),
                         RawValue::str(&attr_name),
                         RawValue::str(value),
-                    ],
-                ));
+                    ]
+                });
             }
         }
         walk::walk_jsx_opening_element(self, node);
     }
 
     fn visit_string_literal(&mut self, node: &StringLiteral<'b>) {
+        if !self.facts.wants(REL_STRING_LIT) {
+            return;
+        }
         let (line, col) = self.offset_line_col(node.span.start);
-        self.facts.push(RawFact::new(
-            REL_STRING_LIT,
+        self.facts.push(REL_STRING_LIT, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
                 RawValue::int(col),
                 RawValue::str(node.value.as_str()),
-            ],
-        ));
+            ]
+        });
     }
 
     fn visit_statement(&mut self, node: &Statement<'b>) {
@@ -1069,7 +1062,7 @@ fn is_ignored_test_member(receiver: &str, prop: &str) -> bool {
         )
 }
 
-fn extract_ts_comments_and_suppressions(rel_path: &str, source: &str, facts: &mut Vec<RawFact>) {
+fn extract_ts_comments_and_suppressions(rel_path: &str, source: &str, facts: &mut FactSink<'_>) {
     for (idx, line) in source.lines().enumerate() {
         let trimmed = line.trim();
         let is_comment =
@@ -1079,30 +1072,28 @@ fn extract_ts_comments_and_suppressions(rel_path: &str, source: &str, facts: &mu
         }
         let line_no = (idx + 1) as i64;
         let col = (line.len() - line.trim_start().len() + 1) as i64;
-        facts.push(RawFact::new(
-            REL_COMMENT,
+        facts.push(REL_COMMENT, || {
             vec![
                 RawValue::str(rel_path),
                 RawValue::int(line_no),
                 RawValue::int(col),
                 RawValue::str(trimmed),
-            ],
-        ));
+            ]
+        });
         if trimmed.contains("eslint-disable")
             || trimmed.contains("oxlint-disable")
             || trimmed.contains("@ts-ignore")
             || trimmed.contains("@ts-expect-error")
             || trimmed.contains("@ts-nocheck")
         {
-            facts.push(RawFact::new(
-                REL_SUPPRESSION,
+            facts.push(REL_SUPPRESSION, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
                     RawValue::int(col),
                     RawValue::str(trimmed),
-                ],
-            ));
+                ]
+            });
         }
     }
 }

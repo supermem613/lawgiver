@@ -1,5 +1,5 @@
-use lawgiver_core::extractor::{ExtractInput, Extractor};
-use lawgiver_core::facts::{RawFact, RelationDomain};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
+use lawgiver_core::facts::RelationDomain;
 use lawgiver_core::CoreError;
 use tree_sitter::Node;
 
@@ -53,32 +53,34 @@ impl Extractor for CSharpExtractor {
         &self.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        let mut facts = base_file_facts(input.rel_path, "csharp", input.source, false);
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
+        base_file_facts(input.rel_path, "csharp", input.source, false, facts);
         let Some(tree) = parse_source(
             tree_sitter_c_sharp::LANGUAGE.into(),
             input.source,
             input.rel_path,
+            &self.emits,
+            facts,
         )?
         else {
-            return Ok(facts);
+            return Ok(());
         };
         let mut ctx = WalkCtx {
             rel_path: input.rel_path,
             source: input.source,
-            facts: &mut facts,
+            facts,
             in_test: is_generic_test_path(input.rel_path),
             current_fn: None,
             loop_depth: 0,
         };
         walk_csharp(tree.root_node(), &mut ctx);
-        Ok(facts)
+        Ok(())
     }
 }
 
 // ---------- C# Walker ----------
 
-fn walk_csharp(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
+fn walk_csharp(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
     match node.kind() {
         "using_directive" => {
             let raw = ctx.text(node).trim();

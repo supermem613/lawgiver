@@ -1,6 +1,6 @@
-use lawgiver_core::extractor::{ExtractInput, Extractor};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawFact, RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
+    RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
     REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_JSON_PARSE_ERROR,
     REL_JSON_VALUE, REL_LINE_COUNT,
 };
@@ -66,25 +66,26 @@ impl Extractor for JsonExtractor {
         &self.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        let mut facts = Vec::new();
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
         let line_count = input.source.lines().count() as i64;
-        facts.push(RawFact::new(
-            REL_FILE,
-            vec![RawValue::str(input.rel_path), RawValue::str("json")],
-        ));
-        facts.push(RawFact::new(
-            REL_LINE_COUNT,
-            vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
-        ));
+        facts.push(REL_FILE, || {
+            vec![RawValue::str(input.rel_path), RawValue::str("json")]
+        });
+        facts.push(REL_LINE_COUNT, || {
+            vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
+        });
+
+        if !facts.wants_beyond(&self.emits, &[REL_FILE, REL_LINE_COUNT]) {
+            return Ok(());
+        }
 
         // Strip JSONC comments (`//`, `/* */`) and trailing commas while preserving newlines
         // so strict RFC 8259 validation and spanned line numbers stay exact.
         let cleaned = match strip_jsonc(input.source) {
             Ok(text) => text,
             Err((line, msg)) => {
-                emit_data_parse_error(input.rel_path, REL_JSON_PARSE_ERROR, line, &msg, &mut facts);
-                return Ok(facts);
+                emit_data_parse_error(input.rel_path, REL_JSON_PARSE_ERROR, line, &msg, facts);
+                return Ok(());
             }
         };
 
@@ -97,9 +98,9 @@ impl Extractor for JsonExtractor {
                     REL_JSON_PARSE_ERROR,
                     (err.line() as i64).max(1),
                     &err.to_string(),
-                    &mut facts,
+                    facts,
                 );
-                return Ok(facts);
+                return Ok(());
             }
         };
 
@@ -107,16 +108,18 @@ impl Extractor for JsonExtractor {
         let mut parser = SpannedJsonParser::new(&cleaned, &lines);
         match parser.parse_value() {
             Ok(root) => {
-                emit_data_documents(input.rel_path, None, &[root], &mut facts);
+                emit_data_documents(input.rel_path, None, &[root], facts);
                 // Emit legacy `json_value` directly from serde_json::Value to preserve exact
                 // `serde_json::Number::to_string()` formatting and last-key-wins semantics.
-                flatten_legacy_json_value(input.rel_path, "", &validated, &mut facts);
+                if facts.wants(REL_JSON_VALUE) {
+                    flatten_legacy_json_value(input.rel_path, "", &validated, facts);
+                }
             }
             Err((line, msg)) => {
-                emit_data_parse_error(input.rel_path, REL_JSON_PARSE_ERROR, line, &msg, &mut facts);
+                emit_data_parse_error(input.rel_path, REL_JSON_PARSE_ERROR, line, &msg, facts);
             }
         }
-        Ok(facts)
+        Ok(())
     }
 }
 
@@ -126,7 +129,7 @@ fn flatten_legacy_json_value(
     rel_path: &str,
     prefix: &str,
     val: &serde_json::Value,
-    facts: &mut Vec<RawFact>,
+    facts: &mut FactSink<'_>,
 ) {
     match val {
         serde_json::Value::Object(map) => {
@@ -146,34 +149,31 @@ fn flatten_legacy_json_value(
             }
         }
         serde_json::Value::String(s) => {
-            facts.push(RawFact::new(
-                REL_JSON_VALUE,
+            facts.push(REL_JSON_VALUE, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::str(prefix),
                     RawValue::str(s),
-                ],
-            ));
+                ]
+            });
         }
         serde_json::Value::Number(n) => {
-            facts.push(RawFact::new(
-                REL_JSON_VALUE,
+            facts.push(REL_JSON_VALUE, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::str(prefix),
                     RawValue::str(n.to_string()),
-                ],
-            ));
+                ]
+            });
         }
         serde_json::Value::Bool(b) => {
-            facts.push(RawFact::new(
-                REL_JSON_VALUE,
+            facts.push(REL_JSON_VALUE, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::str(prefix),
                     RawValue::str(if *b { "true" } else { "false" }),
-                ],
-            ));
+                ]
+            });
         }
         serde_json::Value::Null => {}
     }
@@ -353,6 +353,7 @@ impl<'a> SpannedJsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::ExtractAll;
     use std::path::Path;
 
     #[test]
@@ -360,7 +361,7 @@ mod tests {
         let ext = JsonExtractor::new();
         let src = "{\n  \"name\": \"demo\",\n  \"items\": [\"a\", \"b\"],\n  \"nested\": [\n    {\"id\": \"p1\", \"refs\": [\"x.rs\"]}\n  ]\n}\n";
         let facts = ext
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: "manifest.json",
                 abs_path: Path::new("manifest.json"),
                 source: src,
@@ -407,7 +408,7 @@ mod tests {
         }));
 
         let bad = ext
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: "broken.json",
                 abs_path: Path::new("broken.json"),
                 source: "{ bad json",
@@ -423,7 +424,7 @@ mod tests {
         let ext = JsonExtractor::new();
         let src = "{\n  \"a.b\": 1,\n  \"a\": { \"b\": 2 },\n  \"n1\": 1.00,\n  \"n2\": 1e2,\n  \"dup\": \"first\",\n  \"dup\": \"second\"\n}\n";
         let facts = ext
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: "edge.json",
                 abs_path: Path::new("edge.json"),
                 source: src,
@@ -477,7 +478,7 @@ mod tests {
             "}\n"
         );
         let facts = ext
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: ".oxlintrc.json",
                 abs_path: Path::new(".oxlintrc.json"),
                 source: src,
@@ -518,7 +519,7 @@ mod tests {
 
         // Unterminated block comment must fail closed with parse error on its start line.
         let unterminated = ext
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: "broken.jsonc",
                 abs_path: Path::new("broken.jsonc"),
                 source: "{\n  /* never closed\n  \"a\": 1\n}\n",
@@ -531,7 +532,7 @@ mod tests {
 
         // Double comma must still fail closed.
         let double_comma = ext
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: "double.jsonc",
                 abs_path: Path::new("double.jsonc"),
                 source: "{\"a\": 1, ,}",

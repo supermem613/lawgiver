@@ -1,4 +1,5 @@
-use lawgiver_core::facts::{RawFact, RawValue, REL_COMMENT};
+use lawgiver_core::extractor::FactSink;
+use lawgiver_core::facts::{RawValue, REL_COMMENT};
 
 struct PendingLineBlock {
     start_line: i64,
@@ -7,21 +8,16 @@ struct PendingLineBlock {
     text: String,
 }
 
-fn flush_pending(
-    rel_path: &str,
-    pending: &mut Option<PendingLineBlock>,
-    facts: &mut Vec<RawFact>,
-) {
+fn flush_pending(rel_path: &str, pending: &mut Option<PendingLineBlock>, facts: &mut FactSink<'_>) {
     if let Some(block) = pending.take() {
-        facts.push(RawFact::new(
-            REL_COMMENT,
+        facts.push(REL_COMMENT, || {
             vec![
                 RawValue::str(rel_path),
                 RawValue::int(block.start_line),
                 RawValue::int(block.start_col),
                 RawValue::str(block.text),
-            ],
-        ));
+            ]
+        });
     }
 }
 
@@ -34,7 +30,7 @@ fn is_rust_doc_line_comment(text: &str) -> bool {
 /// without misreading Rust lifetimes (`'a`, `'static`), and emits `comment(File, Line, Col, Text)`
 /// for contiguous standalone `//` line-comment blocks, inline/doc `//` comments, and nested
 /// `/* ... */` block comments.
-pub(crate) fn extract_rust_comments(rel_path: &str, source: &str, facts: &mut Vec<RawFact>) {
+pub(crate) fn extract_rust_comments(rel_path: &str, source: &str, facts: &mut FactSink<'_>) {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -86,15 +82,14 @@ pub(crate) fn extract_rust_comments(rel_path: &str, source: &str, facts: &mut Ve
                 }
             } else {
                 flush_pending(rel_path, &mut pending, facts);
-                facts.push(RawFact::new(
-                    REL_COMMENT,
+                facts.push(REL_COMMENT, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int(start_line),
                         RawValue::int(start_col),
                         RawValue::str(text),
-                    ],
-                ));
+                    ]
+                });
             }
             continue;
         }
@@ -129,15 +124,14 @@ pub(crate) fn extract_rust_comments(rel_path: &str, source: &str, facts: &mut Ve
                 }
             }
             let text = source[start..i].trim();
-            facts.push(RawFact::new(
-                REL_COMMENT,
+            facts.push(REL_COMMENT, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(start_line),
                     RawValue::int(start_col),
                     RawValue::str(text),
-                ],
-            ));
+                ]
+            });
             continue;
         }
 

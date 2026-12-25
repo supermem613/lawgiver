@@ -4,8 +4,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lawgiver_core::extractor::{ExtractInput, Extractor};
-use lawgiver_core::facts::{RawFact, RawValue, REL_FILE};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
+use lawgiver_core::facts::{RawValue, REL_FILE};
 use lawgiver_core::CoreError;
 use serde::Deserialize;
 use serde_json::Value;
@@ -337,8 +337,8 @@ impl Extractor for ExternalExtractor {
         &self.spec.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        self.extract_with_timeout(input, EXTERNAL_EXTRACTOR_TIMEOUT)
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
+        self.extract_with_timeout(input, EXTERNAL_EXTRACTOR_TIMEOUT, facts)
     }
 }
 
@@ -347,7 +347,8 @@ impl ExternalExtractor {
         &self,
         input: &ExtractInput<'_>,
         timeout: Duration,
-    ) -> Result<Vec<RawFact>, CoreError> {
+        facts: &mut FactSink<'_>,
+    ) -> Result<(), CoreError> {
         let program = &self.spec.command[0];
         let args = &self.spec.command[1..];
         let mut cmd = Command::new(program);
@@ -459,35 +460,29 @@ impl ExternalExtractor {
                 ),
             })?;
 
-        let mut facts = Vec::with_capacity(raw_json.len() + 1);
+        if !raw_json.iter().any(|item| item.relation == REL_FILE) {
+            facts.push(REL_FILE, || {
+                vec![
+                    RawValue::str(input.rel_path),
+                    RawValue::str(&self.spec.language),
+                ]
+            });
+        }
         for item in raw_json {
-            let mut args = Vec::with_capacity(item.args.len());
-            for val in item.args {
-                args.push(
-                    json_to_raw_value(val).map_err(|message| CoreError::Extract {
-                        path: input.rel_path.to_owned(),
-                        message,
-                    })?,
-                );
-            }
-            facts.push(RawFact::new(item.relation, args));
+            // Check every row, so a broken extractor fails with every law set.
+            let args = item
+                .args
+                .into_iter()
+                .map(json_to_raw_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|message| CoreError::Extract {
+                    path: input.rel_path.to_owned(),
+                    message,
+                })?;
+            facts.push(&item.relation, || args);
         }
 
-        let has_file_fact = facts.iter().any(|f| f.relation == REL_FILE);
-        if !has_file_fact {
-            facts.insert(
-                0,
-                RawFact::new(
-                    REL_FILE,
-                    vec![
-                        RawValue::str(input.rel_path),
-                        RawValue::str(&self.spec.language),
-                    ],
-                ),
-            );
-        }
-
-        Ok(facts)
+        Ok(())
     }
 }
 
@@ -560,6 +555,7 @@ mod tests {
                     content_hash: "deadbeef",
                 },
                 timeout,
+                &mut FactSink::all(),
             )
             .expect_err("expected pipe-drain timeout");
         let elapsed = started.elapsed();

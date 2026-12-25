@@ -1,4 +1,6 @@
 use super::*;
+use crate::tests::ExtractAll;
+use lawgiver_core::facts::RawFact;
 use std::path::Path;
 
 #[test]
@@ -18,7 +20,7 @@ export async function run(paths: string[]) {
 }
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/io.ts",
             abs_path: Path::new("src/io.ts"),
             source: src,
@@ -56,7 +58,7 @@ export function View() {
 test.skip("broken", () => {});
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/renderer/View.tsx",
             abs_path: Path::new("src/renderer/View.tsx"),
             source: src,
@@ -102,7 +104,7 @@ whitespace.spawn("not-canonical");
 exec("runtime-positive");
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/process-red.ts",
             abs_path: Path::new("src/process-red.ts"),
             source: src,
@@ -179,7 +181,7 @@ function shadow(shadowed) {
 }
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/process.ts",
             abs_path: Path::new("src/process.ts"),
             source: src,
@@ -215,7 +217,7 @@ function shadow(shadowed) {
     }
 
     let type_only = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/type-only.ts",
             abs_path: Path::new("src/type-only.ts"),
             source: r#"import type { spawn } from "child_process"; spawn("no");"#,
@@ -227,7 +229,7 @@ function shadow(shadowed) {
         .any(|fact| fact.relation == REL_PROCESS_SPAWN));
 
     let malformed = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/malformed.ts",
             abs_path: Path::new("src/malformed.ts"),
             source: r#"const cp = require("child_process"); cp.spawn("no");"#,
@@ -239,7 +241,7 @@ function shadow(shadowed) {
         .any(|fact| fact.relation == REL_PROCESS_SPAWN));
 
     let unclosed = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/unclosed.ts",
             abs_path: Path::new("src/unclosed.ts"),
             source: r#"const cp = require("child_process"); cp.spawn("#,
@@ -264,7 +266,7 @@ fn extracts_dynamic_literal_import_and_ts_call_args() {
         "}\n"
     );
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/loader.ts",
             abs_path: Path::new("src/loader.ts"),
             source: src,
@@ -322,7 +324,7 @@ import { run } from './both';
 export type { E } from './reexport-type';
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/app.ts",
             abs_path: Path::new("src/app.ts"),
             source: content,
@@ -358,7 +360,7 @@ const aliased = cond ? describe.skip : describe;
 sharedTest.skip("shared", () => {});
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/parser.test.ts",
             abs_path: Path::new("src/parser.test.ts"),
             source: content,

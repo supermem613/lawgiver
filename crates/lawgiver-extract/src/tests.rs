@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use lawgiver_core::extractor::{ExtractInput, Extractor};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     relation_spec, FactValue, FileFacts, RawFact, RawValue, RELATION_CATALOG, REL_FILE,
 };
+use lawgiver_core::CoreError;
 
 use crate::hook::{extract_hook_payload, hook_extractor_info};
 use crate::json_facts::JsonExtractor;
@@ -18,6 +19,42 @@ use crate::{
     builtin_capability_matrix, merge_in_file_order, ExtractOptions, ExtractorRegistry, LawDemand,
 };
 
+pub(crate) trait ExtractAll: Extractor {
+    fn extract_all(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
+        let mut facts = FactSink::all();
+        self.extract(input, &mut facts)?;
+        Ok(facts.into_facts())
+    }
+}
+
+impl<T: Extractor + ?Sized> ExtractAll for T {}
+
+/// Checks each relation alone, and all relations except that one.
+fn assert_needed_facts_match_full_extraction(
+    ext: &dyn Extractor,
+    input: &ExtractInput<'_>,
+    full: &[RawFact],
+) {
+    for relation in ext.emits() {
+        for alone in [true, false] {
+            let needed = |rel: &str| (rel == relation) == alone;
+            let mut sink = FactSink::new(&needed);
+            ext.extract(input, &mut sink).expect("needed extract");
+            let expected: Vec<RawFact> = full
+                .iter()
+                .filter(|fact| needed(&fact.relation))
+                .cloned()
+                .collect();
+            assert_eq!(
+                sink.into_facts(),
+                expected,
+                "{} {relation} alone={alone}",
+                ext.id()
+            );
+        }
+    }
+}
+
 fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&str]) {
     let declared: BTreeSet<&str> = ext.emits().iter().map(String::as_str).collect();
     for rel in &declared {
@@ -30,14 +67,14 @@ fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&st
 
     let mut observed = BTreeSet::new();
     for source in samples {
-        let facts = ext
-            .extract(&ExtractInput {
-                rel_path,
-                abs_path: Path::new(rel_path),
-                source,
-                content_hash: "test",
-            })
-            .expect("extract sample");
+        let input = ExtractInput {
+            rel_path,
+            abs_path: Path::new(rel_path),
+            source,
+            content_hash: "test",
+        };
+        let facts = ext.extract_all(&input).expect("extract sample");
+        assert_needed_facts_match_full_extraction(ext, &input, &facts);
         for f in facts {
             assert!(
                 relation_spec(&f.relation).is_some(),

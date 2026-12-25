@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use lawgiver_core::extractor::{ExtractInput, Extractor};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawFact, RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
+    RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
     REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_LINE_COUNT,
     REL_YAML_ANCHOR, REL_YAML_PARSE_ERROR, REL_YAML_VALUE,
 };
@@ -113,28 +113,29 @@ impl Extractor for YamlExtractor {
         &self.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        let mut facts = Vec::new();
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
         let line_count = input.source.lines().count() as i64;
-        facts.push(RawFact::new(
-            REL_FILE,
-            vec![RawValue::str(input.rel_path), RawValue::str("yaml")],
-        ));
-        facts.push(RawFact::new(
-            REL_LINE_COUNT,
-            vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
-        ));
+        facts.push(REL_FILE, || {
+            vec![RawValue::str(input.rel_path), RawValue::str("yaml")]
+        });
+        facts.push(REL_LINE_COUNT, || {
+            vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
+        });
+
+        if !facts.wants_beyond(&self.emits, &[REL_FILE, REL_LINE_COUNT]) {
+            return Ok(());
+        }
 
         match parse_yaml_documents(input.source) {
             Ok(docs) => {
-                emit_data_documents(input.rel_path, Some(REL_YAML_VALUE), &docs, &mut facts);
+                emit_data_documents(input.rel_path, Some(REL_YAML_VALUE), &docs, facts);
             }
             Err((line, msg)) => {
-                emit_data_parse_error(input.rel_path, REL_YAML_PARSE_ERROR, line, &msg, &mut facts);
+                emit_data_parse_error(input.rel_path, REL_YAML_PARSE_ERROR, line, &msg, facts);
             }
         }
 
-        Ok(facts)
+        Ok(())
     }
 }
 
@@ -622,11 +623,13 @@ fn parse_yaml_documents(source: &str) -> Result<Vec<SpannedNode>, (i64, String)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::ExtractAll;
+    use lawgiver_core::facts::RawFact;
     use std::path::Path;
 
     fn extract(path: &str, src: &str) -> Vec<RawFact> {
         YamlExtractor::new()
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: path,
                 abs_path: Path::new(path),
                 source: src,

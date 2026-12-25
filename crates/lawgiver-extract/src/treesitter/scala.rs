@@ -1,5 +1,5 @@
-use lawgiver_core::extractor::{ExtractInput, Extractor};
-use lawgiver_core::facts::{RawFact, RelationDomain};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
+use lawgiver_core::facts::RelationDomain;
 use lawgiver_core::CoreError;
 use tree_sitter::Node;
 
@@ -53,32 +53,34 @@ impl Extractor for ScalaExtractor {
         &self.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        let mut facts = base_file_facts(input.rel_path, "scala", input.source, false);
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
+        base_file_facts(input.rel_path, "scala", input.source, false, facts);
         let Some(tree) = parse_source(
             tree_sitter_scala::LANGUAGE.into(),
             input.source,
             input.rel_path,
+            &self.emits,
+            facts,
         )?
         else {
-            return Ok(facts);
+            return Ok(());
         };
         let mut ctx = WalkCtx {
             rel_path: input.rel_path,
             source: input.source,
-            facts: &mut facts,
+            facts,
             in_test: is_generic_test_path(input.rel_path),
             current_fn: None,
             loop_depth: 0,
         };
         walk_scala(tree.root_node(), &mut ctx);
-        Ok(facts)
+        Ok(())
     }
 }
 
 // ---------- Scala Walker ----------
 
-fn walk_scala(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
+fn walk_scala(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
     match node.kind() {
         "import_declaration" => {
             let raw = ctx.text(node).trim();
@@ -260,7 +262,7 @@ fn count_scala_params(node: Node<'_>) -> i64 {
     count
 }
 
-fn emit_scala_import_symbols(spec: &str, ctx: &mut WalkCtx<'_>) {
+fn emit_scala_import_symbols(spec: &str, ctx: &mut WalkCtx<'_, '_>) {
     if let (Some(open), Some(close)) = (spec.find('{'), spec.rfind('}')) {
         let prefix = spec[..open].trim().trim_end_matches('.');
         let inner = &spec[open + 1..close];

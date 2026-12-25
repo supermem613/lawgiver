@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::ExtractAll;
 use std::path::Path;
 
 #[test]
@@ -23,7 +24,7 @@ fn skipped_test() {
 }
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/lib.rs",
             abs_path: Path::new("src/lib.rs"),
             source: src,
@@ -118,7 +119,7 @@ mod tests {
 }
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/engine.rs",
             abs_path: Path::new("src/engine.rs"),
             source: src,
@@ -234,7 +235,7 @@ fn any_os_misuse() {
 }
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/platform.rs",
             abs_path: Path::new("src/platform.rs"),
             source: src,
@@ -317,7 +318,7 @@ fn demo<'a>(x: &'a str) -> &'a str {
 }
 "##;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/comments.rs",
             abs_path: Path::new("src/comments.rs"),
             source: src,
@@ -361,7 +362,7 @@ fn demo() {
 }
 ";
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/blocks.rs",
             abs_path: Path::new("src/blocks.rs"),
             source: src,
@@ -413,7 +414,7 @@ fn probe(x: u32) -> u32 {
 }
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/probe.rs",
             abs_path: Path::new("src/probe.rs"),
             source: src,
@@ -453,7 +454,7 @@ fn cross_platform() -> Option<Command> {
 }
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/proc.rs",
             abs_path: Path::new("src/proc.rs"),
             source: src,
@@ -485,7 +486,7 @@ fn name_value_attribute_emits_string_value() {
 mod tests;
 "#;
     let facts = ext
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/sample.rs",
             abs_path: Path::new("src/sample.rs"),
             source: src,
@@ -619,7 +620,7 @@ fn item_and_loop_facts_start_where_syn_spans_start() {
     expected.visit_file(&syn::parse_file(&source).expect("shapes parse"));
 
     let facts = RustExtractor::new()
-        .extract(&ExtractInput {
+        .extract_all(&ExtractInput {
             rel_path: "src/lib.rs",
             abs_path: Path::new("src/lib.rs"),
             source: &source,
@@ -647,36 +648,4 @@ fn item_and_loop_facts_start_where_syn_spans_start() {
         .collect();
     assert_eq!(actual, expected.0);
     assert!(actual.len() >= 14, "covered {}", actual.len());
-}
-
-#[test]
-fn needed_relations_match_the_full_extraction() {
-    let source = format!("{SPAN_SHAPES}\n{}", include_str!("../rust.rs").replace("mod tests;", ""));
-    let input = ExtractInput {
-        rel_path: "src/lib.rs",
-        abs_path: Path::new("src/lib.rs"),
-        source: &source,
-        content_hash: "h",
-    };
-    let extractor = RustExtractor::new();
-    let full = extractor.extract(&input).expect("full extract");
-    let only = |facts: &[RawFact], relation: &str| -> Vec<RawFact> {
-        facts.iter().filter(|f| f.relation == relation).cloned().collect()
-    };
-
-    let mut covered = 0;
-    for relation in extractor.emits() {
-        let needed = extractor
-            .extract_needed(&input, &|rel| rel == relation.as_str())
-            .expect("needed extract");
-        let expected = only(&full, relation);
-        covered += usize::from(!expected.is_empty());
-        assert_eq!(only(&needed, relation), expected, "{relation}");
-    }
-    assert!(covered >= 20, "covered {covered}");
-
-    let defs = extractor
-        .extract_needed(&input, &|rel| rel == REL_RUST_DEF)
-        .expect("needed extract");
-    assert!(defs.len() * 4 < full.len(), "{} of {}", defs.len(), full.len());
 }

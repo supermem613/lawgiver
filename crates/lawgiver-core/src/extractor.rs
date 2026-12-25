@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::facts::{RawFact, RelationDomain};
+use crate::facts::{RawFact, RawValue, RelationDomain};
 use crate::CoreError;
 
 pub struct ExtractInput<'a> {
@@ -34,18 +34,69 @@ pub trait Extractor: Send + Sync {
             .any(|ext| lower.ends_with(&ext.to_ascii_lowercase()))
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError>;
+    /// Pushes the facts of one file into `facts`, which keeps only the needed relations.
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError>;
+}
 
-    /// Extracts at least every fact whose relation satisfies `needed`.
+/// Collects the facts of one file and keeps only the relations that the caller needs.
+///
+/// `push` builds a row only when its relation is needed, so extractors need no demand checks of
+/// their own. Use `wants` or `wants_beyond` only to skip costly work outside the row.
+pub struct FactSink<'n> {
+    // `None` keeps every relation.
+    needed: Option<&'n dyn Fn(&str) -> bool>,
+    // `needed` can test path globs for every law, so ask it once per relation.
+    decided: Vec<(String, bool)>,
+    facts: Vec<RawFact>,
+}
+
+impl<'n> FactSink<'n> {
+    pub fn new(needed: &'n dyn Fn(&str) -> bool) -> Self {
+        Self {
+            needed: Some(needed),
+            decided: Vec::new(),
+            facts: Vec::new(),
+        }
+    }
+
+    /// Keeps every relation. Caches that serve other law sets need this.
+    pub fn all() -> Self {
+        Self {
+            needed: None,
+            decided: Vec::new(),
+            facts: Vec::new(),
+        }
+    }
+
+    pub fn wants(&mut self, relation: &str) -> bool {
+        let Some(needed) = self.needed else {
+            return true;
+        };
+        if let Some((_, wanted)) = self.decided.iter().find(|(known, _)| known == relation) {
+            return *wanted;
+        }
+        let wanted = needed(relation);
+        self.decided.push((relation.to_owned(), wanted));
+        wanted
+    }
+
+    /// True when the caller needs a relation from `emits` that is not in `cheap`.
     ///
-    /// Implementations may skip work for other relations, but they may also return extra facts,
-    /// so callers must still filter the result. Never write this partial result to a cache that
-    /// serves other demands.
-    fn extract_needed(
-        &self,
-        input: &ExtractInput<'_>,
-        _needed: &dyn Fn(&str) -> bool,
-    ) -> Result<Vec<RawFact>, CoreError> {
-        self.extract(input)
+    /// Extractors pass the relations that need no parse as `cheap`, and skip the parse when this
+    /// is false.
+    pub fn wants_beyond(&mut self, emits: &[String], cheap: &[&str]) -> bool {
+        emits
+            .iter()
+            .any(|relation| !cheap.contains(&relation.as_str()) && self.wants(relation))
+    }
+
+    pub fn push(&mut self, relation: &str, row: impl FnOnce() -> Vec<RawValue>) {
+        if self.wants(relation) {
+            self.facts.push(RawFact::new(relation, row()));
+        }
+    }
+
+    pub fn into_facts(self) -> Vec<RawFact> {
+        self.facts
     }
 }

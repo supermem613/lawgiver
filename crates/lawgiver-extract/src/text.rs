@@ -1,10 +1,11 @@
-use lawgiver_core::extractor::{ExtractInput, Extractor};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawFact, RawValue, RelationDomain, REL_FILE, REL_LINE_COUNT, REL_MD_CODE_SPAN, REL_MD_FENCE,
+    RawValue, RelationDomain, REL_FILE, REL_LINE_COUNT, REL_MD_CODE_SPAN, REL_MD_FENCE,
     REL_MD_FRONTMATTER, REL_MD_FRONTMATTER_ERROR, REL_MD_LINK, REL_MD_PARAGRAPH, REL_MD_SECTION,
     REL_TEXT_LINE,
 };
 use lawgiver_core::CoreError;
+
 
 pub struct TextExtractor {
     extensions: Vec<String>,
@@ -62,24 +63,25 @@ impl Extractor for TextExtractor {
         &self.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        let mut facts = Vec::new();
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
         let source = input
             .source
             .strip_prefix('\u{feff}')
             .unwrap_or(input.source);
         let lines: Vec<&str> = source.lines().collect();
         let line_count = lines.len() as i64;
-        facts.push(RawFact::new(
-            REL_FILE,
-            vec![RawValue::str(input.rel_path), RawValue::str("text")],
-        ));
-        facts.push(RawFact::new(
-            REL_LINE_COUNT,
-            vec![RawValue::str(input.rel_path), RawValue::int(line_count)],
-        ));
+        facts.push(REL_FILE, || {
+            vec![RawValue::str(input.rel_path), RawValue::str("text")]
+        });
+        facts.push(REL_LINE_COUNT, || {
+            vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
+        });
 
-        let body_start = parse_frontmatter(input.rel_path, &lines, &mut facts);
+        if !facts.wants_beyond(&self.emits, &[REL_FILE, REL_LINE_COUNT]) {
+            return Ok(());
+        }
+
+        let body_start = parse_frontmatter(input.rel_path, &lines, facts);
 
         let mut current_heading = String::new();
         let mut fence_state: Option<FenceState> = None;
@@ -89,20 +91,23 @@ impl Extractor for TextExtractor {
         let flush_paragraph = |rel_path: &str,
                                start_line: &mut Option<i64>,
                                buf: &mut String,
-                               facts: &mut Vec<RawFact>| {
+                               facts: &mut FactSink<'_>| {
             if let Some(line_no) = start_line.take() {
+                if !facts.wants(REL_MD_PARAGRAPH) {
+                    buf.clear();
+                    return;
+                }
                 let normalized = collapse_whitespace(buf);
                 if !normalized.is_empty() {
                     let hash = fnv1a_hex(&normalized);
-                    facts.push(RawFact::new(
-                        REL_MD_PARAGRAPH,
+                    facts.push(REL_MD_PARAGRAPH, || {
                         vec![
                             RawValue::str(rel_path),
                             RawValue::int(line_no),
                             RawValue::str(&hash),
                             RawValue::str(&normalized),
-                        ],
-                    ));
+                        ]
+                    });
                 }
                 buf.clear();
             }
@@ -115,16 +120,15 @@ impl Extractor for TextExtractor {
 
             if let Some(mut state) = fence_state.take() {
                 if is_closing_fence(trimmed, state.marker, state.marker_len) {
-                    facts.push(RawFact::new(
-                        REL_MD_FENCE,
+                    facts.push(REL_MD_FENCE, || {
                         vec![
                             RawValue::str(input.rel_path),
                             RawValue::int(state.start_line),
                             RawValue::int(state.indent as i64),
                             RawValue::str(&state.lang),
                             RawValue::str(&state.content),
-                        ],
-                    ));
+                        ]
+                    });
                 } else {
                     if !state.content.is_empty() {
                         state.content.push('\n');
@@ -136,12 +140,7 @@ impl Extractor for TextExtractor {
             }
 
             if let Some((marker, marker_len, lang)) = parse_opening_fence(trimmed) {
-                flush_paragraph(
-                    input.rel_path,
-                    &mut para_start_line,
-                    &mut para_buf,
-                    &mut facts,
-                );
+                flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
                 fence_state = Some(FenceState {
                     start_line: line_no,
                     indent,
@@ -154,112 +153,98 @@ impl Extractor for TextExtractor {
             }
 
             if trimmed.is_empty() {
-                flush_paragraph(
-                    input.rel_path,
-                    &mut para_start_line,
-                    &mut para_buf,
-                    &mut facts,
-                );
+                flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
                 continue;
             }
 
             if trimmed.starts_with('#') {
-                flush_paragraph(
-                    input.rel_path,
-                    &mut para_start_line,
-                    &mut para_buf,
-                    &mut facts,
-                );
-                for span in extract_inline_code_spans(trimmed) {
-                    facts.push(RawFact::new(
-                        REL_MD_CODE_SPAN,
-                        vec![
-                            RawValue::str(input.rel_path),
-                            RawValue::int(line_no),
-                            RawValue::str(&span),
-                        ],
-                    ));
+                flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
+                if facts.wants(REL_MD_CODE_SPAN) {
+                    for span in extract_inline_code_spans(trimmed) {
+                        facts.push(REL_MD_CODE_SPAN, || {
+                            vec![
+                                RawValue::str(input.rel_path),
+                                RawValue::int(line_no),
+                                RawValue::str(&span),
+                            ]
+                        });
+                    }
                 }
                 let heading = strip_inline_code(trimmed.trim_start_matches('#').trim());
                 let heading = heading.trim().to_owned();
                 if !heading.is_empty() {
                     current_heading = heading.clone();
-                    facts.push(RawFact::new(
-                        REL_TEXT_LINE,
+                    facts.push(REL_TEXT_LINE, || {
                         vec![
                             RawValue::str(input.rel_path),
                             RawValue::int(line_no),
                             RawValue::str("heading"),
                             RawValue::str(&heading),
-                        ],
-                    ));
-                    facts.push(RawFact::new(
-                        REL_MD_SECTION,
+                        ]
+                    });
+                    facts.push(REL_MD_SECTION, || {
                         vec![
                             RawValue::str(input.rel_path),
                             RawValue::int(line_no),
                             RawValue::str(&current_heading),
-                        ],
-                    ));
+                        ]
+                    });
                 }
                 continue;
             }
 
-            facts.push(RawFact::new(
-                REL_MD_SECTION,
+            facts.push(REL_MD_SECTION, || {
                 vec![
                     RawValue::str(input.rel_path),
                     RawValue::int(line_no),
                     RawValue::str(&current_heading),
-                ],
-            ));
+                ]
+            });
 
-            for span in extract_inline_code_spans(raw_line) {
-                facts.push(RawFact::new(
-                    REL_MD_CODE_SPAN,
-                    vec![
-                        RawValue::str(input.rel_path),
-                        RawValue::int(line_no),
-                        RawValue::str(&span),
-                    ],
-                ));
+            if facts.wants(REL_MD_CODE_SPAN) {
+                for span in extract_inline_code_spans(raw_line) {
+                    facts.push(REL_MD_CODE_SPAN, || {
+                        vec![
+                            RawValue::str(input.rel_path),
+                            RawValue::int(line_no),
+                            RawValue::str(&span),
+                        ]
+                    });
+                }
             }
 
-            for (label, target, resolved) in extract_local_links(input.rel_path, raw_line) {
-                facts.push(RawFact::new(
-                    REL_MD_LINK,
-                    vec![
-                        RawValue::str(input.rel_path),
-                        RawValue::int(line_no),
-                        RawValue::str(&label),
-                        RawValue::str(&target),
-                        RawValue::str(&resolved),
-                    ],
-                ));
+            if facts.wants(REL_MD_LINK) {
+                for (label, target, resolved) in extract_local_links(input.rel_path, raw_line) {
+                    facts.push(REL_MD_LINK, || {
+                        vec![
+                            RawValue::str(input.rel_path),
+                            RawValue::int(line_no),
+                            RawValue::str(&label),
+                            RawValue::str(&target),
+                            RawValue::str(&resolved),
+                        ]
+                    });
+                }
             }
 
             // Strip inline code spans so technical tokens inside backticks are excluded from prose facts.
-            let prose = strip_inline_code(raw_line);
-            let prose = prose.trim();
-            if !prose.is_empty() {
-                facts.push(RawFact::new(
-                    REL_TEXT_LINE,
-                    vec![
-                        RawValue::str(input.rel_path),
-                        RawValue::int(line_no),
-                        RawValue::str("prose"),
-                        RawValue::str(prose),
-                    ],
-                ));
+            if facts.wants(REL_TEXT_LINE) {
+                let prose = strip_inline_code(raw_line);
+                let prose = prose.trim();
+                if !prose.is_empty() {
+                    facts.push(REL_TEXT_LINE, || {
+                        vec![
+                            RawValue::str(input.rel_path),
+                            RawValue::int(line_no),
+                            RawValue::str("prose"),
+                            RawValue::str(prose),
+                        ]
+                    });
+                }
             }
 
             if is_structural_break(trimmed) {
-                flush_paragraph(
-                    input.rel_path,
-                    &mut para_start_line,
-                    &mut para_buf,
-                    &mut facts,
-                );
+                flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
             } else {
                 if para_start_line.is_none() {
                     para_start_line = Some(line_no);
@@ -271,25 +256,19 @@ impl Extractor for TextExtractor {
         }
 
         if let Some(state) = fence_state {
-            facts.push(RawFact::new(
-                REL_MD_FENCE,
+            facts.push(REL_MD_FENCE, || {
                 vec![
                     RawValue::str(input.rel_path),
                     RawValue::int(state.start_line),
                     RawValue::int(state.indent as i64),
                     RawValue::str(&state.lang),
                     RawValue::str(&state.content),
-                ],
-            ));
+                ]
+            });
         }
-        flush_paragraph(
-            input.rel_path,
-            &mut para_start_line,
-            &mut para_buf,
-            &mut facts,
-        );
+        flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
 
-        Ok(facts)
+        Ok(())
     }
 }
 
@@ -347,7 +326,7 @@ fn is_structural_break(trimmed: &str) -> bool {
     is_rule
 }
 
-fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut Vec<RawFact>) -> usize {
+fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -> usize {
     if lines.first().map(|l| l.trim()) != Some("---") {
         return 0;
     }
@@ -360,14 +339,13 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut Vec<RawFact>) -
         }
     }
     let Some(close_idx) = end_idx else {
-        facts.push(RawFact::new(
-            REL_MD_FRONTMATTER_ERROR,
+        facts.push(REL_MD_FRONTMATTER_ERROR, || {
             vec![
                 RawValue::str(rel_path),
                 RawValue::int(1),
                 RawValue::str("unclosed YAML frontmatter"),
-            ],
-        ));
+            ]
+        });
         return 0;
     };
 
@@ -375,17 +353,16 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut Vec<RawFact>) -
     let mut active_block_key: Option<(String, i64, String)> = None;
 
     let flush_block_scalar =
-        |rel_path: &str, block: &mut Option<(String, i64, String)>, facts: &mut Vec<RawFact>| {
+        |rel_path: &str, block: &mut Option<(String, i64, String)>, facts: &mut FactSink<'_>| {
             if let Some((key, line_no, val)) = block.take() {
-                facts.push(RawFact::new(
-                    REL_MD_FRONTMATTER,
+                facts.push(REL_MD_FRONTMATTER, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int(line_no),
                         RawValue::str(&key),
                         RawValue::str(val.trim()),
-                    ],
-                ));
+                    ]
+                });
             }
         };
 
@@ -393,14 +370,13 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut Vec<RawFact>) -
         let line_no = (idx + 1) as i64;
         if raw_line.starts_with('\t') {
             flush_block_scalar(rel_path, &mut active_block_key, facts);
-            facts.push(RawFact::new(
-                REL_MD_FRONTMATTER_ERROR,
+            facts.push(REL_MD_FRONTMATTER_ERROR, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
                     RawValue::str("tab indentation is invalid in YAML frontmatter"),
-                ],
-            ));
+                ]
+            });
             continue;
         }
         let trimmed = raw_line.trim();
@@ -423,47 +399,43 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut Vec<RawFact>) -
         if let Some(item_rest) = trimmed.strip_prefix("- ") {
             if let Some(ref key) = active_list_key {
                 match parse_yaml_scalar(item_rest) {
-                    Ok(v) => facts.push(RawFact::new(
-                        REL_MD_FRONTMATTER,
+                    Ok(v) => facts.push(REL_MD_FRONTMATTER, || {
                         vec![
                             RawValue::str(rel_path),
                             RawValue::int(line_no),
                             RawValue::str(key),
                             RawValue::str(&v),
-                        ],
-                    )),
-                    Err(msg) => facts.push(RawFact::new(
-                        REL_MD_FRONTMATTER_ERROR,
+                        ]
+                    }),
+                    Err(msg) => facts.push(REL_MD_FRONTMATTER_ERROR, || {
                         vec![
                             RawValue::str(rel_path),
                             RawValue::int(line_no),
                             RawValue::str(&msg),
-                        ],
-                    )),
+                        ]
+                    }),
                 }
             } else {
-                facts.push(RawFact::new(
-                    REL_MD_FRONTMATTER_ERROR,
+                facts.push(REL_MD_FRONTMATTER_ERROR, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int(line_no),
                         RawValue::str("list item appeared before any YAML key"),
-                    ],
-                ));
+                    ]
+                });
             }
             continue;
         }
 
         active_list_key = None;
         let Some((raw_key, raw_val)) = raw_line.split_once(':') else {
-            facts.push(RawFact::new(
-                REL_MD_FRONTMATTER_ERROR,
+            facts.push(REL_MD_FRONTMATTER_ERROR, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
                     RawValue::str("expected `key: value` in YAML frontmatter"),
-                ],
-            ));
+                ]
+            });
             continue;
         };
 
@@ -473,14 +445,13 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut Vec<RawFact>) -
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
         {
-            facts.push(RawFact::new(
-                REL_MD_FRONTMATTER_ERROR,
+            facts.push(REL_MD_FRONTMATTER_ERROR, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
                     RawValue::str("invalid YAML frontmatter key"),
-                ],
-            ));
+                ]
+            });
             continue;
         }
 
@@ -497,47 +468,43 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut Vec<RawFact>) -
             match parse_yaml_inline_list(val_trimmed) {
                 Ok(items) => {
                     for item in items {
-                        facts.push(RawFact::new(
-                            REL_MD_FRONTMATTER,
+                        facts.push(REL_MD_FRONTMATTER, || {
                             vec![
                                 RawValue::str(rel_path),
                                 RawValue::int(line_no),
                                 RawValue::str(key),
                                 RawValue::str(&item),
-                            ],
-                        ));
+                            ]
+                        });
                     }
                 }
-                Err(msg) => facts.push(RawFact::new(
-                    REL_MD_FRONTMATTER_ERROR,
+                Err(msg) => facts.push(REL_MD_FRONTMATTER_ERROR, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int(line_no),
                         RawValue::str(&msg),
-                    ],
-                )),
+                    ]
+                }),
             }
             continue;
         }
 
         match parse_yaml_scalar(val_trimmed) {
-            Ok(v) => facts.push(RawFact::new(
-                REL_MD_FRONTMATTER,
+            Ok(v) => facts.push(REL_MD_FRONTMATTER, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
                     RawValue::str(key),
                     RawValue::str(&v),
-                ],
-            )),
-            Err(msg) => facts.push(RawFact::new(
-                REL_MD_FRONTMATTER_ERROR,
+                ]
+            }),
+            Err(msg) => facts.push(REL_MD_FRONTMATTER_ERROR, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
                     RawValue::str(&msg),
-                ],
-            )),
+                ]
+            }),
         }
     }
 
@@ -885,12 +852,14 @@ fn fnv1a_hex(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::ExtractAll;
+    use lawgiver_core::facts::RawFact;
     use std::path::Path;
 
     fn extract(rel_path: &str, src: &str) -> Vec<RawFact> {
         let extractor = TextExtractor::new();
         extractor
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path,
                 abs_path: Path::new(rel_path),
                 source: src,

@@ -1,7 +1,9 @@
+use lawgiver_core::extractor::FactSink;
 use lawgiver_core::facts::{
-    RawFact, RawValue, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD, REL_DATA_PARSE_ERROR,
+    RawValue, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD, REL_DATA_PARSE_ERROR,
     REL_DATA_SCALAR, REL_DATA_VALUE, REL_YAML_ANCHOR,
 };
+
 
 /// Precomputed byte offsets of line starts for O(log N) byte-offset-to-1-based-line conversion.
 pub struct LineIndex {
@@ -61,32 +63,30 @@ impl DataKind {
     }
 }
 
-pub fn emit_data_parse_error(
+pub(crate) fn emit_data_parse_error(
     rel_path: &str,
-    format_error_rel: &str,
+    format_error_rel: &'static str,
     line: i64,
     error: &str,
-    facts: &mut Vec<RawFact>,
+    facts: &mut FactSink<'_>,
 ) {
-    facts.push(RawFact::new(
-        REL_DATA_PARSE_ERROR,
+    facts.push(REL_DATA_PARSE_ERROR, || {
         vec![
             RawValue::str(rel_path),
             RawValue::int(line.max(1)),
             RawValue::str(error),
-        ],
-    ));
-    facts.push(RawFact::new(
-        format_error_rel,
-        vec![RawValue::str(rel_path), RawValue::str(error)],
-    ));
+        ]
+    });
+    facts.push(format_error_rel, || {
+        vec![RawValue::str(rel_path), RawValue::str(error)]
+    });
 }
 
-pub fn emit_data_documents(
+pub(crate) fn emit_data_documents(
     rel_path: &str,
-    format_value_rel: Option<&str>,
+    format_value_rel: Option<&'static str>,
     docs: &[SpannedNode],
-    facts: &mut Vec<RawFact>,
+    facts: &mut FactSink<'_>,
 ) {
     for (doc_idx, doc) in docs.iter().enumerate() {
         let (root_node_path, wildcard_prefix) = if doc_idx == 0 {
@@ -96,16 +96,15 @@ pub fn emit_data_documents(
             (p.clone(), p)
         };
 
-        facts.push(RawFact::new(
-            REL_DATA_DOC,
+        facts.push(REL_DATA_DOC, || {
             vec![
                 RawValue::str(rel_path),
                 RawValue::int(doc.line.max(1)),
                 RawValue::int(doc_idx as i64),
                 RawValue::str(&root_node_path),
                 RawValue::str(doc.kind.kind_tag()),
-            ],
-        ));
+            ]
+        });
 
         emit_node(
             rel_path,
@@ -142,22 +141,21 @@ fn format_child_node_path(parent: &str, key: &str) -> String {
 
 fn emit_node(
     rel_path: &str,
-    format_value_rel: Option<&str>,
+    format_value_rel: Option<&'static str>,
     node_path: &str,
     wildcard_path: &str,
     node: &SpannedNode,
-    facts: &mut Vec<RawFact>,
+    facts: &mut FactSink<'_>,
 ) {
     if let Some(anchor) = &node.anchor {
-        facts.push(RawFact::new(
-            REL_YAML_ANCHOR,
+        facts.push(REL_YAML_ANCHOR, || {
             vec![
                 RawValue::str(rel_path),
                 RawValue::int(node.line.max(1)),
                 RawValue::str(node_path),
                 RawValue::str(anchor),
-            ],
-        ));
+            ]
+        });
     }
 
     match &node.kind {
@@ -170,8 +168,7 @@ fn emit_node(
                     format!("{wildcard_path}.{key}")
                 };
 
-                facts.push(RawFact::new(
-                    REL_DATA_FIELD,
+                facts.push(REL_DATA_FIELD, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int((*key_line).max(1)),
@@ -179,8 +176,8 @@ fn emit_node(
                         RawValue::str(key),
                         RawValue::str(&child_node_path),
                         RawValue::str(child.kind.kind_tag()),
-                    ],
-                ));
+                    ]
+                });
 
                 emit_node(
                     rel_path,
@@ -196,8 +193,7 @@ fn emit_node(
             let item_wildcard = format!("{wildcard_path}[]");
             for (idx, item) in items.iter().enumerate() {
                 let item_node_path = format!("{node_path}[{idx}]");
-                facts.push(RawFact::new(
-                    REL_DATA_ARRAY_ITEM,
+                facts.push(REL_DATA_ARRAY_ITEM, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int(item.line.max(1)),
@@ -205,8 +201,8 @@ fn emit_node(
                         RawValue::int(idx as i64),
                         RawValue::str(&item_node_path),
                         RawValue::str(item.kind.kind_tag()),
-                    ],
-                ));
+                    ]
+                });
 
                 emit_node(
                     rel_path,
@@ -316,7 +312,7 @@ fn emit_node(
 
 struct ScalarLeaf<'a> {
     rel_path: &'a str,
-    format_value_rel: Option<&'a str>,
+    format_value_rel: Option<&'static str>,
     line: i64,
     node_path: &'a str,
     wildcard_path: &'a str,
@@ -325,35 +321,32 @@ struct ScalarLeaf<'a> {
     emit_flat_value: bool,
 }
 
-fn emit_scalar_leaf(leaf: ScalarLeaf<'_>, facts: &mut Vec<RawFact>) {
-    facts.push(RawFact::new(
-        REL_DATA_SCALAR,
+fn emit_scalar_leaf(leaf: ScalarLeaf<'_>, facts: &mut FactSink<'_>) {
+    facts.push(REL_DATA_SCALAR, || {
         vec![
             RawValue::str(leaf.rel_path),
             RawValue::int(leaf.line.max(1)),
             RawValue::str(leaf.node_path),
             RawValue::str(leaf.value),
             RawValue::str(leaf.scalar_type),
-        ],
-    ));
+        ]
+    });
     if leaf.emit_flat_value {
-        facts.push(RawFact::new(
-            REL_DATA_VALUE,
+        facts.push(REL_DATA_VALUE, || {
             vec![
                 RawValue::str(leaf.rel_path),
                 RawValue::str(leaf.wildcard_path),
                 RawValue::str(leaf.value),
-            ],
-        ));
+            ]
+        });
         if let Some(format_rel) = leaf.format_value_rel {
-            facts.push(RawFact::new(
-                format_rel,
+            facts.push(format_rel, || {
                 vec![
                     RawValue::str(leaf.rel_path),
                     RawValue::str(leaf.wildcard_path),
                     RawValue::str(leaf.value),
-                ],
-            ));
+                ]
+            });
         }
     }
 }

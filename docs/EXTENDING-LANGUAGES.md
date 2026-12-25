@@ -48,8 +48,10 @@ pub trait Extractor: Send + Sync {
     fn language(&self) -> &str;
     fn extensions(&self) -> &[String];
     fn matches_path(&self, rel_path: &str) -> bool { /* default extension match */ }
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError>;
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError>;
 }
 ```
+
+Push each fact with `facts.push(relation, || row)`. The sink builds the row only when an active law needs that relation, so extractors need no filter of their own. Return before an expensive parse when `facts.wants_beyond(self.emits(), &[...])` is false. The second argument lists the relations that need no parse.
 
 Register the new extractor inside `ExtractorRegistry::with_builtins` in `crates/lawgiver-extract/src/lib.rs`, emit canonical relations from `lawgiver_core::facts`, and add any language-specific facts under a `<lang>_*` prefix. Native extractors run inside the `rayon` thread pool without spawning external processes.

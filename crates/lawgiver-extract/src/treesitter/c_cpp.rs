@@ -1,5 +1,5 @@
-use lawgiver_core::extractor::{ExtractInput, Extractor};
-use lawgiver_core::facts::{RawFact, RelationDomain};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
+use lawgiver_core::facts::RelationDomain;
 use lawgiver_core::CoreError;
 use tree_sitter::{Language, Node};
 
@@ -57,8 +57,15 @@ impl Extractor for CExtractor {
         &self.emits
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
-        extract_c_like(input, tree_sitter_c::LANGUAGE.into(), "c", false)
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
+        extract_c_like(
+            input,
+            tree_sitter_c::LANGUAGE.into(),
+            "c",
+            false,
+            &self.emits,
+            facts,
+        )
     }
 }
 
@@ -132,13 +139,15 @@ impl Extractor for CppExtractor {
         }
     }
 
-    fn extract(&self, input: &ExtractInput<'_>) -> Result<Vec<RawFact>, CoreError> {
+    fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
         let shared_header = is_c_cpp_shared_header(input.rel_path);
         extract_c_like(
             input,
             tree_sitter_cpp::LANGUAGE.into(),
             "cpp",
             shared_header,
+            &self.emits,
+            facts,
         )
     }
 }
@@ -150,24 +159,26 @@ fn extract_c_like(
     language: Language,
     lang_tag: &str,
     shared_header: bool,
-) -> Result<Vec<RawFact>, CoreError> {
-    let mut facts = base_file_facts(input.rel_path, lang_tag, input.source, shared_header);
-    let Some(tree) = parse_source(language, input.source, input.rel_path)? else {
-        return Ok(facts);
+    emits: &[String],
+    facts: &mut FactSink<'_>,
+) -> Result<(), CoreError> {
+    base_file_facts(input.rel_path, lang_tag, input.source, shared_header, facts);
+    let Some(tree) = parse_source(language, input.source, input.rel_path, emits, facts)? else {
+        return Ok(());
     };
     let mut ctx = WalkCtx {
         rel_path: input.rel_path,
         source: input.source,
-        facts: &mut facts,
+        facts,
         in_test: is_generic_test_path(input.rel_path),
         current_fn: None,
         loop_depth: 0,
     };
     walk_c_like(tree.root_node(), &mut ctx);
-    Ok(facts)
+    Ok(())
 }
 
-fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
+fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
     match node.kind() {
         "preproc_include" => {
             if let Some(path_node) = node.child_by_field_name("path") {
@@ -499,6 +510,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::tests::ExtractAll;
     use lawgiver_core::facts::{RawValue, REL_FILE};
 
     #[test]
@@ -511,7 +523,7 @@ mod tests {
         assert_eq!(ext.languages_for_path("src/impl.cpp"), vec!["cpp"]);
 
         let header_facts = ext
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: "include/api.h",
                 abs_path: Path::new("include/api.h"),
                 source: "#include <stdint.h>\nint add(int a, int b) { return a + b; }\n",
@@ -528,7 +540,7 @@ mod tests {
         }));
 
         let hpp_facts = ext
-            .extract(&ExtractInput {
+            .extract_all(&ExtractInput {
                 rel_path: "include/api.hpp",
                 abs_path: Path::new("include/api.hpp"),
                 source: "class Box {};\n",
