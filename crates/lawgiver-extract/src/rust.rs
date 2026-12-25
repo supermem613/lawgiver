@@ -727,9 +727,17 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        let saved_aliases = self.use_aliases.clone();
+        // Only a direct `use` item can add aliases that outlive the visit of its statement.
+        // Nested blocks and inline modules restore their own aliases.
+        let has_use = node
+            .stmts
+            .iter()
+            .any(|stmt| matches!(stmt, syn::Stmt::Item(syn::Item::Use(_))));
+        let saved_aliases = has_use.then(|| self.use_aliases.clone());
         visit::visit_block(self, node);
-        self.use_aliases = saved_aliases;
+        if let Some(aliases) = saved_aliases {
+            self.use_aliases = aliases;
+        }
     }
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
