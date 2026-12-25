@@ -189,6 +189,9 @@ pub fn evaluate_law_with_cache(
     cache: &mut EvalCache,
 ) -> Result<Vec<RawViolation>, DatalogError> {
     let strata = stratify(&law.clauses)?;
+    // A clause without facts is skipped, and scans load only facts that a law can match. Check
+    // every pattern first, so that a broken law is an error and not a silent pass.
+    validate_clause_regexes(&law.clauses, cache)?;
     let mut derived: RelationMap = BTreeMap::new();
     let mut interner = LocalInterner::new(&base_db.interner);
 
@@ -254,9 +257,6 @@ pub fn evaluate_law_with_cache(
                     &defined_preds,
                     &pos_referenced_preds,
                 ) {
-                    // Validate ground regexes up front so deferring evaluation never masks
-                    // invalid regex errors.
-                    validate_clause_regexes(&stratum_clauses, cache)?;
                     lazy_clauses.insert(pred, stratum_clauses);
                     continue;
                 }
@@ -490,7 +490,7 @@ fn is_lazy_neg_eligible(
     })
 }
 
-fn validate_clause_regexes(clauses: &[&Clause], cache: &mut EvalCache) -> Result<(), DatalogError> {
+fn validate_clause_regexes(clauses: &[Clause], cache: &mut EvalCache) -> Result<(), DatalogError> {
     for clause in clauses {
         for lit in &clause.body {
             if let Literal::StringPred {

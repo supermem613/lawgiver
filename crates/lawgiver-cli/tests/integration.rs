@@ -4502,3 +4502,27 @@ fn call_filter_follows_the_active_laws_in_every_cache_mode() {
     // Both laws report `beta` at one place, and equal findings collapse into one.
     expect(&["a.ts:beta", "b.rs:beta", "b.rs:beta2"]);
 }
+
+#[test]
+fn invalid_pattern_is_an_error_even_when_no_fact_reaches_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let root_s = root.to_str().expect("utf8 root").to_owned();
+    let laws = root.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws).expect("mkdir laws");
+    fs::write(root.join("a.rs"), "fn main() { beta(); }\n").expect("write a.rs");
+    // The first law loads no call, and the second reads a relation that this file does not have.
+    for body in [
+        r#"call(F, L, C, N, _), N == "zzz", matches(N, "[unclosed")"#,
+        r#"ts_jsx_attr(F, L, C, _, N, _), matches(N, "[unclosed")"#,
+    ] {
+        fs::write(
+            laws.join("bad.dl"),
+            format!("@law t/bad\n@severity error\n@message \"m\"\nviolation(F, L, C, N) :- {body}.\n"),
+        )
+        .expect("write law");
+        let (code, out, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-N"]);
+        assert_eq!(code, 2, "{body}: {out}");
+        assert!(out.contains("t/bad") && out.contains("unclosed"), "{out}");
+    }
+}

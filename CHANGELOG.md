@@ -14,6 +14,7 @@ Changed:
 - `lawgiver enforce -r <git-ref>` and `-G <csv>` load git facts only when an active law reads them. Without such a law, a run with `-r` checks the ref and can use the saved result. A wrong ref is still an error.
 - A law that reads no facts no longer makes `lawgiver enforce` load every fact. `lawgiver doctor` warns about such laws, because their result never changes. The warning does not change the exit code.
 - `lawgiver enforce` loads only the `call` facts whose `Callee` an active law can match. A law that uses `call` without a condition on `Callee` in the same clause still gets every call. The fact count in the output can be lower.
+- An invalid `matches` pattern in a law is now always an error. Before, `lawgiver enforce` passed silently if the workspace had no fact that reached the pattern.
 
 ## 0.6.1
 
