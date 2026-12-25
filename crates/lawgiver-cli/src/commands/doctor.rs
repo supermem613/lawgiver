@@ -350,7 +350,10 @@ fn check_guidance_hook_conflicts(cwd: &Path, ws: &LoadedWorkspaceLaws) -> Vec<St
                         .get((*line as usize).saturating_sub(1))
                         .copied()
                         .unwrap_or("");
-                    if !is_prohibition_line(line_text) && span.contains(' ') {
+                    if !is_prohibition_line(line_text)
+                        && span.contains(' ')
+                        && !is_replaced_command(&lines, *line as usize, span)
+                    {
                         candidates.push((*line, span.clone()));
                     }
                 }
@@ -475,4 +478,56 @@ fn is_prohibition_line(line: &str) -> bool {
         || lower.contains("forbid")
         || lower.contains("prohibit")
         || lower.contains("blocked")
+}
+
+/// True when `span` is in a table that has an "instead" column, and is not in that column.
+/// Such a table names the command to replace, so only the "instead" column is a recommendation.
+fn is_replaced_command(lines: &[&str], line: usize, span: &str) -> bool {
+    let Some(row) = line.checked_sub(1).filter(|row| *row < lines.len()) else {
+        return false;
+    };
+    let Some(delimiter) = (1..row)
+        .rev()
+        .take_while(|index| lines[*index].contains('|'))
+        .find(|index| is_table_delimiter(lines[*index]))
+    else {
+        return false;
+    };
+    let Some(column) = table_cells(lines[delimiter - 1])
+        .iter()
+        .position(|cell| cell.to_ascii_lowercase().contains("instead"))
+    else {
+        return false;
+    };
+    !table_cells(lines[row])
+        .get(column)
+        .is_some_and(|cell| cell.contains(span))
+}
+
+fn is_table_delimiter(line: &str) -> bool {
+    line.contains('|')
+        && table_cells(line).iter().all(|cell| {
+            let dashes = cell.trim_matches(':');
+            !dashes.is_empty() && dashes.chars().all(|c| c == '-')
+        })
+}
+
+/// Splits a table row on its unescaped pipes. Escapes stay in the cell text, as in code span facts.
+fn table_cells(line: &str) -> Vec<&str> {
+    let row = line.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (index, c) in row.char_indices() {
+        if c == '|' && !escaped {
+            cells.push(row[start..index].trim());
+            start = index + 1;
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    if start < row.len() {
+        cells.push(row[start..].trim());
+    }
+    cells
 }

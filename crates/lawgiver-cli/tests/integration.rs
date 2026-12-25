@@ -1734,6 +1734,95 @@ violation("hook", 1, 1, Cmd) :-
 }
 
 #[test]
+fn doctor_checks_only_the_replacement_column_of_instead_tables() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let laws_dir = root.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws_dir).expect("mkdir laws");
+    fs::write(
+        laws_dir.join("hooks.dl"),
+        r#"
+@law hook/no-git
+@severity error
+@message "Use the wrapper."
+@lang hook
+violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "git".
+"#,
+    )
+    .expect("write hooks.dl");
+    let root_s = root.to_string_lossy().to_string();
+
+    let cases = [
+        // A replaced command is not a recommendation, with or without an escaped pipe.
+        (
+            r"| You'd reach for | Use `vc` instead |
+| --- | --- |
+| `git status` | `vc status` |
+| `git log \| cat` | `vc history` |
+",
+            None,
+        ),
+        // The replacement column is a recommendation.
+        (
+            r"| Old | Use this instead |
+| --- | --- |
+| `vc status` | `git status` |
+",
+            Some("CLAUDE.md:3 recommends `git status`"),
+        ),
+        // A command in both columns is still recommended.
+        (
+            r"| Old | Use this instead |
+| --- | --- |
+| `git status` | `git status` |
+",
+            Some("CLAUDE.md:3 recommends `git status`"),
+        ),
+        // A table without a replacement column recommends its commands.
+        (
+            r"| Task | Command |
+| --- | --- |
+| Status | `git status` |
+",
+            Some("CLAUDE.md:3 recommends `git status`"),
+        ),
+        // Text after the table is outside it.
+        (
+            r"| Old | Use this instead |
+| --- | --- |
+| `git diff` | `vc diff` |
+
+Run `git status` | now.
+",
+            Some("CLAUDE.md:5 recommends `git status`"),
+        ),
+    ];
+    for (guidance, expected) in cases {
+        fs::write(root.join("CLAUDE.md"), guidance).expect("write CLAUDE.md");
+        let (code, out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
+        let j = parse_json(&out);
+        let check = j["data"]["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|c| c["name"] == "guidance_hook_conflicts")
+            .expect("guidance_hook_conflicts check");
+        match expected {
+            None => {
+                assert_eq!(code, 0, "{guidance}\n{out}");
+                assert_eq!(check["ok"], true, "{guidance}\n{out}");
+            }
+            Some(conflict) => {
+                assert_eq!(code, 2, "{guidance}\n{out}");
+                let detail = check["detail"].as_str().expect("detail");
+                assert!(detail.starts_with("1 conflict(s)"), "{guidance}\n{out}");
+                assert!(detail.contains(conflict), "{guidance}\n{out}");
+            }
+        }
+    }
+}
+
+#[test]
 fn hook_supports_shadow_decision_ask_approvals_and_repeat_deny_escalation() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
