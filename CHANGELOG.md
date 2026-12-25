@@ -11,6 +11,7 @@ Changed:
 
 - Uncached `lawgiver enforce` is faster. Built-in extractors build only the facts that active laws need, and skip the parse when no law needs a fact from it. On Windows, a repository with 435 Rust files runs about 30% faster than with 0.6.1. Findings are unchanged.
 - `lawgiver enforce -r <git-ref>` and `-G <csv>` load git facts only when an active law reads them. Without such a law, a run with `-r` checks the ref and can use the saved result. A wrong ref is still an error.
+- A law that reads no facts no longer makes `lawgiver enforce` load every fact. `lawgiver doctor` warns about such laws, because their result never changes. The warning does not change the exit code.
 
 ## 0.6.1
 

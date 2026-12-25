@@ -135,6 +135,7 @@ pub fn run<W: Write>(
                         "{active_count} active laws ({user_count} user, {repo_count} repo)"
                     ),
                 });
+                checks.push(check_laws_read_facts(&w));
                 let udir = w.user_dir.clone();
                 (cdir, udir, ext_count, active_count, Some(w))
             }
@@ -227,6 +228,30 @@ pub fn run<W: Write>(
         exit_code,
         stdout,
     )
+}
+
+/// Names laws whose result cannot depend on the workspace. This only warns: such a law still works.
+fn check_laws_read_facts(ws: &LoadedWorkspaceLaws) -> CheckItem {
+    let without_facts: Vec<&str> = ws
+        .law_set
+        .laws
+        .iter()
+        .filter(|law| law.program.edb_relations().is_empty())
+        .map(|law| law.program.id.as_str())
+        .collect();
+    CheckItem {
+        name: "laws_read_facts".into(),
+        ok: true,
+        detail: if without_facts.is_empty() {
+            "every active law reads facts".into()
+        } else {
+            format!(
+                "warning: {} law(s) read no facts, so their result never changes: {}",
+                without_facts.len(),
+                without_facts.join(", ")
+            )
+        },
+    }
 }
 
 fn check_persisted_artifacts(cwd: &Path) -> (usize, Vec<String>) {

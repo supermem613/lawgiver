@@ -350,7 +350,12 @@ pub fn raw_to_finding(loaded: &LoadedLaw, raw: RawViolation) -> Finding {
 
 pub fn build_law_demands(laws: &[LoadedLaw]) -> Vec<LawDemand> {
     laws.iter()
-        .map(|loaded| {
+        .filter_map(|loaded| {
+            let relations = loaded.program.edb_relations();
+            if relations.is_empty() {
+                // This law reads no facts. An empty demand would mean "load everything".
+                return None;
+            }
             let relation_filters = loaded
                 .program
                 .edb_file_filters()
@@ -365,11 +370,11 @@ pub fn build_law_demands(laws: &[LoadedLaw]) -> Vec<LawDemand> {
                     )
                 })
                 .collect();
-            LawDemand {
+            Some(LawDemand {
                 lang: loaded.program.lang.clone(),
-                relations: loaded.program.edb_relations(),
+                relations,
                 relation_filters,
-            }
+            })
         })
         .collect()
 }

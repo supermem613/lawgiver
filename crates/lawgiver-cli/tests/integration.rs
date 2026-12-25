@@ -4397,3 +4397,50 @@ fn findings_result_cache_serves_base_ref_runs_only_without_git_laws() {
         assert_eq!((changed.0, changed.1), (1, false), "{}", changed.3);
     }
 }
+
+#[test]
+fn law_that_reads_no_facts_loads_nothing_and_doctor_names_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let root_s = root.to_str().expect("utf8 root").to_owned();
+    let laws = root.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws).expect("mkdir laws");
+    fs::write(
+        laws.join("defs.dl"),
+        "@law test/defs\n@severity warning\n@message \"m\"\nviolation(F, L, C, N) :- def(F, L, C, N).\n",
+    )
+    .expect("write law");
+    fs::write(root.join("a.rs"), "fn a() { println!(\"text\"); }\n").expect("write a.rs");
+
+    let total_facts = || {
+        let (code, out, err) = run_cli(&["-C", &root_s, "enforce", "-U", "-N", "-z"]);
+        assert!(code < 2, "{out}{err}");
+        let json = parse_json(&out);
+        let facts = json["perf"]["counts"]["totalFacts"].as_u64().expect("totalFacts");
+        (facts, json["data"]["findings"].as_array().expect("findings").len())
+    };
+    let doctor = || {
+        let (code, out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
+        let json = parse_json(&out);
+        let checks = json["data"]["checks"].as_array().expect("checks").clone();
+        let check = checks.into_iter().find(|c| c["name"] == "laws_read_facts");
+        (code, check.expect("laws_read_facts check"))
+    };
+
+    let (facts, findings) = total_facts();
+    let (code, check) = doctor();
+    assert_eq!((code, check["ok"].as_bool()), (0, Some(true)));
+    assert!(!check["detail"].as_str().expect("detail").contains("warning"));
+
+    fs::write(
+        laws.join("constant.dl"),
+        "@law test/constant\n@severity error\n@message \"m\"\nviolation(\"a.rs\", 1, 1, \"x\").\n",
+    )
+    .expect("write constant law");
+    assert_eq!(total_facts(), (facts, findings + 1));
+    let (code, check) = doctor();
+    assert_eq!((code, check["ok"].as_bool()), (0, Some(true)), "a warning is not a failure");
+    let detail = check["detail"].as_str().expect("detail");
+    assert!(detail.contains("warning") && detail.contains("test/constant"), "{detail}");
+    assert!(!detail.contains("test/defs"), "{detail}");
+}
