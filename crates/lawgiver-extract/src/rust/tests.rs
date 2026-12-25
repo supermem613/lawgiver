@@ -506,3 +506,145 @@ mod tests;
 
     assert_eq!(path_attrs, vec!["../other_tests.rs"]);
 }
+
+/// Sources that put each optional leading token in front of each node kind.
+const SPAN_SHAPES: &str = r#"
+#![allow(dead_code)]
+/// doc
+pub(crate) unsafe mod m { #![allow(unused)] }
+#[derive(Clone)] pub struct S;
+pub enum E {}
+type T = u8;
+pub const C: u8 = 0;
+static D: u8 = 0;
+unsafe impl Send for S {}
+impl S { pub const K: u8 = 0; }
+pub unsafe trait Tr { fn d(&self) { loop {} } }
+pub(super) use ::std::fmt;
+async fn f() {
+    'a: for _ in 0..1 {}
+    #[allow(unused)] while false {}
+    'b: loop { break 'b; }
+    let _ = unsafe { g().await };
+    x = a.b()?.c[0].d as u8 + <S as Tr>::d(&s).e();
+    (a).f(); &a.g(); -a.h(); !a.i(); "s".len(); vec![1].len(); ::m::n().o();
+    match a { _ => 0 }.p(); { a }.q(); S { a: 1 }.r(); [1].s(); (1, 2).t();
+    #[rustfmt::skip] a.u();
+}
+"#;
+
+struct SpanCheck {
+    checked: usize,
+}
+
+impl SpanCheck {
+    fn same(&mut self, actual: proc_macro2::Span, node: &dyn Fn() -> proc_macro2::Span) {
+        let expected = node().start();
+        let actual = actual.start();
+        assert_eq!(
+            (actual.line, actual.column),
+            (expected.line, expected.column)
+        );
+        self.checked += 1;
+    }
+}
+
+impl<'ast> Visit<'ast> for SpanCheck {
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        self.same(spans::expr_start(node), &|| node.span());
+        visit::visit_expr(self, node);
+    }
+
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        self.same(spans::path_start(node), &|| node.span());
+        visit::visit_path(self, node);
+    }
+}
+
+#[test]
+fn start_spans_match_syn_spans_on_every_expression_and_path() {
+    let mut check = SpanCheck { checked: 0 };
+    check.visit_file(&syn::parse_file(SPAN_SHAPES).expect("shapes parse"));
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for name in ["lib.rs", "rust.rs", "shell.rs", "git_index.rs"] {
+        let text = std::fs::read_to_string(src.join(name)).expect("read source");
+        check.visit_file(&syn::parse_file(&text).expect("source parses"));
+    }
+    assert!(check.checked > 10_000, "checked {}", check.checked);
+}
+
+#[derive(Default)]
+struct ItemStarts(std::collections::BTreeSet<(i64, i64)>);
+
+impl ItemStarts {
+    fn add(&mut self, span: Span) {
+        self.0.insert(RustVisitor::line_col(span));
+    }
+}
+
+impl<'ast> Visit<'ast> for ItemStarts {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let emits_position = match node {
+            syn::Item::Impl(i) => i.unsafety.is_some(),
+            syn::Item::Use(u) => matches!(u.vis, syn::Visibility::Public(_)),
+            syn::Item::Fn(_) => false,
+            _ => true,
+        };
+        if emits_position {
+            self.add(node.span());
+        }
+        visit::visit_item(self, node);
+    }
+
+    fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
+        self.add(node.span());
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        use syn::Expr;
+        if matches!(
+            node,
+            Expr::ForLoop(_) | Expr::While(_) | Expr::Loop(_) | Expr::Unsafe(_)
+        ) {
+            self.add(node.span());
+        }
+        visit::visit_expr(self, node);
+    }
+}
+
+#[test]
+fn item_and_loop_facts_start_where_syn_spans_start() {
+    let source = format!("{SPAN_SHAPES}\npub use std::fs;\n");
+    let mut expected = ItemStarts::default();
+    expected.visit_file(&syn::parse_file(&source).expect("shapes parse"));
+
+    let facts = RustExtractor::new()
+        .extract(&ExtractInput {
+            rel_path: "src/lib.rs",
+            abs_path: Path::new("src/lib.rs"),
+            source: &source,
+            content_hash: "h",
+        })
+        .expect("extract");
+    let actual: std::collections::BTreeSet<(i64, i64)> = facts
+        .iter()
+        .filter(|f| {
+            [
+                REL_RUST_DEF,
+                REL_RUST_MOD,
+                REL_RUST_CONST,
+                REL_RUST_UNSAFE,
+                REL_LOOP_STMT,
+                REL_EXPORT,
+            ]
+            .contains(&f.relation.as_str())
+                && !matches!(f.args.get(4), Some(RawValue::Str(kind)) if kind == "fn" || kind == "method")
+        })
+        .map(|f| match (&f.args[1], &f.args[2]) {
+            (RawValue::Int(line), RawValue::Int(col)) => (*line, *col),
+            other => panic!("position expected, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(actual, expected.0);
+    assert!(actual.len() >= 14, "covered {}", actual.len());
+}

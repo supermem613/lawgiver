@@ -1,4 +1,5 @@
 mod comments;
+mod spans;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +19,8 @@ use lawgiver_core::CoreError;
 use proc_macro2::{Span, TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
+
+use spans::{expr_start, item_start, path_start};
 
 pub struct RustExtractor {
     extensions: Vec<String>,
@@ -160,7 +163,7 @@ impl<'a> RustVisitor<'a> {
     }
 
     fn record_attr(&mut self, attr: &syn::Attribute, fn_name: Option<&str>) {
-        let (line, col) = Self::line_col(attr.span());
+        let (line, col) = Self::line_col(attr.pound_token.span);
         let name = path_to_string(attr.path());
         let raw = quote_attr_tokens(attr);
         self.facts.push(RawFact::new(
@@ -668,24 +671,31 @@ impl<'a> RustVisitor<'a> {
 
 impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        let start = item_start(&node.attrs, Some(&node.vis), &[], node.use_token.span);
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_pub = matches!(node.vis, syn::Visibility::Public(_));
-        self.collect_use_tree(&node.tree, &mut Vec::new(), is_pub, node.span());
+        self.collect_use_tree(&node.tree, &mut Vec::new(), is_pub, start);
         visit::visit_item_use(self, node);
         self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        let start = item_start(
+            &node.attrs,
+            Some(&node.vis),
+            &[node.unsafety.map(|t| t.span)],
+            node.mod_token.span,
+        );
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_inline = node.content.is_some();
         let is_test_mod = self.in_test || has_cfg_test(&node.attrs) || node.ident == "tests";
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         self.facts.push(RawFact::new(
             REL_RUST_MOD,
             vec![
@@ -723,11 +733,12 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        let start = item_start(&node.attrs, Some(&node.vis), &[], node.struct_token.span);
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
         self.facts.push(RawFact::new(
@@ -739,50 +750,53 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                 RawValue::str(&name),
             ],
         ));
-        self.push_rust_def(node.span(), &name, "struct", &node.vis, in_test);
+        self.push_rust_def(start, &name, "struct", &node.vis, in_test);
         if matches!(node.vis, syn::Visibility::Public(_)) {
-            self.push_export(node.span(), &name, "type");
+            self.push_export(start, &name, "type");
         }
         visit::visit_item_struct(self, node);
         self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        let start = item_start(&node.attrs, Some(&node.vis), &[], node.enum_token.span);
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
-        self.push_rust_def(node.span(), &name, "enum", &node.vis, in_test);
+        self.push_rust_def(start, &name, "enum", &node.vis, in_test);
         if matches!(node.vis, syn::Visibility::Public(_)) {
-            self.push_export(node.span(), &name, "type");
+            self.push_export(start, &name, "type");
         }
         visit::visit_item_enum(self, node);
         self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        let start = item_start(&node.attrs, Some(&node.vis), &[], node.type_token.span);
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
-        self.push_rust_def(node.span(), &name, "type", &node.vis, in_test);
+        self.push_rust_def(start, &name, "type", &node.vis, in_test);
         if matches!(node.vis, syn::Visibility::Public(_)) {
-            self.push_export(node.span(), &name, "type");
+            self.push_export(start, &name, "type");
         }
         visit::visit_item_type(self, node);
         self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+        let start = item_start(&node.attrs, Some(&node.vis), &[], node.const_token.span);
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
         self.facts.push(RawFact::new(
@@ -796,20 +810,21 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                 RawValue::bool(in_test),
             ],
         ));
-        self.push_rust_def(node.span(), &name, "const", &node.vis, in_test);
+        self.push_rust_def(start, &name, "const", &node.vis, in_test);
         if matches!(node.vis, syn::Visibility::Public(_)) {
-            self.push_export(node.span(), &name, "const");
+            self.push_export(start, &name, "const");
         }
         visit::visit_item_const(self, node);
         self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        let start = item_start(&node.attrs, Some(&node.vis), &[], node.static_token.span);
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
         self.facts.push(RawFact::new(
@@ -823,20 +838,26 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                 RawValue::bool(in_test),
             ],
         ));
-        self.push_rust_def(node.span(), &name, "static", &node.vis, in_test);
+        self.push_rust_def(start, &name, "static", &node.vis, in_test);
         if matches!(node.vis, syn::Visibility::Public(_)) {
-            self.push_export(node.span(), &name, "const");
+            self.push_export(start, &name, "const");
         }
         visit::visit_item_static(self, node);
         self.cfg_guards.truncate(saved_cfg);
     }
 
     fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
+        let start = item_start(
+            &node.attrs,
+            Some(&node.vis),
+            &[node.defaultness.map(|t| t.span)],
+            node.const_token.span,
+        );
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         self.facts.push(RawFact::new(
             REL_RUST_CONST,
             vec![
@@ -853,12 +874,18 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        let start = item_start(
+            &node.attrs,
+            None,
+            &[node.defaultness.map(|t| t.span), node.unsafety.map(|t| t.span)],
+            node.impl_token.span,
+        );
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         if node.unsafety.is_some() {
-            let (line, col) = Self::line_col(node.span());
+            let (line, col) = Self::line_col(start);
             self.facts.push(RawFact::new(
                 REL_RUST_UNSAFE,
                 vec![
@@ -879,6 +906,12 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        let start = item_start(
+            &node.attrs,
+            Some(&node.vis),
+            &[node.unsafety.map(|t| t.span), node.auto_token.map(|t| t.span)],
+            node.trait_token.span,
+        );
         for attr in &node.attrs {
             self.record_attr(attr, None);
         }
@@ -886,7 +919,7 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
         let name = node.ident.to_string();
         let in_test = self.in_test || has_cfg_test(&node.attrs);
         if node.unsafety.is_some() {
-            let (line, col) = Self::line_col(node.span());
+            let (line, col) = Self::line_col(start);
             self.facts.push(RawFact::new(
                 REL_RUST_UNSAFE,
                 vec![
@@ -897,9 +930,9 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
                 ],
             ));
         }
-        self.push_rust_def(node.span(), &name, "trait", &node.vis, in_test);
+        self.push_rust_def(start, &name, "trait", &node.vis, in_test);
         if matches!(node.vis, syn::Visibility::Public(_)) {
-            self.push_export(node.span(), &name, "type");
+            self.push_export(start, &name, "type");
         }
         visit::visit_item_trait(self, node);
         self.cfg_guards.truncate(saved_cfg);
@@ -908,7 +941,7 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_exported = matches!(node.vis, syn::Visibility::Public(_));
-        let body_lines = Self::span_lines(node.block.span());
+        let body_lines = Self::span_lines(node.block.brace_token.span.join());
         let fn_in_test = self.in_test || has_test_attr(&node.attrs) || has_cfg_test(&node.attrs);
         self.push_rust_def(
             node.sig.span(),
@@ -933,7 +966,7 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_exported = matches!(node.vis, syn::Visibility::Public(_));
-        let body_lines = Self::span_lines(node.block.span());
+        let body_lines = Self::span_lines(node.block.brace_token.span.join());
         let fn_in_test = self.in_test || has_test_attr(&node.attrs) || has_cfg_test(&node.attrs);
         self.push_rust_def(
             node.sig.span(),
@@ -960,7 +993,7 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
         let body_lines = node
             .default
             .as_ref()
-            .map(|b| Self::span_lines(b.span()))
+            .map(|b| Self::span_lines(b.brace_token.span.join()))
             .unwrap_or(1);
         let (prev_in_test, prev_fn) = self.record_fn_signature(
             &node.sig,
@@ -986,7 +1019,7 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
         let (resolved, _) = self.resolve_path_with_flag(&node.path);
         let context = if self.in_fn_param { "fn_param" } else { "type" };
-        self.push_path_ref(node.path.span(), &resolved, context, self.borrowed_depth > 0);
+        self.push_path_ref(path_start(&node.path), &resolved, context, self.borrowed_depth > 0);
         visit::visit_type_path(self, node);
     }
 
@@ -994,7 +1027,7 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
         let raw = path_to_string(&node.path);
         let (resolved, was_expanded) = self.resolve_path_with_flag(&node.path);
         if raw.contains("::") || was_expanded {
-            self.push_path_ref(node.path.span(), &resolved, "expr_path", false);
+            self.push_path_ref(path_start(&node.path), &resolved, "expr_path", false);
         }
         visit::visit_expr_path(self, node);
     }
@@ -1044,8 +1077,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        let start = item_start(
+            &node.attrs,
+            None,
+            &[node.label.as_ref().map(|l| l.name.apostrophe)],
+            node.for_token.span,
+        );
         self.loop_depth += 1;
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         self.facts.push(RawFact::new(
             REL_LOOP_STMT,
             vec![
@@ -1061,8 +1100,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        let start = item_start(
+            &node.attrs,
+            None,
+            &[node.label.as_ref().map(|l| l.name.apostrophe)],
+            node.while_token.span,
+        );
         self.loop_depth += 1;
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         self.facts.push(RawFact::new(
             REL_LOOP_STMT,
             vec![
@@ -1078,8 +1123,14 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
+        let start = item_start(
+            &node.attrs,
+            None,
+            &[node.label.as_ref().map(|l| l.name.apostrophe)],
+            node.loop_token.span,
+        );
         self.loop_depth += 1;
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         self.facts.push(RawFact::new(
             REL_LOOP_STMT,
             vec![
@@ -1095,8 +1146,9 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_expr_await(&mut self, node: &'ast syn::ExprAwait) {
+        let start = item_start(&node.attrs, None, &[], expr_start(&node.base));
         if self.loop_depth > 0 {
-            let (line, col) = Self::line_col(node.span());
+            let (line, col) = Self::line_col(start);
             self.facts.push(RawFact::new(
                 REL_AWAIT_IN_LOOP,
                 vec![
@@ -1111,7 +1163,8 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
-        let (line, col) = Self::line_col(node.span());
+        let start = item_start(&node.attrs, None, &[], node.unsafe_token.span);
+        let (line, col) = Self::line_col(start);
         self.facts.push(RawFact::new(
             REL_RUST_UNSAFE,
             vec![
@@ -1125,9 +1178,10 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        let start = item_start(&node.attrs, None, &[], expr_start(&node.func));
         if let syn::Expr::Path(expr_path) = node.func.as_ref() {
             let callee = self.resolve_path(&expr_path.path);
-            let (line, col) = Self::line_col(node.span());
+            let (line, col) = Self::line_col(start);
             self.facts.push(RawFact::new(
                 REL_CALL,
                 vec![
@@ -1164,10 +1218,11 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let start = item_start(&node.attrs, None, &[], expr_start(&node.receiver));
         let method = node.method.to_string();
         let receiver = receiver_hint(&node.receiver);
         let (root, full_chain) = self.resolve_method_chain(&node.receiver, &method);
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(start);
         let (method_line, method_col) = Self::line_col(node.method.span());
         self.facts.push(RawFact::new(
             REL_METHOD_CALL,
@@ -1237,7 +1292,7 @@ impl<'ast, 'a> Visit<'ast> for RustVisitor<'a> {
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         let name = path_to_string(&node.path);
-        let (line, col) = Self::line_col(node.span());
+        let (line, col) = Self::line_col(path_start(&node.path));
         self.facts.push(RawFact::new(
             REL_RUST_MACRO_CALL,
             vec![
