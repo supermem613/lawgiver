@@ -821,7 +821,8 @@ fn cached_git_status_validates_and_invalidates_soundly() {
     let walk = crate::collect_files_with_walk(&dir, &[], &exclude, &prune).expect("walk");
     assert!(walk.skipped_dirs.iter().any(|d| d == ".lawgiver"));
 
-    let cached = crate::git_index::build_cached_git_status(&dir, &walk, false, b"", None)
+    let extras = crate::git_index::find_unignored_extras(&dir, &walk).expect("find extras");
+    let cached = crate::git_index::build_cached_git_status(&dir, &walk, extras, false, b"", None)
         .expect("build cached git status");
     assert!(
         cached.unignored_extra_roots.iter().any(|r| r == ".lawgiver"),

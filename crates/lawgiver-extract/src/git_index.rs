@@ -551,22 +551,20 @@ fn walk_unignored_roots_live(
     Some((seen_ignored, files))
 }
 
-/// Builds a stat-validated `CachedGitStatus` for storage inside the workspace snapshot header.
-///
-/// Returns `None` whenever full soundness cannot be guaranteed (e.g. non-git directory, symlinks,
-/// submodules, SHA-256 index, or large unignored skipped directories).
-pub(crate) fn build_cached_git_status(
+/// Skipped directories that Git does not ignore, and what they contain.
+pub(crate) struct UnignoredExtras {
+    roots: Vec<String>,
+    ignored_dirs: Vec<String>,
+    files: Vec<SnapshotFileStat>,
+}
+
+/// Finds the extras of a finished walk. This starts one `git check-ignore` per directory level,
+/// and needs only the walk, so callers can overlap it with extraction.
+pub(crate) fn find_unignored_extras(
     repo_root: &Path,
     walk: &WalkOutput,
-    includes_unified_diff: bool,
-    porcelain_nul: &[u8],
-    unified_diff: Option<&[u8]>,
-) -> Option<CachedGitStatus> {
-    let (git_dir, common_dir) = resolve_git_dirs(repo_root)?;
-    let index_bytes = fs::read(git_dir.join("index")).ok()?;
-    let index_paths = parse_git_index_paths(&index_bytes)?;
-    let git_meta_manifest = collect_git_meta_manifest(&git_dir, &common_dir)?;
-
+) -> Option<UnignoredExtras> {
+    resolve_git_dirs(repo_root)?;
     // Batch `skipped_dirs` and `symlinks` into a single `git check-ignore` call:
     // any unignored symlink fails closed (`None`), while gitignored symlinks are safe to skip
     // as long as the exact set of symlink paths and `.gitignore` / `.git/info/exclude` stay unchanged.
@@ -583,14 +581,42 @@ pub(crate) fn build_cached_git_status(
     {
         return None;
     }
-    let unignored_extra_roots: Vec<String> = walk
+    let roots: Vec<String> = walk
         .skipped_dirs
         .iter()
         .filter(|d| unignored_set.contains(d.as_str()))
         .cloned()
         .collect();
-    let (ignored_extra_dirs, unignored_extra_files) =
-        discover_unignored_roots(repo_root, &unignored_extra_roots)?;
+    let (ignored_dirs, files) = discover_unignored_roots(repo_root, &roots)?;
+    Some(UnignoredExtras {
+        roots,
+        ignored_dirs,
+        files,
+    })
+}
+
+/// Builds a stat-validated `CachedGitStatus` for storage inside the workspace snapshot header.
+///
+/// Returns `None` whenever full soundness cannot be guaranteed (e.g. non-git directory, symlinks,
+/// submodules, SHA-256 index, or large unignored skipped directories).
+pub(crate) fn build_cached_git_status(
+    repo_root: &Path,
+    walk: &WalkOutput,
+    extras: UnignoredExtras,
+    includes_unified_diff: bool,
+    porcelain_nul: &[u8],
+    unified_diff: Option<&[u8]>,
+) -> Option<CachedGitStatus> {
+    let (git_dir, common_dir) = resolve_git_dirs(repo_root)?;
+    let index_bytes = fs::read(git_dir.join("index")).ok()?;
+    let index_paths = parse_git_index_paths(&index_bytes)?;
+    let git_meta_manifest = collect_git_meta_manifest(&git_dir, &common_dir)?;
+
+    let UnignoredExtras {
+        roots: unignored_extra_roots,
+        ignored_dirs: ignored_extra_dirs,
+        files: unignored_extra_files,
+    } = extras;
 
     let mut covered_paths: HashSet<&str> =
         HashSet::with_capacity(walk.files.len() + unignored_extra_files.len());

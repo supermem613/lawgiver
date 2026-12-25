@@ -1032,6 +1032,7 @@ impl ExtractorRegistry {
                                         need_git_changed_line,
                                         &collected,
                                         prev_git_status.as_ref().map(|g| (g, prev_safe_cutoff)),
+                                        || git_index::find_unignored_extras(repo_root, &walk),
                                     );
                                     if let Some(ref cached_git) = fresh_git {
                                         refreshed_git_validation =
@@ -1183,7 +1184,11 @@ impl ExtractorRegistry {
 
         let pending_git_diff =
             pending_git_diff.or_else(|| need_git_diff.then(spawn_git_diff));
-        let merged = std::thread::scope(|scope| {
+        let caches_git_status =
+            need_git_diff && snapshot_key.is_some() && options.git_base_ref.is_none();
+        let (merged, unignored_extras) = std::thread::scope(|scope| {
+            let extras_handle = caches_git_status
+                .then(|| scope.spawn(|| git_index::find_unignored_extras(repo_root, &walk)));
             let racy_cutoff_secs = snapshot_started
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs().saturating_sub(1))
@@ -1214,10 +1219,12 @@ impl ExtractorRegistry {
                     let _ = sender.send((index, file_facts.map(FileRows::new)));
                     Ok(())
                 });
-            match merge_handle.join() {
+            let merged = match merge_handle.join() {
                 Ok(merged) => extracted.map(|()| merged),
                 Err(panic) => std::panic::resume_unwind(panic),
-            }
+            };
+            let extras = extras_handle.and_then(|h| h.join().ok().flatten());
+            (merged, extras)
         });
 
         let MergedFacts {
@@ -1297,6 +1304,7 @@ impl ExtractorRegistry {
                         need_git_changed_line,
                         collected,
                         None,
+                        || unignored_extras,
                     )
                 })
             } else {
@@ -1695,6 +1703,7 @@ impl ExtractorRegistry {
                             need_git_changed_line,
                             collected,
                             prev_hint,
+                            || git_index::find_unignored_extras(repo_root, walk),
                         )
                     })
                 }
@@ -2488,6 +2497,7 @@ fn build_git_status_for_snapshot(
     need_changed_lines: bool,
     collected: &CollectedGitDiff,
     prev_hint: Option<(&CachedGitStatus, u64)>,
+    find_extras: impl FnOnce() -> Option<git_index::UnignoredExtras>,
 ) -> Option<CachedGitStatus> {
     let (porcelain_bytes, untracked_only) = collected.porcelain_nul.as_ref()?;
     if *untracked_only {
@@ -2511,6 +2521,7 @@ fn build_git_status_for_snapshot(
     git_index::build_cached_git_status(
         repo_root,
         walk,
+        find_extras()?,
         includes_unified_diff,
         porcelain_bytes,
         collected.unified_diff.as_deref(),
