@@ -4444,3 +4444,61 @@ fn law_that_reads_no_facts_loads_nothing_and_doctor_names_it() {
     assert!(detail.contains("warning") && detail.contains("test/constant"), "{detail}");
     assert!(!detail.contains("test/defs"), "{detail}");
 }
+
+#[test]
+fn call_filter_follows_the_active_laws_in_every_cache_mode() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_tmp = tempfile::tempdir().expect("cache tempdir");
+    let root = tmp.path();
+    let root_s = root.to_str().expect("utf8 root").to_owned();
+    let cache_s = cache_tmp.path().to_str().expect("utf8 cache").to_owned();
+    let laws = root.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws).expect("mkdir laws");
+    let write_law = |file: &str, condition: &str| {
+        let id = file.trim_end_matches(".dl");
+        fs::write(
+            laws.join(file),
+            format!(
+                "@law t/{id}\n@severity error\n@message \"m\"\nviolation(F, L, C, N) :- call(F, L, C, N, _){condition}.\n"
+            ),
+        )
+        .expect("write law");
+    };
+    fs::write(root.join("a.ts"), "alpha();\nbeta();\ngamma.run();\n").expect("write a.ts");
+    fs::write(root.join("b.rs"), "fn main() { alpha(); beta(); }\n").expect("write b.rs");
+    let expect = |names: &[&str]| {
+        // Without a cache, then a run that may build the cache, then one that may read it.
+        for extra in [&["-N"][..], &["-d", &cache_s], &["-d", &cache_s]] {
+            let mut args = vec!["-C", &root_s, "enforce", "-U"];
+            args.extend_from_slice(extra);
+            let (_, out, _) = run_cli(&args);
+            let json = parse_json(&out);
+            let mut found: Vec<String> = json["data"]["findings"]
+                .as_array()
+                .expect("findings")
+                .iter()
+                .map(|f| format!("{}:{}", f["file"].as_str().unwrap(), f["symbol"].as_str().unwrap()))
+                .collect();
+            found.sort();
+            assert_eq!(found, names, "{extra:?}");
+        }
+    };
+
+    // The saved facts of a file count only if the file is at least two seconds old.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    write_law("one.dl", ", N == \"alpha\"");
+    expect(&["a.ts:alpha", "b.rs:alpha"]);
+    // Files stay the same, so a stale cache would miss the new name.
+    write_law("one.dl", ", N == \"beta\"");
+    expect(&["a.ts:beta", "b.rs:beta"]);
+    write_law("two.dl", ", starts_with(N, \"gamma\"), F == \"a.ts\"");
+    expect(&["a.ts:beta", "a.ts:gamma.run", "b.rs:beta"]);
+    // An edited file goes through the cache update.
+    fs::write(root.join("b.rs"), "fn main() { beta(); beta2(); }\n").expect("edit b.rs");
+    expect(&["a.ts:beta", "a.ts:gamma.run", "b.rs:beta"]);
+    // One law without a name condition brings every call back.
+    write_law("two.dl", ", F == \"b.rs\", !starts_with(F, \"x\")");
+    // Both laws report `beta` at one place, and equal findings collapse into one.
+    expect(&["a.ts:beta", "b.rs:beta", "b.rs:beta2"]);
+}

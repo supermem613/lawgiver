@@ -38,6 +38,9 @@ pub trait Extractor: Send + Sync {
     fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError>;
 }
 
+/// Decides from the relation and its row whether the caller can use a fact.
+pub type RowFilter<'a> = dyn Fn(&str, &[RawValue]) -> bool + 'a;
+
 /// Collects the facts of one file and keeps only the relations that the caller needs.
 ///
 /// `push` builds a row only when its relation is needed, so extractors need no demand checks of
@@ -45,6 +48,7 @@ pub trait Extractor: Send + Sync {
 pub struct FactSink<'n> {
     // `None` keeps every relation.
     needed: Option<&'n dyn Fn(&str) -> bool>,
+    keep_row: Option<&'n RowFilter<'n>>,
     // `needed` can test path globs for every law, so ask it once per relation.
     decided: Vec<(String, bool)>,
     facts: Vec<RawFact>,
@@ -54,6 +58,7 @@ impl<'n> FactSink<'n> {
     pub fn new(needed: &'n dyn Fn(&str) -> bool) -> Self {
         Self {
             needed: Some(needed),
+            keep_row: None,
             decided: Vec::new(),
             facts: Vec::new(),
         }
@@ -63,9 +68,16 @@ impl<'n> FactSink<'n> {
     pub fn all() -> Self {
         Self {
             needed: None,
+            keep_row: None,
             decided: Vec::new(),
             facts: Vec::new(),
         }
+    }
+
+    /// Also drops each row of a needed relation for which `keep_row` returns false.
+    pub fn with_row_filter(mut self, keep_row: &'n RowFilter<'n>) -> Self {
+        self.keep_row = Some(keep_row);
+        self
     }
 
     pub fn wants(&mut self, relation: &str) -> bool {
@@ -92,7 +104,10 @@ impl<'n> FactSink<'n> {
 
     pub fn push(&mut self, relation: &str, row: impl FnOnce() -> Vec<RawValue>) {
         if self.wants(relation) {
-            self.facts.push(RawFact::new(relation, row()));
+            let row = row();
+            if self.keep_row.is_none_or(|keep| keep(relation, &row)) {
+                self.facts.push(RawFact::new(relation, row));
+            }
         }
     }
 

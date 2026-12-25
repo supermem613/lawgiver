@@ -947,11 +947,13 @@ fn relation_path_filters_prune_unmatched_files_and_relations() {
                 lang: Some("json".into()),
                 relations: BTreeSet::from(["data_scalar".into(), "file".into()]),
                 relation_filters: BTreeMap::from([("data_scalar".into(), json_filter)]),
+                callee_filter: None,
             },
             LawDemand {
                 lang: Some("ts".into()),
                 relations: BTreeSet::from(["call".into(), "string_lit".into()]),
                 relation_filters: BTreeMap::from([("string_lit".into(), ts_src_filter)]),
+                callee_filter: None,
             },
         ]),
         ..ExtractOptions::default()
@@ -1064,6 +1066,7 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
             "dir_entry_count".into(),
         ]),
         relation_filters: BTreeMap::new(),
+        callee_filter: None,
     }];
     let cached_opts = ExtractOptions {
         use_cache: true,
@@ -1193,6 +1196,7 @@ fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
         lang: None,
         relations: BTreeSet::from(["file".into(), "git_changed_file".into()]),
         relation_filters: BTreeMap::new(),
+        callee_filter: None,
     }];
 
     let cached_opts = ExtractOptions {

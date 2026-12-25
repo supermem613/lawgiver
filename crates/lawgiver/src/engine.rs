@@ -374,6 +374,12 @@ pub fn build_law_demands(laws: &[LoadedLaw]) -> Vec<LawDemand> {
                 lang: loaded.program.lang.clone(),
                 relations,
                 relation_filters,
+                callee_filter: loaded.program.callee_filter().map(|compiled| {
+                    RelationPathFilter {
+                        fingerprint: compiled.fingerprint,
+                        matcher: compiled.matcher,
+                    }
+                }),
             })
         })
         .collect()

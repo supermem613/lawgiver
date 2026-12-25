@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use lawgiver_core::facts::relation_has_file_col0;
+use lawgiver_core::facts::{relation_has_file_col0, REL_CALL};
 use regex::Regex;
 
 use crate::ast::{Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
@@ -425,6 +425,32 @@ fn can_reach(deps: &BTreeMap<&str, BTreeSet<&str>>, start: &str, target: &str) -
 }
 
 impl LawProgram {
+    /// Derives which `Callee` values of `call` this law can use. `None` means any value.
+    ///
+    /// Only conditions on the variable in the same clause count. A use without one, such as a
+    /// wildcard, a join, or a pattern from another fact, needs every value.
+    pub fn callee_filter(&self) -> Option<CompiledPathFilter> {
+        const CALLEE: usize = 3;
+        let mut all = PathFilter::Empty;
+        for clause in &self.clauses {
+            for lit in &clause.body {
+                let (Literal::Pos(atom) | Literal::Neg(atom)) = lit else {
+                    continue;
+                };
+                if atom.predicate != REL_CALL {
+                    continue;
+                }
+                let one = match atom.terms.get(CALLEE) {
+                    Some(Term::Str(value)) => PathFilter::exact(value),
+                    Some(Term::Var(var)) => PathFilter::single(direct_atoms_for_var(clause, var)),
+                    _ => PathFilter::Any,
+                };
+                all = all.union_with(&one);
+            }
+        }
+        all.compile()
+    }
+
     /// Statically derives sound per-EDB-relation column-0 (`File`) path filters for this law.
     ///
     /// A relation is present in the returned map only when every reachable occurrence of that
@@ -692,6 +718,63 @@ violation(File, Line, Col, Callee) :-
                 call_filter.matches("any/path.ts"),
                 "invalid regex must fail open when lazily compiled"
             );
+        }
+    }
+
+    #[test]
+    fn callee_filter_keeps_every_call_that_a_law_can_use() {
+        let filter = |body: &str| {
+            let src = format!("@law t/x\n@severity error\n@message \"m\"\n{body}\n");
+            parse_laws(&src).unwrap()[0].callee_filter()
+        };
+        // Each case lists callees that must pass and callees that must not.
+        for (body, keeps, drops) in [
+            (
+                r#"violation(F, L, C, N) :- call(F, L, C, N, _), matches(N, "^(a|b)$")."#,
+                vec!["a", "b"],
+                vec!["ab"],
+            ),
+            (
+                r#"violation(F, L, C, "x") :- call(F, L, C, "eval", false)."#,
+                vec!["eval"],
+                vec!["evaluate"],
+            ),
+            (
+                r#"violation(F, L, C, N) :- call(F, L, C, N, _), !starts_with(N, "ok.")."#,
+                vec!["bad", "x.ok."],
+                vec!["ok.run"],
+            ),
+            // Two uses in one law keep the calls of both.
+            (
+                r#"violation(F, L, C, N) :- call(F, L, C, N, _), N == "a".
+violation(F, L, C, N) :- call(F, L, C, N, _), ends_with(N, "z")."#,
+                vec!["a", "xz"],
+                vec!["b"],
+            ),
+            // A negated use needs the same values as the variable it tests.
+            (
+                r#"violation(F, 1, 1, N) :- def(F, _, _, N), N == "init", !call(F, _, _, N, _)."#,
+                vec!["init"],
+                vec!["other"],
+            ),
+        ] {
+            let filter = filter(body).unwrap_or_else(|| panic!("no filter for {body}"));
+            for callee in keeps {
+                assert!(filter.matches(callee), "{callee} must pass: {body}");
+            }
+            for callee in drops {
+                assert!(!filter.matches(callee), "{callee} must not pass: {body}");
+            }
+        }
+        // These laws can use any callee, so there must be no filter.
+        for body in [
+            "violation(F, L, C, N) :- call(F, L, C, N, _).",
+            "violation(F, L, C, \"x\") :- call(F, L, C, _, _).",
+            "violation(F, L, C, N) :- call(F, L, C, N, _), law_param(\"t/x\", \"p\", P), matches(N, P).",
+            "violation(F, L, C, N) :- def(F, L, C, N), !call(F, _, _, N, _).",
+            "violation(F, L, C, N) :- call(F, L, C, N, _), N == \"a\".\nviolation(F, L, C, N) :- call(F, L, C, N, _), def(F, _, _, N).",
+        ] {
+            assert!(filter(body).is_none(), "{body}");
         }
     }
 }

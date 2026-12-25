@@ -37,7 +37,7 @@ use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     relation_has_file_col0, ColumnSpec, FactDatabase, FactRelation, FactValue, FileFacts, RawFact,
     RawValue, RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
-    ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL_EDGE, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT,
+    ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL, REL_CALL_EDGE, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT,
     REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT,
     REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
 };
@@ -273,6 +273,8 @@ pub struct LawDemand {
     pub relations: BTreeSet<String>,
     /// Optional per-relation static path filters. Absent relations are unconstrained.
     pub relation_filters: BTreeMap<String, RelationPathFilter>,
+    /// The `Callee` values of `call` that this law can use. `None` means any value.
+    pub callee_filter: Option<RelationPathFilter>,
 }
 
 #[derive(Debug, Clone)]
@@ -320,6 +322,27 @@ enum ExtractorPathNeed {
     Skip,
     FileFactOnly,
     Full,
+}
+
+/// Callee filters of all laws that read `call` in this file. `None` keeps every call.
+fn callee_filters_for_path<'a>(
+    demands: Option<&'a [LawDemand]>,
+    rel_path: &str,
+) -> Option<Vec<&'a RelationPathFilter>> {
+    demands?
+        .iter()
+        .filter(|demand| demand_needs_relation(demand, REL_CALL, rel_path))
+        .map(|demand| demand.callee_filter.as_ref())
+        .collect()
+}
+
+fn row_can_match(callees: Option<&[&RelationPathFilter]>, rel: &str, row: &[RawValue]) -> bool {
+    match (callees, row.get(3)) {
+        (Some(filters), Some(RawValue::Str(callee))) if rel == REL_CALL => {
+            filters.iter().any(|filter| (filter.matcher)(callee))
+        }
+        _ => true,
+    }
 }
 
 fn demands_need_git(demands: Option<&[LawDemand]>) -> bool {
@@ -1909,6 +1932,10 @@ impl ExtractorRegistry {
             }));
         }
 
+        let callee_filters = callee_filters_for_path(options.law_demands.as_deref(), rel_path);
+        let keep_row =
+            |rel: &str, row: &[RawValue]| row_can_match(callee_filters.as_deref(), rel, row);
+
         let bytes = fs::read(abs_path)?;
         // Whole-workspace snapshot builds already persist all extracted facts in one LGWS file,
         // so skip per-file `.bin` lookups/writes and BLAKE3 hashing for settled files; keep
@@ -1943,7 +1970,7 @@ impl ExtractorRegistry {
                                 demands_slice,
                                 allowed_ref,
                                 need_scc,
-                            )
+                            ) && keep_row(&fact.relation, &fact.args)
                         });
                     }
                     return Ok(Some(cached));
@@ -1976,7 +2003,7 @@ impl ExtractorRegistry {
         let mut facts = if use_per_file_cache {
             FactSink::all()
         } else {
-            FactSink::new(&needed)
+            FactSink::new(&needed).with_row_filter(&keep_row)
         };
         extractor.extract(&input, &mut facts)?;
         let mut file_facts = FileFacts {
@@ -1993,7 +2020,7 @@ impl ExtractorRegistry {
                     writes.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            file_facts.facts.retain(|fact| needed(&fact.relation));
+            file_facts.facts.retain(|fact| needed(&fact.relation) && keep_row(&fact.relation, &fact.args));
         }
         Ok(Some(file_facts))
     }
@@ -2043,8 +2070,13 @@ impl ExtractorRegistry {
                 hasher.update(&[0]);
             }
             Some(demands) => {
-                type CanonicalDemand<'a> = (Option<&'a str>, Vec<&'a str>, Vec<(&'a str, &'a str)>);
-                hasher.update(&[2]);
+                type CanonicalDemand<'a> = (
+                    Option<&'a str>,
+                    Vec<&'a str>,
+                    Vec<(&'a str, &'a str)>,
+                    Option<&'a str>,
+                );
+                hasher.update(&[3]);
                 let mut canonical: Vec<CanonicalDemand<'_>> = demands
                     .iter()
                     .map(|d| {
@@ -2055,13 +2087,14 @@ impl ExtractorRegistry {
                             .iter()
                             .map(|(k, v)| (k.as_str(), v.fingerprint.as_str()))
                             .collect();
-                        (d.lang.as_deref(), rels, filters)
+                        let callees = d.callee_filter.as_ref().map(|f| f.fingerprint.as_str());
+                        (d.lang.as_deref(), rels, filters, callees)
                     })
                     .collect();
                 canonical.sort();
                 canonical.dedup();
                 hasher.update(&(canonical.len() as u64).to_le_bytes());
-                for (lang, rels, filters) in canonical {
+                for (lang, rels, filters, callees) in canonical {
                     if let Some(l) = lang {
                         hasher.update(&[1]);
                         hasher.update(l.as_bytes());
@@ -2081,6 +2114,13 @@ impl ExtractorRegistry {
                         hasher.update(fp.as_bytes());
                         hasher.update(b"\0");
                     }
+                    if let Some(fp) = callees {
+                        hasher.update(&[1]);
+                        hasher.update(fp.as_bytes());
+                    } else {
+                        hasher.update(&[0]);
+                    }
+                    hasher.update(b"\0");
                 }
             }
         }
