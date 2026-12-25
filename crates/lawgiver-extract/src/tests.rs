@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use lawgiver_core::extractor::{ExtractInput, Extractor};
-use lawgiver_core::facts::{relation_spec, RELATION_CATALOG};
+use lawgiver_core::facts::{
+    relation_spec, FactValue, FileFacts, RawFact, RawValue, RELATION_CATALOG, REL_FILE,
+};
 
 use crate::hook::{extract_hook_payload, hook_extractor_info};
 use crate::json_facts::JsonExtractor;
@@ -12,7 +14,9 @@ use crate::toml_facts::TomlExtractor;
 use crate::treesitter::{CExtractor, CSharpExtractor, CppExtractor, ScalaExtractor};
 use crate::ts::TsExtractor;
 use crate::yaml_facts::YamlExtractor;
-use crate::{builtin_capability_matrix, ExtractOptions, ExtractorRegistry, LawDemand};
+use crate::{
+    builtin_capability_matrix, merge_in_file_order, ExtractOptions, ExtractorRegistry, LawDemand,
+};
 
 fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&str]) {
     let declared: BTreeSet<&str> = ext.emits().iter().map(String::as_str).collect();
@@ -1211,4 +1215,45 @@ fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn merge_result_does_not_depend_on_arrival_order() {
+    let file = |index: usize| {
+        // Some files are skipped, as for paths that no extractor handles.
+        (index != 2 && index != 5).then(|| FileFacts {
+            path: format!("f{index}.rs"),
+            language: if index.is_multiple_of(2) { "rust" } else { "ts" }.to_owned(),
+            extractor_id: String::new(),
+            extractor_version: String::new(),
+            content_hash: String::new(),
+            facts: vec![RawFact::new(
+                REL_FILE,
+                vec![RawValue::str(format!("f{index}.rs")), RawValue::str("shared")],
+            )],
+        })
+    };
+    let merge = |order: &[usize]| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for &index in order {
+            sender.send((index, file(index))).expect("receiver is alive");
+        }
+        drop(sender);
+        let merged = merge_in_file_order(&receiver, order.len());
+        let rows: Vec<Vec<FactValue>> = merged
+            .db
+            .relation(REL_FILE)
+            .expect("file relation")
+            .iter()
+            .map(<[FactValue]>::to_vec)
+            .collect();
+        let paths: Vec<String> = merged.merged_files.into_iter().map(|f| f.path).collect();
+        (rows, paths, merged.files_scanned, merged.languages)
+    };
+
+    let in_order = merge(&[0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(in_order.1, ["f0.rs", "f1.rs", "f3.rs", "f4.rs", "f6.rs"]);
+    assert_eq!(in_order.0.len(), 5);
+    assert_eq!(merge(&[6, 5, 4, 3, 2, 1, 0]), in_order);
+    assert_eq!(merge(&[3, 0, 6, 2, 1, 5, 4]), in_order);
 }

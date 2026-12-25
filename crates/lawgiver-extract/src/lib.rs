@@ -1196,8 +1196,7 @@ impl ExtractorRegistry {
         let writes = AtomicUsize::new(0);
         let skipped = AtomicUsize::new(0);
 
-        type PerFileExtract = (Option<SnapshotFileStat>, Option<FileFacts>);
-        let (per_file, deferred_git_diff) = std::thread::scope(|scope| {
+        let (merged, deferred_git_diff) = std::thread::scope(|scope| {
             let git_handle = (need_git_diff && collected_git_diff.is_none()).then(|| {
                 let base_ref = options.git_base_ref.as_deref();
                 scope.spawn(move || collect_git_diff_raw(repo_root, base_ref, need_git_changed_line))
@@ -1218,22 +1217,30 @@ impl ExtractorRegistry {
                 writes: &writes,
                 skipped: &skipped,
             };
-            let per_file: Result<Vec<PerFileExtract>, CoreError> = candidate_files
+            // Interning is serial, so overlap it with extraction on its own thread. The channel is
+            // unbounded: workers never wait for the merge, even when the caller is a rayon worker.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let merge_handle = scope.spawn(move || merge_in_file_order(&receiver, candidate_files.len()));
+            let extracted: Result<(), CoreError> = candidate_files
                 .par_iter()
-                .map(|candidate| {
-                    let record_stat = snapshot_key.is_some();
-                    let stat = record_stat.then(|| candidate.stat.clone());
+                .enumerate()
+                .try_for_each_with(sender, |sender, (index, candidate)| {
                     let file_facts = self.extract_single_candidate(candidate, &single_ctx)?;
-                    Ok((stat, file_facts))
-                })
-                .collect();
+                    // A send fails only if the merge panicked, and the join below reports that.
+                    let _ = sender.send((index, file_facts));
+                    Ok(())
+                });
+            let merged = match merge_handle.join() {
+                Ok(merged) => extracted.map(|()| merged),
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
 
             let git_result = git_handle.map(|h| match h.join() {
                 Ok(res) => res,
                 Err(_) => Ok(CollectedGitDiff::default()),
             });
 
-            (per_file, git_result)
+            (merged, git_result)
         });
         let collected_git_diff = match (collected_git_diff, deferred_git_diff) {
             (Some(c), _) => Some(c),
@@ -1241,29 +1248,19 @@ impl ExtractorRegistry {
             (None, None) => None,
         };
 
-        let extracted = per_file?;
-        let mut db = FactDatabase::new();
-        let mut files_scanned = 0usize;
-        let mut lang_set = std::collections::BTreeSet::new();
-        let mut scratch = Vec::with_capacity(8);
-        let mut file_manifest: Vec<SnapshotFileStat> = if snapshot_key.is_some() {
-            Vec::with_capacity(extracted.len())
+        let MergedFacts {
+            mut db,
+            files_scanned,
+            languages: lang_set,
+            merged_files,
+        } = merged?;
+        let file_manifest: Vec<SnapshotFileStat> = if snapshot_key.is_some() {
+            candidate_files.iter().map(|c| c.stat.clone()).collect()
         } else {
             Vec::new()
         };
-
-        for (stat, item) in &extracted {
-            if let Some(s) = stat {
-                file_manifest.push(s.clone());
-            }
-            if let Some(item) = item {
-                files_scanned += 1;
-                lang_set.insert(item.language.clone());
-                db.push_file_facts_unsorted(item, &mut scratch);
-            }
-        }
         // Free deserialized FileFacts across all worker threads instead of serially on one thread.
-        extracted.into_par_iter().for_each(drop);
+        merged_files.into_par_iter().for_each(drop);
         // Sort and deduplicate each relation in parallel across cores.
         db.relations_mut()
             .into_par_iter()
@@ -2275,6 +2272,44 @@ struct PatchExtractCtx<'a> {
     need_git_diff: bool,
     need_git_changed_line: bool,
     need_base_data: bool,
+}
+
+struct MergedFacts {
+    db: FactDatabase,
+    files_scanned: usize,
+    languages: BTreeSet<String>,
+    merged_files: Vec<FileFacts>,
+}
+
+/// Merges per-file facts strictly by file index, whatever order they arrive in, so symbol ids
+/// and relation contents do not depend on worker timing.
+fn merge_in_file_order(
+    receiver: &std::sync::mpsc::Receiver<(usize, Option<FileFacts>)>,
+    file_count: usize,
+) -> MergedFacts {
+    let mut db = FactDatabase::new();
+    let mut languages = BTreeSet::new();
+    let mut scratch = Vec::with_capacity(8);
+    let mut merged_files = Vec::with_capacity(file_count);
+    let mut early: BTreeMap<usize, Option<FileFacts>> = BTreeMap::new();
+    let mut next_index = 0usize;
+    for (index, facts) in receiver {
+        early.insert(index, facts);
+        while let Some(ready) = early.remove(&next_index) {
+            next_index += 1;
+            if let Some(file_facts) = ready {
+                languages.insert(file_facts.language.clone());
+                db.push_file_facts_unsorted(&file_facts, &mut scratch);
+                merged_files.push(file_facts);
+            }
+        }
+    }
+    MergedFacts {
+        db,
+        files_scanned: merged_files.len(),
+        languages,
+        merged_files,
+    }
 }
 
 struct SingleFileExtractCtx<'a> {
