@@ -18,6 +18,7 @@ lawgiver-core.workspace = true
 lawgiver-datalog.workspace = true
 lawgiver-extract = { workspace = true, features = ["full"] }
 lawgiver-laws.workspace = true
+mimalloc.workspace = true
 rayon.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
