@@ -1199,17 +1199,19 @@ impl ExtractorRegistry {
                 writes: &writes,
                 skipped: &skipped,
             };
-            // Interning is serial, so overlap it with extraction on its own thread. The channel is
-            // unbounded: workers never wait for the merge, even when the caller is a rayon worker.
+            // The merge is serial, so overlap it with extraction on its own thread, and let each
+            // worker intern its file first: the merge then sees every string once per file. The
+            // channel is unbounded: workers never wait for the merge, even when the caller is a
+            // rayon worker.
             let (sender, receiver) = std::sync::mpsc::channel();
-            let merge_handle = scope.spawn(move || merge_in_file_order(&receiver, candidate_files.len()));
+            let merge_handle = scope.spawn(move || merge_in_file_order(&receiver));
             let extracted: Result<(), CoreError> = candidate_files
                 .par_iter()
                 .enumerate()
                 .try_for_each_with(sender, |sender, (index, candidate)| {
                     let file_facts = self.extract_single_candidate(candidate, &single_ctx)?;
                     // A send fails only if the merge panicked, and the join below reports that.
-                    let _ = sender.send((index, file_facts));
+                    let _ = sender.send((index, file_facts.map(FileRows::new)));
                     Ok(())
                 });
             match merge_handle.join() {
@@ -1222,15 +1224,12 @@ impl ExtractorRegistry {
             mut db,
             files_scanned,
             languages: lang_set,
-            merged_files,
         } = merged?;
         let file_manifest: Vec<SnapshotFileStat> = if snapshot_key.is_some() {
             candidate_files.iter().map(|c| c.stat.clone()).collect()
         } else {
             Vec::new()
         };
-        // Free deserialized FileFacts across all worker threads instead of serially on one thread.
-        merged_files.into_par_iter().for_each(drop);
         // Sort and deduplicate each relation in parallel across cores.
         db.relations_mut()
             .into_par_iter()
@@ -2244,37 +2243,50 @@ struct MergedFacts {
     db: FactDatabase,
     files_scanned: usize,
     languages: BTreeSet<String>,
-    merged_files: Vec<FileFacts>,
+}
+
+/// Facts of one file, interned into a database of their own by the worker that extracted them.
+struct FileRows {
+    language: String,
+    rows: FactDatabase,
+}
+
+impl FileRows {
+    fn new(file_facts: FileFacts) -> Self {
+        let mut rows = FactDatabase::new();
+        rows.push_file_facts_unsorted(&file_facts, &mut Vec::with_capacity(8));
+        Self {
+            language: file_facts.language,
+            rows,
+        }
+    }
 }
 
 /// Merges per-file facts strictly by file index, whatever order they arrive in, so symbol ids
 /// and relation contents do not depend on worker timing.
 fn merge_in_file_order(
-    receiver: &std::sync::mpsc::Receiver<(usize, Option<FileFacts>)>,
-    file_count: usize,
+    receiver: &std::sync::mpsc::Receiver<(usize, Option<FileRows>)>,
 ) -> MergedFacts {
     let mut db = FactDatabase::new();
     let mut languages = BTreeSet::new();
-    let mut scratch = Vec::with_capacity(8);
-    let mut merged_files = Vec::with_capacity(file_count);
-    let mut early: BTreeMap<usize, Option<FileFacts>> = BTreeMap::new();
+    let mut files_scanned = 0usize;
+    let mut early: BTreeMap<usize, Option<FileRows>> = BTreeMap::new();
     let mut next_index = 0usize;
     for (index, facts) in receiver {
         early.insert(index, facts);
         while let Some(ready) = early.remove(&next_index) {
             next_index += 1;
-            if let Some(file_facts) = ready {
-                languages.insert(file_facts.language.clone());
-                db.push_file_facts_unsorted(&file_facts, &mut scratch);
-                merged_files.push(file_facts);
+            if let Some(file) = ready {
+                languages.insert(file.language);
+                db.append_unsorted(file.rows);
+                files_scanned += 1;
             }
         }
     }
     MergedFacts {
         db,
-        files_scanned: merged_files.len(),
+        files_scanned,
         languages,
-        merged_files,
     }
 }
 

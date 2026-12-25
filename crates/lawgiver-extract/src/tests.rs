@@ -5,6 +5,7 @@ use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     relation_spec, FactValue, FileFacts, RawFact, RawValue, RELATION_CATALOG, REL_FILE,
 };
+use lawgiver_core::intern::SymbolId;
 use lawgiver_core::CoreError;
 
 use crate::hook::{extract_hook_payload, hook_extractor_info};
@@ -16,7 +17,8 @@ use crate::treesitter::{CExtractor, CSharpExtractor, CppExtractor, ScalaExtracto
 use crate::ts::TsExtractor;
 use crate::yaml_facts::YamlExtractor;
 use crate::{
-    builtin_capability_matrix, merge_in_file_order, ExtractOptions, ExtractorRegistry, LawDemand,
+    builtin_capability_matrix, merge_in_file_order, ExtractOptions, ExtractorRegistry, FileRows,
+    LawDemand,
 };
 
 pub(crate) trait ExtractAll: Extractor {
@@ -1273,10 +1275,12 @@ fn merge_result_does_not_depend_on_arrival_order() {
     let merge = |order: &[usize]| {
         let (sender, receiver) = std::sync::mpsc::channel();
         for &index in order {
-            sender.send((index, file(index))).expect("receiver is alive");
+            sender
+                .send((index, file(index).map(FileRows::new)))
+                .expect("receiver is alive");
         }
         drop(sender);
-        let merged = merge_in_file_order(&receiver, order.len());
+        let merged = merge_in_file_order(&receiver);
         let rows: Vec<Vec<FactValue>> = merged
             .db
             .relation(REL_FILE)
@@ -1284,12 +1288,18 @@ fn merge_result_does_not_depend_on_arrival_order() {
             .iter()
             .map(<[FactValue]>::to_vec)
             .collect();
-        let paths: Vec<String> = merged.merged_files.into_iter().map(|f| f.path).collect();
-        (rows, paths, merged.files_scanned, merged.languages)
+        let symbols: Vec<String> = (0..merged.db.interner.len() as u32)
+            .map(|id| merged.db.interner.resolve(SymbolId(id)).to_owned())
+            .collect();
+        (rows, symbols, merged.files_scanned, merged.languages)
     };
 
     let in_order = merge(&[0, 1, 2, 3, 4, 5, 6]);
-    assert_eq!(in_order.1, ["f0.rs", "f1.rs", "f3.rs", "f4.rs", "f6.rs"]);
+    // Ids follow first use in file order, as if every fact were pushed into one database.
+    assert_eq!(
+        in_order.1,
+        ["f0.rs", "shared", "f1.rs", "f3.rs", "f4.rs", "f6.rs"]
+    );
     assert_eq!(in_order.0.len(), 5);
     assert_eq!(merge(&[6, 5, 4, 3, 2, 1, 0]), in_order);
     assert_eq!(merge(&[3, 0, 6, 2, 1, 5, 4]), in_order);

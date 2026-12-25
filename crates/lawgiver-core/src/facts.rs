@@ -2503,6 +2503,38 @@ impl FactRelation {
         }
     }
 
+    /// Appends the rows of `other` unsorted, replacing each symbol id with `symbols[id]`.
+    fn append_renumbered(&mut self, other: FactRelation, symbols: &[SymbolId]) {
+        let renumber = |value: &mut FactValue| {
+            if let FactValue::Sym(id) = value {
+                *id = symbols[id.0 as usize];
+            }
+        };
+        macro_rules! append_rows {
+            ($rows:expr, $variant:ident) => {{
+                let mut rows = $rows;
+                rows.iter_mut().flatten().for_each(renumber);
+                match &mut self.storage {
+                    RelationStorage::Empty => self.storage = RelationStorage::$variant(rows),
+                    RelationStorage::$variant(existing) => existing.append(&mut rows),
+                    _ => rows.iter().for_each(|row| self.push_unsorted(row)),
+                }
+            }};
+        }
+        match other.storage {
+            RelationStorage::Empty => {}
+            RelationStorage::Arity1(v) => append_rows!(v, Arity1),
+            RelationStorage::Arity2(v) => append_rows!(v, Arity2),
+            RelationStorage::Arity3(v) => append_rows!(v, Arity3),
+            RelationStorage::Arity4(v) => append_rows!(v, Arity4),
+            RelationStorage::Arity5(v) => append_rows!(v, Arity5),
+            RelationStorage::Arity6(v) => append_rows!(v, Arity6),
+            RelationStorage::Arity7(v) => append_rows!(v, Arity7),
+            RelationStorage::Arity8(v) => append_rows!(v, Arity8),
+            RelationStorage::General(v) => append_rows!(v, General),
+        }
+    }
+
     /// Sorts and deduplicates tuples in place after bulk loading.
     pub fn sort_and_dedup(&mut self) {
         match &mut self.storage {
@@ -2789,6 +2821,20 @@ impl FactDatabase {
     pub fn push_file_facts_unsorted(&mut self, file_facts: &FileFacts, scratch: &mut Vec<FactValue>) {
         for fact in &file_facts.facts {
             self.push_raw_unsorted(fact, scratch);
+        }
+    }
+
+    /// Appends all facts of `other` without sorting. Symbols are interned in the id order of
+    /// `other`, so the result has the same ids as pushing the original facts one by one.
+    pub fn append_unsorted(&mut self, other: FactDatabase) {
+        let symbols: Vec<SymbolId> = (0..other.interner.len() as u32)
+            .map(|id| self.interner.intern(other.interner.resolve(SymbolId(id))))
+            .collect();
+        for (name, rows) in other.relations {
+            self.relations
+                .entry(name)
+                .or_default()
+                .append_renumbered(rows, &symbols);
         }
     }
 
