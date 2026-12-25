@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+Breaking:
+
+- Native Rust extractors implement `Extractor::extract(&self, input, facts: &mut FactSink) -> Result<(), CoreError>`. Push each fact with `facts.push(relation, || row)` instead of returning a `Vec<RawFact>`. To get every fact of a file, pass `FactSink::all()` and call `into_facts()`. External process extractors do not change.
+- `emit_data_parse_error` and `emit_data_documents` in `lawgiver_extract::data_common` are no longer public.
+
+Changed:
+
+- Uncached `lawgiver enforce` is faster. Built-in extractors build only the facts that active laws need, and skip the parse when no law needs a fact from it. On Windows, a repository with 435 Rust files runs about 30% faster than with 0.6.1. Findings are unchanged.
+
 ## 0.6.1
 
 Changed:
