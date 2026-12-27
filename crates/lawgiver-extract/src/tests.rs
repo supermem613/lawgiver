@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
@@ -51,6 +51,25 @@ fn assert_needed_facts_match_full_extraction(
                 sink.into_facts(),
                 expected,
                 "{} {relation} alone={alone}",
+                ext.id()
+            );
+            let demand = [LawDemand {
+                lang: Some(ext.language().to_owned()),
+                relations: ext.emits().iter().filter(|r| needed(r)).cloned().collect(),
+                ..LawDemand::default()
+            }];
+            let plan = crate::ExtractionPlan::new(Some(&demand));
+            let file = plan.for_file(ext, input.rel_path);
+            let selected = file.extract(ext, input).unwrap();
+            let expected: Vec<_> = full
+                .iter()
+                .filter(|f| f.relation == REL_FILE || needed(&f.relation))
+                .cloned()
+                .collect();
+            assert_eq!(
+                selected,
+                expected,
+                "planned {} {relation} alone={alone}",
                 ext.id()
             );
         }
@@ -148,7 +167,11 @@ mod tests {
     use super::*;
 }
 "#;
-    assert_extractor_coverage(&RustExtractor::new(), "src/lib.rs", &[rust_sample]);
+    assert_extractor_coverage(
+        &RustExtractor::new(),
+        "src/lib.rs",
+        &[rust_sample, "pub fn run() -> i32 { let x = 1; x }"],
+    );
 
     let ts_sample = r#"
 // eslint-disable-next-line no-console
@@ -170,7 +193,14 @@ it.skip("ignored case", () => {
 render([]);
 });
 "#;
-    assert_extractor_coverage(&TsExtractor::new(), "src/App.tsx", &[ts_sample]);
+    assert_extractor_coverage(
+        &TsExtractor::new(),
+        "src/App.tsx",
+        &[
+            ts_sample,
+            "export function run() { const x = 1; return x; }",
+        ],
+    );
 
     let c_sample = r#"
 #include <stdio.h>
@@ -191,7 +221,11 @@ for (int i = 0; i < 2; i++) {
 
 void DISABLED_old_case(void) {}
 "#;
-    assert_extractor_coverage(&CExtractor::new(), "src/widget.c", &[c_sample]);
+    assert_extractor_coverage(
+        &CExtractor::new(),
+        "src/widget.c",
+        &[c_sample, "int run(void) { int x = 1; return x; }"],
+    );
 
     let cpp_sample = r#"
 #include <string>
@@ -214,7 +248,11 @@ log("test");
 
 TEST(ServiceSuite, DISABLED_Flaky) {}
 "#;
-    assert_extractor_coverage(&CppExtractor::new(), "src/service.cpp", &[cpp_sample]);
+    assert_extractor_coverage(
+        &CppExtractor::new(),
+        "src/service.cpp",
+        &[cpp_sample, "int run() { int x = 1; return x; }"],
+    );
 
     let csharp_sample = r#"
 using System;
@@ -236,7 +274,14 @@ public void SkippedCase() {}
 private Task Helper() { return Task.CompletedTask; }
 }
 "#;
-    assert_extractor_coverage(&CSharpExtractor::new(), "src/Demo.cs", &[csharp_sample]);
+    assert_extractor_coverage(
+        &CSharpExtractor::new(),
+        "src/Demo.cs",
+        &[
+            csharp_sample,
+            "class Demo { public int Run() { int x = 1; return x; } }",
+        ],
+    );
 
     let scala_sample = r#"
 import scala.util.Try
@@ -261,7 +306,14 @@ run()
   }
 }
 "#;
-    assert_extractor_coverage(&ScalaExtractor::new(), "src/Demo.scala", &[scala_sample]);
+    assert_extractor_coverage(
+        &ScalaExtractor::new(),
+        "src/Demo.scala",
+        &[
+            scala_sample,
+            "object Demo { def run(): Int = { val x = 1; x } }",
+        ],
+    );
 
     let md_sample = "---\nname: demo\n---\n# Title\n\nSee [guide](./docs/guide.md) and run `cargo test`.\n\n```bash\ncargo test\n```\n";
     let md_bad_fm = "---\nname: demo\n# unclosed frontmatter\n";
@@ -498,6 +550,36 @@ fn law_demands_skip_unrequested_languages_and_route_dot_h_to_c_and_cpp() {
 }
 
 #[test]
+fn component_demand_keeps_cross_language_edges_without_building_cycle_rows() {
+    let files = [
+        ("a.c", "#include \"b.cpp\"\n"),
+        ("b.cpp", "#include \"a.c\"\n"),
+    ];
+    let demand = [LawDemand {
+        lang: Some("c".into()),
+        relations: ["scc".into()].into(),
+        ..LawDemand::default()
+    }];
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files_for_demands(&files, Some(&demand))
+        .unwrap();
+    let components: BTreeSet<_> = db
+        .relation("scc")
+        .unwrap()
+        .iter()
+        .map(|row| row[1])
+        .collect();
+    assert_eq!(
+        (
+            db.relation("import").unwrap().len(),
+            components.len(),
+            db.relation_names()
+        ),
+        (2, 1, vec!["file", "import", "repo_file", "scc"])
+    );
+}
+
+#[test]
 fn extracts_tsconfig_aliases_and_import_resolved_in_workspace() {
     use lawgiver_core::facts::{FactValue, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED};
     let dir =
@@ -566,12 +648,158 @@ fn extracts_tsconfig_aliases_and_import_resolved_in_workspace() {
     assert!(resolved.contains(&("src/ui/page.ts".into(), "common/err.ts".into())));
     assert!(resolved.contains(&("src/ui/page.ts".into(), "common/util.ts".into())));
     assert!(resolved.contains(&("common/util.ts".into(), "src/ui/page.ts".into())));
-    assert!(out
+    assert_eq!(
+        (
+            resolved.len(),
+            out.db.relation("scc").map_or(0, |r| r.len()),
+            out.db.relation(REL_IMPORT_CYCLE).map_or(0, |r| r.len())
+        ),
+        (3, 0, 0)
+    );
+    let cycles = registry
+        .extract_paths(
+            &dir,
+            &[],
+            None,
+            &ExtractOptions {
+                use_cache: false,
+                law_demands: Some(vec![LawDemand {
+                    relations: [REL_IMPORT_CYCLE.to_owned()].into(),
+                    ..LawDemand::default()
+                }]),
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(cycles
         .db
         .relation(REL_IMPORT_CYCLE)
         .is_some_and(|c| c.len() == 2));
+    assert!(cycles.db.relation(REL_IMPORT_RESOLVED).is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_base_data_uses_the_union_of_consumer_paths() {
+    use crate::RelationPathFilter;
+    use lawgiver_core::facts::REL_GIT_BASE_DATA_VALUE;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init"]);
+    let files = [
+        ("first.json", r#"{"key":"old"}"#),
+        ("second.toml", "key = 'old'"),
+        ("other.yaml", "key: old"),
+    ];
+    for (path, body) in files {
+        std::fs::write(root.join(path), body).unwrap();
+    }
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "base",
+    ]);
+    // Settle the snapshot and leave enough unchanged files for a single-file patch.
+    let settled = SystemTime::now() - Duration::from_secs(10);
+    for (path, body) in files
+        .into_iter()
+        .chain([("a.json", "{}"), ("b.json", "{}")])
+    {
+        let file = root.join(path);
+        std::fs::write(&file, body.replace("old", "current")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+    }
+
+    let demand = |path: &'static str| LawDemand {
+        relations: BTreeSet::from([REL_FILE.into(), REL_GIT_BASE_DATA_VALUE.into()]),
+        relation_filters: BTreeMap::from([(
+            REL_GIT_BASE_DATA_VALUE.into(),
+            RelationPathFilter {
+                fingerprint: format!("exact:{path}"),
+                matcher: Arc::new(move |file| file == path),
+            },
+        )]),
+        ..LawDemand::default()
+    };
+    let registry = ExtractorRegistry::with_builtins();
+    let storage = tempfile::tempdir().unwrap();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(storage.path(), root);
+    let extract = |demands: Vec<LawDemand>, use_cache| {
+        let opts = ExtractOptions {
+            use_cache,
+            collect_timings: true,
+            law_demands: Some(demands),
+            ..ExtractOptions::default()
+        };
+        let out = registry
+            .extract_paths(root, &[], Some(&cache), &opts)
+            .unwrap();
+        let rows = out
+            .db
+            .relation(REL_GIT_BASE_DATA_VALUE)
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                (
+                    row[0].display(&out.db.interner),
+                    row[2].display(&out.db.interner),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        (rows, out.timings)
+    };
+    let requested = vec![demand("first.json"), demand("second.toml")];
+    let expected = BTreeSet::from([
+        ("first.json".into(), "old".into()),
+        ("second.toml".into(), "old".into()),
+    ]);
+    assert_eq!(extract(requested.clone(), false).0, expected);
+    assert_eq!(extract(requested.clone(), true).0, expected);
+    let (hit, timings) = extract(requested.clone(), true);
+    assert!(timings.iter().any(|t| t.name == "extract.decode_snapshot"));
+    assert_eq!(hit, expected);
+    std::fs::write(root.join("other.yaml"), "key: edited_again").unwrap();
+    let (patched, timings) = extract(requested.clone(), true);
+    assert!(timings.iter().any(|t| t.name == "extract.patch_merge"));
+    assert_eq!(patched, expected);
+
+    let mut all = expected;
+    all.insert(("other.yaml".into(), "old".into()));
+    let unrestricted = LawDemand {
+        relations: BTreeSet::from([REL_GIT_BASE_DATA_VALUE.into()]),
+        ..LawDemand::default()
+    };
+    for consumer in [unrestricted, LawDemand::default()] {
+        let mut demands = requested.clone();
+        demands.push(consumer);
+        assert_eq!(extract(demands, false).0, all);
+    }
 }
 
 #[test]
@@ -913,6 +1141,208 @@ fn cached_git_status_validates_and_invalidates_soundly() {
 }
 
 #[test]
+fn demand_skips_unrequested_work_on_cache_misses_and_hits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Probe {
+        emits: Vec<String>,
+        visits: AtomicUsize,
+        builds: AtomicUsize,
+        call_builds: AtomicUsize,
+    }
+
+    impl Extractor for Probe {
+        fn id(&self) -> &str {
+            "probe"
+        }
+        fn version(&self) -> &str {
+            "1"
+        }
+        fn domain(&self) -> lawgiver_core::facts::RelationDomain {
+            lawgiver_core::facts::RelationDomain::Code
+        }
+        fn language(&self) -> &str {
+            "probe"
+        }
+        fn extensions(&self) -> &[String] {
+            &[]
+        }
+        fn matches_path(&self, path: &str) -> bool {
+            path.ends_with(".probe")
+        }
+        fn emits(&self) -> &[String] {
+            &self.emits
+        }
+        fn extract(
+            &self,
+            input: &ExtractInput<'_>,
+            sink: &mut FactSink<'_>,
+        ) -> Result<(), CoreError> {
+            self.visits.fetch_add(1, Ordering::Relaxed);
+            sink.push("file", || {
+                vec![RawValue::str(input.rel_path), RawValue::str("probe")]
+            });
+            sink.push("line_count", || {
+                vec![RawValue::str(input.rel_path), RawValue::int(1)]
+            });
+            for name in ["found", "unused"] {
+                sink.push_call(name, || {
+                    self.call_builds.fetch_add(1, Ordering::Relaxed);
+                    vec![
+                        RawValue::str(input.rel_path),
+                        RawValue::int(1),
+                        RawValue::int(1),
+                        RawValue::str(name),
+                        RawValue::bool(false),
+                    ]
+                });
+            }
+            if sink.wants("def") {
+                self.builds.fetch_add(1, Ordering::Relaxed);
+                sink.push("def", || {
+                    vec![
+                        RawValue::str(input.rel_path),
+                        RawValue::int(1),
+                        RawValue::int(1),
+                        RawValue::str("found"),
+                    ]
+                });
+            }
+            Ok(())
+        }
+    }
+
+    let repo = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(dir.path(), repo.path());
+    let target = repo.path().join("a.probe");
+    std::fs::write(&target, "found").unwrap();
+    let mut registry = ExtractorRegistry::with_builtins();
+    let probe = Arc::new(Probe {
+        emits: ["file", "def", "line_count", "call"]
+            .map(String::from)
+            .into(),
+        ..Probe::default()
+    });
+    registry.register_builtin(probe.clone());
+    let run = |rel: &str| {
+        let opts = ExtractOptions {
+            law_demands: Some(vec![LawDemand {
+                relations: [rel.to_owned()].into(),
+                callee_filter: (rel == "call").then(|| crate::RelationPathFilter {
+                    fingerprint: "found".into(),
+                    matcher: Arc::new(|name| name == "found"),
+                }),
+                ..LawDemand::default()
+            }]),
+            ..ExtractOptions::default()
+        };
+        registry
+            .extract_paths(
+                repo.path(),
+                std::slice::from_ref(&target),
+                Some(&cache),
+                &opts,
+            )
+            .unwrap()
+    };
+    let counts = || {
+        (
+            probe.visits.load(Ordering::Relaxed),
+            probe.builds.load(Ordering::Relaxed),
+        )
+    };
+    let skipped = run("comment");
+    let metadata = run("file");
+    let first = run("line_count");
+    let hit = run("line_count");
+    assert_eq!(
+        (
+            skipped.files_scanned,
+            metadata.files_scanned,
+            first.cache_stats.misses,
+            hit.cache_stats.hits,
+            counts()
+        ),
+        (0, 1, 1, 1, (1, 0))
+    );
+    let expanded = run("def");
+    assert_eq!(expanded.db.relation("def").unwrap().len(), 1);
+    assert_eq!(
+        (
+            run("def").cache_stats.hits,
+            run("line_count").cache_stats.hits,
+            counts()
+        ),
+        (1, 1, (2, 1))
+    );
+    let calls = run("call");
+    assert_eq!(
+        (
+            calls.db.relation("call").unwrap().len(),
+            run("call").cache_stats.hits,
+            probe.call_builds.load(Ordering::Relaxed),
+        ),
+        (1, 1, 1)
+    );
+}
+
+#[test]
+fn planned_cache_isolates_callee_filters_and_respects_language() {
+    let registry = ExtractorRegistry::with_builtins();
+    let repo = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(dir.path(), repo.path());
+    let target = repo.path().join("a.ts");
+    std::fs::write(&target, "first(); second();").unwrap();
+    let run = |callee: Option<&'static str>| {
+        let opts = ExtractOptions {
+            law_demands: Some(vec![
+                LawDemand {
+                    lang: Some("ts".into()),
+                    relations: ["call".to_owned()].into(),
+                    callee_filter: callee.map(|name| crate::RelationPathFilter {
+                        fingerprint: name.into(),
+                        matcher: std::sync::Arc::new(move |s| s == name),
+                    }),
+                    ..LawDemand::default()
+                },
+                LawDemand {
+                    lang: Some("rust".into()),
+                    relations: ["call".to_owned(), "line_count".to_owned()].into(),
+                    ..LawDemand::default()
+                },
+            ]),
+            ..ExtractOptions::default()
+        };
+        let out = registry
+            .extract_paths(
+                repo.path(),
+                std::slice::from_ref(&target),
+                Some(&cache),
+                &opts,
+            )
+            .unwrap();
+        let mut calls: Vec<_> = out
+            .db
+            .relation("call")
+            .unwrap()
+            .iter()
+            .map(|row| row[3].display(&out.db.interner))
+            .collect();
+        calls.sort();
+        assert_eq!(out.db.relation_names(), ["call", "file"]);
+        (calls, out.cache_stats.hits)
+    };
+    assert_eq!(run(Some("first")), (vec!["first".into()], 0));
+    assert_eq!(run(None), (vec!["first".into(), "second".into()], 0));
+    assert_eq!(run(Some("second")), (vec!["second".into()], 0));
+    assert_eq!(run(Some("first")), (vec!["first".into()], 1));
+}
+
+#[test]
 fn relation_path_filters_prune_unmatched_files_and_relations() {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -997,26 +1427,292 @@ fn relation_path_filters_prune_unmatched_files_and_relations() {
 }
 
 #[test]
+fn source_demand_skips_collection_and_separates_fact_families() {
+    let mut sink = FactSink::new(&|relation| relation == "call");
+    let emits = [
+        "file".into(),
+        "call".into(),
+        "source_mention".into(),
+        "source_body".into(),
+    ];
+    assert!(!crate::source::produce_only(
+        "api.rs",
+        "rust",
+        &mut sink,
+        &emits,
+        |_| { panic!("ordinary demand must not enter source collection") }
+    ));
+    let mut coverage = FactSink::new(&|relation| relation == "source_body");
+    assert!(crate::source::produce_only(
+        "api.ts",
+        "ts",
+        &mut coverage,
+        &emits,
+        |demand| {
+            assert!(demand.bodies());
+            assert!(!demand.locals && !demand.flow && !demand.symbols && !demand.references);
+            crate::source::Unit::default()
+        }
+    ));
+    let mut mentions = FactSink::new(&|relation| relation == "source_mention");
+    assert!(crate::source::produce_only(
+        "api.ts",
+        "ts",
+        &mut mentions,
+        &emits,
+        |demand| {
+            assert!(demand.references && !demand.symbols && !demand.bodies());
+            crate::source::Unit::default()
+        }
+    ));
+    let files = [
+        ("api.rs", "pub fn api() { let x = 1; work(x); } fn work(x: i32) {}"),
+        ("api.ts", "export function api() { const x = 1; work(x); } function work(x: number) {}"),
+        ("api.c", "static void work(int x) {} void api(void) { int x = 1; work(x); }"),
+        ("api.h", "static void work(int x) {} void api() { int x = 1; work(x); }"),
+        ("Api.cs", "public class Api { public void Run() { int x = 1; Work(x); } private void Work(int x) {} }"),
+        ("Api.scala", "object Api { def run(): Unit = { val x = 1; work(x) }; private def work(x: Int): Unit = {} }"),
+    ];
+    let registry = ExtractorRegistry::with_builtins();
+    let select = |name: &str| {
+        registry
+            .extract_memory_files_for_demands(
+                &files,
+                Some(&[LawDemand {
+                    relations: [name.to_owned()].into(),
+                    ..LawDemand::default()
+                }]),
+            )
+            .unwrap()
+    };
+    let ordinary = select("call");
+    assert_eq!(ordinary.relation_names(), ["call", "file"]);
+    for name in ["source_read", "source_successor"] {
+        let db = select(name);
+        assert_eq!(db.relation_names(), ["file", name]);
+        assert_eq!(db.relation(name).unwrap().len(), files.len());
+    }
+    let graph = select("source_reference");
+    let full = registry.extract_memory_files(&files).unwrap();
+    let edges = |db: &lawgiver_core::facts::FactDatabase| -> BTreeSet<Vec<String>> {
+        db.relation("source_reference")
+            .unwrap()
+            .iter()
+            .map(|row| row.iter().map(|v| v.display(&db.interner)).collect())
+            .collect()
+    };
+    assert_eq!(edges(&graph), edges(&full));
+    assert!(edges(&graph).len() >= files.len());
+    for &name in lawgiver_core::facts::SOURCE_RELATIONS
+        .iter()
+        .chain(&["source_coverage"])
+    {
+        let rows = |db: &lawgiver_core::facts::FactDatabase| -> BTreeSet<Vec<String>> {
+            db.relation(name)
+                .unwrap()
+                .iter()
+                .map(|row| row.iter().map(|v| v.display(&db.interner)).collect())
+                .collect()
+        };
+        let expected = rows(&full);
+        assert!(expected.len() >= files.len(), "{name}");
+        assert_eq!(rows(&select(name)), expected, "{name}");
+    }
+}
+
+#[test]
+fn source_body_coverage_is_independent_of_other_consumers() {
+    let files = [
+        ("api.ts", "export function api() { eval('run()'); }"),
+        ("api.rs", "pub fn api() { let x = some_macro!(); }"),
+        ("lib.ts", "export function good() { return 1; }"),
+    ];
+    let registry = ExtractorRegistry::with_builtins();
+    let complete = |db: &lawgiver_core::facts::FactDatabase| {
+        db.relation("source_body")
+            .unwrap()
+            .iter()
+            .map(|r| (r[0].display(&db.interner), r[2] == FactValue::Bool(true)))
+            .collect::<BTreeSet<_>>()
+    };
+    let full = complete(&registry.extract_memory_files(&files).unwrap());
+    assert_eq!(full.iter().filter(|(_, ok)| *ok).count(), 1);
+    for relation in ["source_entry", "source_read", "source_body"] {
+        let db = registry
+            .extract_memory_files_for_demands(
+                &files,
+                Some(&[LawDemand {
+                    relations: [relation.into(), "source_body".into()].into(),
+                    ..LawDemand::default()
+                }]),
+            )
+            .unwrap();
+        assert_eq!(complete(&db), full, "{relation}");
+    }
+}
+
+#[test]
+fn source_links_follow_unchanged_callers_and_partial_scans_abstain() {
+    use std::time::{Duration, SystemTime};
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(storage.path(), root.path());
+    let registry = ExtractorRegistry::with_builtins();
+    let opts = ExtractOptions {
+        law_demands: Some(vec![LawDemand {
+            relations: lawgiver_core::facts::SOURCE_RELATIONS
+                .iter()
+                .copied()
+                .chain(["source_reference", "source_coverage"])
+                .map(String::from)
+                .collect(),
+            ..LawDemand::default()
+        }]),
+        ..ExtractOptions::default()
+    };
+    let write = |name: &str, text: &str| {
+        let path = root.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+    };
+    write("lib.rs", "mod child; fn work() {}");
+    write("child.rs", "pub fn api() { super::work(); }");
+    // Editing Body.cs must rebuild the ambiguous Foo group, even if interner order changes.
+    write("Extra.cs", "class Other { int Foo() { return 0; } }");
+    let fixtures = [
+        ("body.rs", "fn f() { let n = 1; f(); consume(n); }"),
+        (
+            "body.ts",
+            "export function run(){ const n = 1; run(); consume(n); }",
+        ),
+        (
+            "body.js",
+            "export function go(){ const n = 1; go(); consume(n); }",
+        ),
+        (
+            "body.c",
+            "static int foo(void){ int n = 1; return foo() + n; }",
+        ),
+        (
+            "body.cpp",
+            "static int foo(){ int n = 1; return foo() + n; }",
+        ),
+        (
+            "Body.cs",
+            "class Body { int Foo(){ int n = 1; return Foo() + n; } }",
+        ),
+        (
+            "Body.scala",
+            "object Body { def foo(): Int = { val n = 1; foo() + n } }",
+        ),
+    ];
+    for (name, source) in fixtures {
+        write(name, source);
+    }
+    let scan = |targets: &[std::path::PathBuf]| {
+        registry
+            .extract_paths(root.path(), targets, Some(&cache), &opts)
+            .unwrap()
+    };
+    let compare = || {
+        let cached = scan(&[]);
+        let cold = registry
+            .extract_paths(root.path(), &[], None, &opts)
+            .unwrap();
+        assert_eq!(db_signature(&cached.db), db_signature(&cold.db));
+        cached
+    };
+    let linked = compare();
+    for (name, _) in fixtures {
+        for &rel in lawgiver_core::facts::SOURCE_RELATIONS
+            .iter()
+            .chain(&["source_reference", "source_coverage"])
+        {
+            assert!(
+                linked
+                    .db
+                    .relation(rel)
+                    .unwrap()
+                    .iter()
+                    .any(|r| r[0].as_str(&linked.db.interner) == Some(name)),
+                "{name} {rel}"
+            );
+        }
+    }
+    let edges = linked.db.relation("source_reference").unwrap();
+    assert!(edges
+        .iter()
+        .any(|r| r[0].as_str(&linked.db.interner) == Some("child.rs")
+            && r[2].as_str(&linked.db.interner) == Some("lib.rs")));
+    let partial = scan(&[root.path().join("lib.rs")]);
+    assert_eq!(
+        partial
+            .db
+            .relation("source_coverage")
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap()[1],
+        FactValue::Bool(false)
+    );
+    write("lib.rs", "mod child; fn something_else() {}");
+    let patched = compare();
+    assert_eq!(patched.cache_stats.misses, 1);
+    assert!(patched
+        .db
+        .relation("source_reference")
+        .unwrap()
+        .iter()
+        .all(|r| r[2].as_str(&patched.db.interner) != Some("lib.rs")));
+    write("lib.rs", "mod child; fn work() {}");
+    assert_eq!(compare().cache_stats.misses, 1);
+    std::fs::rename(root.path().join("child.rs"), root.path().join("other.rs")).unwrap();
+    let renamed = compare();
+    assert_eq!(renamed.cache_stats.misses, 1);
+    assert!(renamed
+        .db
+        .relation("source_reference")
+        .unwrap()
+        .iter()
+        .any(|r| r[0].as_str(&renamed.db.interner) == Some("other.rs")));
+    for (name, source) in fixtures {
+        write(
+            name,
+            &source
+                .replace(" n ", " newer ")
+                .replace("(n)", "(newer)")
+                .replace("+ n", "+ newer"),
+        );
+        assert_eq!(compare().cache_stats.misses, 1, "edit {name}");
+        std::fs::remove_file(root.path().join(name)).unwrap();
+        assert_eq!(compare().cache_stats.misses, 0, "remove {name}");
+        write(name, source);
+        assert_eq!(compare().cache_stats.misses, 1, "add {name}");
+    }
+}
+
+fn db_signature(db: &lawgiver_core::facts::FactDatabase) -> BTreeMap<String, Vec<Vec<String>>> {
+    let mut out = BTreeMap::new();
+    for (name, rel) in db.relations() {
+        if rel.is_empty() {
+            continue;
+        }
+        let mut rows: Vec<Vec<String>> = rel
+            .iter()
+            .map(|row| row.iter().map(|v| v.display(&db.interner)).collect())
+            .collect();
+        rows.sort();
+        out.insert(name.clone(), rows);
+    }
+    out
+}
+
+#[test]
 fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete() {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{Duration, SystemTime};
-
-    fn db_signature(db: &lawgiver_core::facts::FactDatabase) -> BTreeMap<String, Vec<Vec<String>>> {
-        let mut out = BTreeMap::new();
-        for (name, rel) in db.relations() {
-            if rel.is_empty() {
-                continue;
-            }
-            let mut rows: Vec<Vec<String>> = rel
-                .iter()
-                .map(|row| row.iter().map(|v| v.display(&db.interner)).collect())
-                .collect();
-            rows.sort();
-            out.insert(name.clone(), rows);
-        }
-        out
-    }
-
     let ts_ns = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1062,6 +1758,10 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
             "scc".into(),
             "repo_file".into(),
             "dir_entry_count".into(),
+            "source_reference".into(),
+            "source_coverage".into(),
+            "source_successor".into(),
+            "source_binding".into(),
         ]),
         relation_filters: BTreeMap::new(),
         callee_filter: None,

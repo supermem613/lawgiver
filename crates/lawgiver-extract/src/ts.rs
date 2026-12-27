@@ -23,6 +23,8 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod source;
+
 pub struct TsExtractor {
     extensions: Vec<String>,
     emits: Vec<String>,
@@ -39,7 +41,7 @@ impl TsExtractor {
                 ".mjs".into(),
                 ".cjs".into(),
             ],
-            emits: vec![
+            emits: crate::source::with_relations(vec![
                 REL_FILE.into(),
                 REL_LINE_COUNT.into(),
                 REL_DEF.into(),
@@ -62,7 +64,7 @@ impl TsExtractor {
                 REL_TS_GLOBAL_ACCESS.into(),
                 REL_TS_CALL_ARG.into(),
                 REL_PROCESS_SPAWN.into(),
-            ],
+            ]),
         }
     }
 }
@@ -79,7 +81,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "8"
+        "11"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -99,15 +101,14 @@ impl Extractor for TsExtractor {
     }
 
     fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
-        let line_count = input.source.lines().count() as i64;
         facts.push(REL_FILE, || {
             vec![RawValue::str(input.rel_path), RawValue::str("ts")]
         });
         facts.push(REL_LINE_COUNT, || {
+            let line_count = input.source.lines().count() as i64;
             vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
         });
 
-        let line_starts = compute_line_starts(input.source);
         if facts.wants(REL_COMMENT) || facts.wants(REL_SUPPRESSION) {
             extract_ts_comments_and_suppressions(input.rel_path, input.source, facts);
         }
@@ -116,9 +117,22 @@ impl Extractor for TsExtractor {
             return Ok(());
         }
 
+        let line_starts = compute_line_starts(input.source);
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(input.rel_path).unwrap_or_default();
         let parsed = Parser::new(&allocator, input.source, source_type).parse();
+        if crate::source::produce_only(input.rel_path, "ts", facts, &self.emits, |demand| {
+            if parsed.errors.is_empty() {
+                source::collect(&parsed.program, input.rel_path, &line_starts, demand)
+            } else {
+                crate::source::Unit {
+                    incomplete: true,
+                    ..Default::default()
+                }
+            }
+        }) {
+            return Ok(());
+        }
 
         let process_calls = if parsed.errors.is_empty() && facts.wants(REL_PROCESS_SPAWN) {
             collect_process_spawn_calls(&parsed.program)
@@ -148,7 +162,6 @@ impl Extractor for TsExtractor {
             callback_loop_depth: 0,
             in_export: false,
             process_calls,
-            process_spawn_offsets: BTreeSet::new(),
             value_imports: BTreeSet::new(),
             type_only_imports: BTreeSet::new(),
             needs_calls,
@@ -178,7 +191,6 @@ struct TsVisitor<'a, 'n> {
     callback_loop_depth: i64,
     in_export: bool,
     process_calls: BTreeMap<u32, (String, String)>,
-    process_spawn_offsets: BTreeSet<u32>,
     value_imports: BTreeSet<String>,
     type_only_imports: BTreeSet<String>,
     // Building callee and receiver names allocates for every call and member expression.
@@ -205,18 +217,15 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
     }
 
     fn push_process_spawn(&mut self, offset: u32) {
-        if !self.process_spawn_offsets.insert(offset) {
-            return;
-        }
-        if let Some((module, api)) = self.process_calls.get(&offset).cloned() {
+        if let Some((module, api)) = self.process_calls.remove(&offset) {
             let (line, col) = self.offset_line_col(offset);
             self.facts.push(REL_PROCESS_SPAWN, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
                     RawValue::int(col),
-                    RawValue::str(&module),
-                    RawValue::str(&api),
+                    RawValue::str(module),
+                    RawValue::str(api),
                 ]
             });
         }
@@ -741,7 +750,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         if let Expression::Identifier(id) = &node.callee {
             let (line, col) = self.offset_line_col(node.span.start);
             let callee = format!("new {}", id.name.as_str());
-            self.facts.push(REL_CALL, || {
+            self.facts.push_call(&callee, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -762,7 +771,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
             _ if !self.needs_calls => {}
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
-                self.facts.push(REL_CALL, || {
+                self.facts.push_call(name, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
@@ -803,7 +812,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                         RawValue::bool(self.in_test),
                     ]
                 });
-                self.facts.push(REL_CALL, || {
+                self.facts.push_call(&full, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),

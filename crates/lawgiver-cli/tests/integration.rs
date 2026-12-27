@@ -3555,24 +3555,41 @@ violation(F, 1, "dirty") :-
 
     std::thread::sleep(std::time::Duration::from_millis(2100));
 
-    // Populate on clean settled repo.
-    let (c1, out1, err1) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
-    assert_eq!(c1, 0, "clean repo must exit 0:\n{err1}\n{out1}");
-    let j1 = parse_json(&out1);
+    // Use the same binary for all three runs. The findings key includes its fingerprint.
+    let trace = cache_tmp.path().join("git-trace.jsonl");
+    let enforce = |expected_exit| {
+        let output = Command::new(bin())
+            .args(["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s])
+            .env("GIT_TRACE2_EVENT", &trace)
+            .env("GIT_FLUSH", "0")
+            .output()
+            .expect("run enforce");
+        assert_eq!(output.status.code(), Some(expected_exit), "{output:?}");
+        parse_json(std::str::from_utf8(&output.stdout).unwrap())
+    };
+    let checks = || {
+        fs::read_to_string(&trace)
+            .expect("Git trace")
+            .lines()
+            .map(parse_json)
+            .filter(|e| e["event"] == "cmd_name" && e["name"] == "check-ignore")
+            .count()
+    };
+    let j1 = enforce(0);
+    assert_eq!(checks(), 1, "reuse check-ignore for .lawgiver and its laws");
     assert!(
         find_phase(&j1, "findings_cache_write").is_some(),
         "clean settled git repo must populate findings cache"
     );
 
     // Repeat hits both findings_cache and findings.validate_git.
-    let (c2, out2, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
-    assert_eq!(c2, 0, "repeat clean repo must exit 0:\n{out2}");
-    let j2 = parse_json(&out2);
+    let j2 = enforce(0);
+    assert_eq!(checks(), 1, "warm hit must not run check-ignore again");
     assert!(
         find_phase(&j2, "findings_cache")
             .and_then(|p| p["detail"].as_str())
             .is_some_and(|d| d.starts_with("hit ")),
-        "expected findings_cache hit on clean git repo:\n{out2}"
+        "expected findings_cache hit on clean git repo:\n{j2}"
     );
     assert_eq!(
         find_phase(&j2, "findings.validate_git").and_then(|p| p["detail"].as_str()),
@@ -3581,12 +3598,7 @@ violation(F, 1, "dirty") :-
 
     // Dirtying tracked file invalidates immediately and reports git_diff_file violation.
     fs::write(root.join("tracked.txt"), "dirty\n").expect("modify tracked.txt");
-    let (c3, out3, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
-    assert_eq!(
-        c3, 1,
-        "dirty tracked file must invalidate and exit 1:\n{out3}"
-    );
-    let j3 = parse_json(&out3);
+    let j3 = enforce(1);
     assert_eq!(j3["data"]["findings"].as_array().map(|a| a.len()), Some(1));
 }
 

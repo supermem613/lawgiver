@@ -4,6 +4,8 @@ mod c_cpp;
 mod csharp;
 #[cfg(feature = "scala")]
 mod scala;
+#[cfg(any(feature = "c", feature = "cpp", feature = "csharp", feature = "scala"))]
+mod source;
 
 #[cfg(feature = "c")]
 pub use c_cpp::CExtractor;
@@ -48,7 +50,7 @@ pub(super) fn cross_language_code_emits(with_await: bool) -> Vec<String> {
     if with_await {
         emits.push(REL_AWAIT_IN_LOOP.into());
     }
-    emits
+    crate::source::with_relations(emits)
 }
 
 pub(super) struct WalkCtx<'a, 'n> {
@@ -144,7 +146,7 @@ impl<'a, 'n> WalkCtx<'a, 'n> {
 
     pub(super) fn push_call(&mut self, node: Node<'_>, callee: &str) {
         let (line, col) = pos(node);
-        self.facts.push(REL_CALL, || {
+        self.facts.push_call(callee, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -184,7 +186,7 @@ impl<'a, 'n> WalkCtx<'a, 'n> {
                 RawValue::bool(self.in_test),
             ]
         });
-        self.facts.push(REL_CALL, || {
+        self.facts.push_call(method, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -316,7 +318,6 @@ pub(super) fn base_file_facts(
     also_emit_c: bool,
     facts: &mut FactSink<'_>,
 ) {
-    let line_count = source.lines().count() as i64;
     facts.push(REL_FILE, || {
         vec![RawValue::str(rel_path), RawValue::str(primary_lang)]
     });
@@ -326,6 +327,7 @@ pub(super) fn base_file_facts(
         });
     }
     facts.push(REL_LINE_COUNT, || {
+        let line_count = source.lines().count() as i64;
         vec![RawValue::str(rel_path), RawValue::int(line_count)]
     });
 }

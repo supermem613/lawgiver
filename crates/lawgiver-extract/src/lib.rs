@@ -9,6 +9,16 @@ mod jsonc;
 #[cfg(feature = "rust")]
 pub mod rust;
 pub mod shell;
+#[cfg(any(
+    feature = "rust",
+    feature = "typescript",
+    feature = "c",
+    feature = "cpp",
+    feature = "csharp",
+    feature = "scala"
+))]
+mod source;
+mod source_graph;
 #[cfg(feature = "text")]
 pub mod text;
 #[cfg(feature = "toml")]
@@ -20,7 +30,7 @@ pub mod ts;
 #[cfg(feature = "yaml")]
 pub mod yaml_facts;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,11 +50,9 @@ use lawgiver_core::facts::{
     ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL, REL_CALL_EDGE, REL_DATA_VALUE,
     REL_DIR_ENTRY_COUNT, REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE,
     REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE,
-    REL_REPO_FILE, REL_SCC,
+    REL_REPO_FILE, REL_SCC, REL_SOURCE_COVERAGE, REL_SOURCE_REFERENCE,
 };
-use lawgiver_core::graph::{
-    compute_dir_entry_counts, compute_import_sccs_with_aliases, PathAliasRule,
-};
+use lawgiver_core::graph::{compute_dir_entry_counts, compute_import_graph, PathAliasRule};
 use lawgiver_core::intern::StringInterner;
 use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
 use lawgiver_core::{hash_bytes, normalize_rel_path, CoreError};
@@ -278,6 +286,14 @@ pub struct LawDemand {
     pub callee_filter: Option<RelationPathFilter>,
 }
 
+impl LawDemand {
+    fn matches_path(&self, relation: &str, path: &str) -> bool {
+        self.relation_filters
+            .get(relation)
+            .is_none_or(|filter| (filter.matcher)(path))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     pub exclude_globs: Vec<String>,
@@ -325,27 +341,6 @@ enum ExtractorPathNeed {
     Full,
 }
 
-/// Callee filters of all laws that read `call` in this file. `None` keeps every call.
-fn callee_filters_for_path<'a>(
-    demands: Option<&'a [LawDemand]>,
-    rel_path: &str,
-) -> Option<Vec<&'a RelationPathFilter>> {
-    demands?
-        .iter()
-        .filter(|demand| demand_needs_relation(demand, REL_CALL, rel_path))
-        .map(|demand| demand.callee_filter.as_ref())
-        .collect()
-}
-
-fn row_can_match(callees: Option<&[&RelationPathFilter]>, rel: &str, row: &[RawValue]) -> bool {
-    match (callees, row.get(3)) {
-        (Some(filters), Some(RawValue::Str(callee))) if rel == REL_CALL => {
-            filters.iter().any(|filter| (filter.matcher)(callee))
-        }
-        _ => true,
-    }
-}
-
 fn demands_need_git(demands: Option<&[LawDemand]>) -> bool {
     demands.is_none_or(|list| {
         list.iter().any(|demand| {
@@ -361,90 +356,167 @@ fn demands_need_git(demands: Option<&[LawDemand]>) -> bool {
     })
 }
 
-#[inline]
-fn demand_needs_relation(demand: &LawDemand, rel: &str, rel_path: &str) -> bool {
-    if demand.relations.is_empty() {
-        return true;
-    }
-    if !demand.relations.contains(rel) {
-        return false;
-    }
-    demand
-        .relation_filters
-        .get(rel)
-        .is_none_or(|filter| (filter.matcher)(rel_path))
+/// Group consumers once. A missing demand list is the unrestricted extraction API.
+struct ExtractionPlan<'a> {
+    all: bool,
+    wildcards: Vec<&'a LawDemand>,
+    consumers: BTreeMap<&'a str, Vec<&'a LawDemand>>,
 }
 
-fn extractor_path_need(
-    extractor: &dyn Extractor,
-    rel_path: &str,
-    demands: &[LawDemand],
-) -> ExtractorPathNeed {
-    let langs = extractor.languages_for_path(rel_path);
-    let emits = extractor.emits();
-    let mut need_file_only = false;
-    for demand in demands {
-        let lang_ok = match demand.lang.as_deref() {
-            None => true,
-            Some(req) => langs.contains(&req),
+impl<'a> ExtractionPlan<'a> {
+    fn new(demands: Option<&'a [LawDemand]>) -> Self {
+        let mut plan = Self {
+            all: demands.is_none(),
+            wildcards: Vec::new(),
+            consumers: BTreeMap::new(),
         };
-        if !lang_ok {
-            continue;
-        }
-        if emits.is_empty() || demand.relations.is_empty() {
-            return ExtractorPathNeed::Full;
-        }
-        for rel in &demand.relations {
-            if (rel == REL_IMPORT_RESOLVED || rel == REL_IMPORT_CYCLE || rel == REL_SCC)
-                && emits.iter().any(|e| e == REL_IMPORT)
-            {
-                return ExtractorPathNeed::Full;
+        for demand in demands.unwrap_or_default() {
+            if demand.relations.is_empty() {
+                plan.wildcards.push(demand);
             }
-            if !emits.iter().any(|e| e == rel) {
-                continue;
-            }
-            if demand
-                .relation_filters
-                .get(rel)
-                .is_some_and(|filter| !(filter.matcher)(rel_path))
-            {
-                continue;
-            }
-            if rel == REL_FILE {
-                need_file_only = true;
-            } else {
-                return ExtractorPathNeed::Full;
+            for rel in &demand.relations {
+                plan.consumers.entry(rel).or_default().push(demand);
             }
         }
+        plan
     }
-    if need_file_only {
-        ExtractorPathNeed::FileFactOnly
-    } else {
-        ExtractorPathNeed::Skip
+
+    fn needs(&self, relation: &str) -> bool {
+        self.all || !self.wildcards.is_empty() || self.consumers.contains_key(relation)
+    }
+
+    fn needs_global_path(&self, relation: &str, path: &str) -> bool {
+        // A global relation's File column is not restricted by the law's language.
+        self.all
+            || !self.wildcards.is_empty()
+            || self
+                .consumers
+                .get(relation)
+                .is_some_and(|consumers| consumers.iter().any(|d| d.matches_path(relation, path)))
+    }
+
+    fn graph(&self) -> bool {
+        self.needs(REL_IMPORT_RESOLVED) || self.needs(REL_IMPORT_CYCLE) || self.needs(REL_SCC)
+    }
+
+    fn for_file(&self, extractor: &dyn Extractor, path: &str) -> FilePlan<'a> {
+        let langs = extractor.languages_for_path(path);
+        let applies = |d: &LawDemand| d.lang.as_deref().is_none_or(|lang| langs.contains(&lang));
+        let mut file = FilePlan {
+            all: self.all || self.wildcards.iter().any(|d| applies(d)),
+            relations: Vec::new(),
+            callees: None,
+        };
+        if file.all {
+            return file;
+        }
+        let emits = extractor.emits();
+        let produces = |rel: &str| emits.is_empty() || emits.iter().any(|e| e == rel);
+        for (&rel, consumers) in &self.consumers {
+            if matches!(rel, REL_SOURCE_REFERENCE | REL_SOURCE_COVERAGE) {
+                // Paths on a result never restrict the set of possible callers.
+                if produces("source_unit") && consumers.iter().any(|d| applies(d)) {
+                    file.relations.push("source_unit");
+                    if rel == REL_SOURCE_REFERENCE {
+                        file.relations.extend(["source_symbol", "source_mention"]);
+                    }
+                }
+                continue;
+            }
+            if matches!(rel, REL_IMPORT_CYCLE | REL_SCC) {
+                // Neither the result path nor its language constrains intermediate vertices.
+                if produces(REL_IMPORT) {
+                    file.relations.push(REL_IMPORT);
+                    if produces(REL_IMPORT_TYPE) {
+                        file.relations.push(REL_IMPORT_TYPE);
+                    }
+                }
+                continue;
+            }
+            if rel == REL_IMPORT_RESOLVED {
+                if produces(REL_IMPORT) && consumers.iter().any(|d| applies(d)) {
+                    file.relations.push(REL_IMPORT);
+                }
+                continue;
+            }
+            if !produces(rel) {
+                continue;
+            }
+            let mut matched = consumers
+                .iter()
+                .copied()
+                .filter(|d| applies(d) && d.matches_path(rel, path))
+                .peekable();
+            if matched.peek().is_some() {
+                file.relations.push(rel);
+                if rel == REL_CALL {
+                    file.callees = matched.map(|d| d.callee_filter.as_ref()).collect();
+                }
+            }
+        }
+        file
     }
 }
 
-#[inline]
-fn fact_needed_for_path(
-    rel: &str,
-    rel_path: &str,
-    demands: Option<&[LawDemand]>,
-    demanded_relations: Option<&HashSet<&str>>,
-    need_scc: bool,
-) -> bool {
-    if let Some(allowed) = demanded_relations {
-        if !allowed.contains(rel) {
-            return false;
+struct FilePlan<'a> {
+    all: bool,
+    relations: Vec<&'a str>,
+    callees: Option<Vec<&'a RelationPathFilter>>,
+}
+
+impl FilePlan<'_> {
+    fn need(&self) -> ExtractorPathNeed {
+        if self.all || self.relations.iter().any(|&r| r != REL_FILE) {
+            ExtractorPathNeed::Full
+        } else if self.relations.is_empty() {
+            ExtractorPathNeed::Skip
+        } else {
+            ExtractorPathNeed::FileFactOnly
         }
     }
-    if rel == REL_FILE || (need_scc && (rel == REL_IMPORT || rel == REL_IMPORT_TYPE)) {
-        return true;
+
+    fn extract(
+        &self,
+        extractor: &dyn Extractor,
+        input: &ExtractInput<'_>,
+    ) -> Result<Vec<RawFact>, CoreError> {
+        // File identity also drives @lang filtering and incremental snapshot accounting.
+        let needed = |rel: &str| self.all || rel == REL_FILE || self.relations.contains(&rel);
+        let mut facts = if self.all {
+            FactSink::all()
+        } else {
+            FactSink::new(&needed)
+        };
+        let keep;
+        if let Some(filters) = &self.callees {
+            keep = |callee: &str| filters.iter().any(|filter| (filter.matcher)(callee));
+            facts = facts.with_callee_filter(&keep);
+        }
+        extractor.extract(input, &mut facts)?;
+        Ok(facts.into_facts())
     }
-    match demands {
-        None => true,
-        Some(list) => list
-            .iter()
-            .any(|demand| demand_needs_relation(demand, rel, rel_path)),
+
+    /// Key targeted entries by actual coverage, not by law IDs or the whole workspace plan.
+    fn cache_version(&self, version: &str) -> String {
+        if self.all {
+            return version.to_owned();
+        }
+        let mut hash = blake3::Hasher::new();
+        for rel in &self.relations {
+            hash.update(&(rel.len() as u64).to_le_bytes());
+            hash.update(rel.as_bytes());
+        }
+        if let Some(filters) = &self.callees {
+            hash.update(b"\xff");
+            let mut keys: Vec<_> = filters.iter().map(|f| f.fingerprint.as_str()).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                hash.update(&(key.len() as u64).to_le_bytes());
+                hash.update(key.as_bytes());
+            }
+        }
+        format!("{version}:{}", hash.finalize().to_hex())
     }
 }
 
@@ -752,60 +824,26 @@ impl ExtractorRegistry {
         let exclude_set = build_globset(&options.exclude_globs)?;
         let dir_prune_set = build_dir_prune_globset(&options.exclude_globs)?;
 
-        let need_scc = match &options.law_demands {
-            None => true,
-            Some(demands) => demands.iter().any(|d| {
-                d.relations.is_empty()
-                    || d.relations.contains(REL_IMPORT_RESOLVED)
-                    || d.relations.contains(REL_IMPORT_CYCLE)
-                    || d.relations.contains(REL_SCC)
-            }),
-        };
+        let plan = ExtractionPlan::new(options.law_demands.as_deref());
+        let need_scc = plan.graph();
+        let need_dir_entry_count = plan.needs(REL_DIR_ENTRY_COUNT);
+        let need_repo_file = need_scc || plan.needs(REL_REPO_FILE);
 
-        // Determine the exact set of base relations needed by active laws + graph derivation so
-        // undemanded AST/data facts are dropped in parallel before interning into FactDatabase.
-        let demanded_relations: Option<HashSet<&str>> = match &options.law_demands {
-            None => None,
-            Some(demands) if demands.iter().any(|d| d.relations.is_empty()) => None,
-            Some(demands) => {
-                let mut set: HashSet<&str> = HashSet::new();
-                set.insert(REL_FILE);
-                if need_scc {
-                    set.insert(REL_IMPORT);
-                    set.insert(REL_IMPORT_TYPE);
-                    set.insert(REL_REPO_FILE);
-                }
-                for demand in demands {
-                    for rel in &demand.relations {
-                        set.insert(rel.as_str());
-                    }
-                }
-                Some(set)
+        let need_base_data = if plan.all {
+            options.git_base_ref.is_some()
+        } else {
+            plan.needs(REL_GIT_BASE_DATA_VALUE)
+        };
+        let extract_base_data = |db: &mut FactDatabase| {
+            if !need_base_data {
+                return Ok(());
             }
-        };
-
-        let need_dir_entry_count = match &options.law_demands {
-            None => true,
-            Some(demands) => demands
-                .iter()
-                .any(|d| d.relations.is_empty() || d.relations.contains(REL_DIR_ENTRY_COUNT)),
-        };
-
-        // Emit neutral `repo_file(RelPath)` facts when active laws reference `repo_file` or
-        // when import-graph resolution needs the full workspace file table.
-        let need_repo_file = need_scc
-            || match &options.law_demands {
-                None => true,
-                Some(demands) => demands
-                    .iter()
-                    .any(|d| d.relations.is_empty() || d.relations.contains(REL_REPO_FILE)),
-            };
-
-        let need_base_data = match &options.law_demands {
-            None => options.git_base_ref.is_some(),
-            Some(demands) => demands
-                .iter()
-                .any(|d| d.relations.is_empty() || d.relations.contains(REL_GIT_BASE_DATA_VALUE)),
+            self.extract_git_base_data_for_plan(
+                repo_root,
+                options.git_base_ref.as_deref(),
+                &plan,
+                db,
+            )
         };
 
         let need_git_changed_line = match &options.law_demands {
@@ -948,9 +986,7 @@ impl ExtractorRegistry {
             };
             let walk = walk_res?;
             let t_cls = collect_timings.then(std::time::Instant::now);
-            let need_call_edge = demanded_relations
-                .as_ref()
-                .is_none_or(|s| s.contains(REL_CALL_EDGE));
+            let need_call_edge = plan.needs(REL_CALL_EDGE);
             let snap_outcome = match preloaded_snap {
                 Some((bytes, header)) => classify_preloaded_snapshot(
                     bytes,
@@ -995,12 +1031,9 @@ impl ExtractorRegistry {
                                     need_git_changed_line: false,
                                     git_status: None,
                                 });
-                        if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
+                        if let Some((db, files_scanned, files_skipped, languages_seen)) =
                             decode_workspace_snapshot_body(snap, collect_timings, &mut timings)
                         {
-                            if need_base_data {
-                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
-                            }
                             return Ok(ExtractOutput {
                                 db,
                                 files_scanned,
@@ -1066,9 +1099,7 @@ impl ExtractorRegistry {
                                     detail: None,
                                 });
                             }
-                            if need_base_data {
-                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
-                            }
+                            extract_base_data(&mut db)?;
                             return Ok(ExtractOutput {
                                 db,
                                 files_scanned,
@@ -1149,9 +1180,7 @@ impl ExtractorRegistry {
                                 }
                             }
                             apply_collected_git_diff(&options.changed_files, &collected, &mut db);
-                            if need_base_data {
-                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
-                            }
+                            extract_base_data(&mut db)?;
                             let validation =
                                 snapshot_key
                                     .as_ref()
@@ -1189,7 +1218,7 @@ impl ExtractorRegistry {
                         snapshot_key: snapshot_key.as_deref(),
                         snapshot_started,
                         options,
-                        demanded_relations: demanded_relations.as_ref(),
+                        plan: &plan,
                         need_scc,
                         need_repo_file,
                         need_dir_entry_count,
@@ -1228,13 +1257,7 @@ impl ExtractorRegistry {
                 if let Some(collected) = pending_git_diff.map(join_git_diff).transpose()? {
                     apply_collected_git_diff(&options.changed_files, &collected, &mut db);
                 }
-                if need_base_data {
-                    self.extract_git_base_data_facts(
-                        repo_root,
-                        options.git_base_ref.as_deref(),
-                        &mut db,
-                    )?;
-                }
+                extract_base_data(&mut db)?;
                 return Ok(ExtractOutput {
                     db,
                     files_scanned,
@@ -1273,8 +1296,7 @@ impl ExtractorRegistry {
             let single_ctx = SingleFileExtractCtx {
                 cache,
                 options,
-                demanded_relations: demanded_relations.as_ref(),
-                need_scc,
+                plan: &plan,
                 snapshot_racy_cutoff_secs: snapshot_key.is_some().then_some(racy_cutoff_secs),
                 hits: &hits,
                 misses: &misses,
@@ -1287,9 +1309,11 @@ impl ExtractorRegistry {
             // rayon worker.
             let (sender, receiver) = std::sync::mpsc::channel();
             let merge_handle = scope.spawn(move || merge_in_file_order(&receiver));
+            // Claim files in merge order to reduce buffering. Workers can still finish out of order.
             let extracted: Result<(), CoreError> = candidate_files
-                .par_iter()
+                .iter()
                 .enumerate()
+                .par_bridge()
                 .try_for_each_with(sender, |sender, (index, candidate)| {
                     let file_facts = self.extract_single_candidate(candidate, &single_ctx)?;
                     // A send fails only if the merge panicked, and the join below reports that.
@@ -1319,6 +1343,7 @@ impl ExtractorRegistry {
             .into_par_iter()
             .for_each(FactRelation::sort_and_dedup);
 
+        self.link_sources(&mut db, &plan, candidate_files, targets.is_empty());
         if need_repo_file || need_dir_entry_count {
             let owned_all_files;
             let workspace_files: &[CandidateFile] = if targets.is_empty() {
@@ -1360,7 +1385,7 @@ impl ExtractorRegistry {
                     .map(|rel| stat_snapshot_path(&repo_root.join(&rel), rel))
                     .collect();
             }
-            compute_import_sccs_with_aliases(&mut db, &aliases);
+            compute_import_graph(&mut db, &aliases, |rel| plan.needs(rel));
         }
 
         let files_skipped = skipped.load(Ordering::Relaxed);
@@ -1431,9 +1456,7 @@ impl ExtractorRegistry {
         if let Some(ref collected) = collected_git_diff {
             apply_collected_git_diff(&options.changed_files, collected, &mut db);
         }
-        if need_base_data {
-            self.extract_git_base_data_facts(repo_root, options.git_base_ref.as_deref(), &mut db)?;
-        }
+        extract_base_data(&mut db)?;
 
         Ok(ExtractOutput {
             db,
@@ -1462,7 +1485,7 @@ impl ExtractorRegistry {
         let snapshot_key = ctx.snapshot_key;
         let snapshot_started = ctx.snapshot_started;
         let options = ctx.options;
-        let demanded_relations = ctx.demanded_relations;
+        let plan = ctx.plan;
         let need_scc = ctx.need_scc;
         let need_repo_file = ctx.need_repo_file;
         let need_dir_entry_count = ctx.need_dir_entry_count;
@@ -1495,8 +1518,7 @@ impl ExtractorRegistry {
         let single_ctx = SingleFileExtractCtx {
             cache,
             options,
-            demanded_relations,
-            need_scc,
+            plan,
             snapshot_racy_cutoff_secs: snapshot_key.is_some().then_some(racy_cutoff_secs),
             hits: &hits,
             misses: &misses,
@@ -1736,8 +1758,10 @@ impl ExtractorRegistry {
                 .into_iter()
                 .map(|rel| stat_snapshot_path(&repo_root.join(&rel), rel))
                 .collect();
-            compute_import_sccs_with_aliases(&mut db, &aliases);
+            compute_import_graph(&mut db, &aliases, |rel| plan.needs(rel));
         }
+
+        self.link_sources(&mut db, plan, &walk.files, true);
 
         // Recompute exact scanned/skipped counts and languages_seen from the sorted `file` relation.
         let mut files_scanned = 0usize;
@@ -1848,7 +1872,12 @@ impl ExtractorRegistry {
             apply_collected_git_diff(&options.changed_files, collected, &mut db);
         }
         if need_base_data {
-            self.extract_git_base_data_facts(repo_root, options.git_base_ref.as_deref(), &mut db)?;
+            self.extract_git_base_data_for_plan(
+                repo_root,
+                options.git_base_ref.as_deref(),
+                plan,
+                &mut db,
+            )?;
         }
 
         let per_file_misses = misses.load(Ordering::Relaxed);
@@ -1876,8 +1905,6 @@ impl ExtractorRegistry {
     ) -> Result<Option<FileFacts>, CoreError> {
         let cache = ctx.cache;
         let options = ctx.options;
-        let demanded_relations = ctx.demanded_relations;
-        let need_scc = ctx.need_scc;
         let hits = ctx.hits;
         let misses = ctx.misses;
         let writes = ctx.writes;
@@ -1895,10 +1922,8 @@ impl ExtractorRegistry {
             return Ok(None);
         };
 
-        let path_need = match &options.law_demands {
-            Some(demands) => extractor_path_need(extractor.as_ref(), rel_path, demands),
-            None => ExtractorPathNeed::Full,
-        };
+        let file = ctx.plan.for_file(extractor.as_ref(), rel_path);
+        let path_need = file.need();
         if path_need == ExtractorPathNeed::Skip {
             skipped.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
@@ -1930,10 +1955,6 @@ impl ExtractorRegistry {
             }));
         }
 
-        let callee_filters = callee_filters_for_path(options.law_demands.as_deref(), rel_path);
-        let keep_row =
-            |rel: &str, row: &[RawValue]| row_can_match(callee_filters.as_deref(), rel, row);
-
         let bytes = fs::read(abs_path)?;
         // Whole-workspace snapshot builds already persist all extracted facts in one LGWS file,
         // so skip per-file `.bin` lookups/writes and BLAKE3 hashing for settled files; keep
@@ -1949,25 +1970,17 @@ impl ExtractorRegistry {
             String::new()
         };
 
+        let extractor_version = if use_per_file_cache {
+            file.cache_version(extractor.version())
+        } else {
+            extractor.version().to_owned()
+        };
         if use_per_file_cache {
             if let Some(cache) = cache {
-                if let Some(mut cached) =
-                    cache.get(&content_hash, extractor.id(), extractor.version(), rel_path)
+                if let Some(cached) =
+                    cache.get(&content_hash, extractor.id(), &extractor_version, rel_path)
                 {
                     hits.fetch_add(1, Ordering::Relaxed);
-                    if demanded_relations.is_some() || options.law_demands.is_some() {
-                        let demands_slice = options.law_demands.as_deref();
-                        let allowed_ref = demanded_relations;
-                        cached.facts.retain(|fact| {
-                            fact_needed_for_path(
-                                fact.relation.as_str(),
-                                rel_path,
-                                demands_slice,
-                                allowed_ref,
-                                need_scc,
-                            ) && keep_row(&fact.relation, &fact.args)
-                        });
-                    }
                     return Ok(Some(cached));
                 }
             }
@@ -1985,29 +1998,14 @@ impl ExtractorRegistry {
             source: &source,
             content_hash: &content_hash,
         };
-        // The per-file cache serves other law sets, so its entries must hold every fact.
-        let needed = |rel: &str| {
-            fact_needed_for_path(
-                rel,
-                rel_path,
-                options.law_demands.as_deref(),
-                demanded_relations,
-                need_scc,
-            )
-        };
-        let mut facts = if use_per_file_cache {
-            FactSink::all()
-        } else {
-            FactSink::new(&needed).with_row_filter(&keep_row)
-        };
-        extractor.extract(&input, &mut facts)?;
-        let mut file_facts = FileFacts {
+        let facts = file.extract(extractor.as_ref(), &input)?;
+        let file_facts = FileFacts {
             path: rel_path.clone(),
             language: extractor.language().to_owned(),
             extractor_id: extractor.id().to_owned(),
-            extractor_version: extractor.version().to_owned(),
+            extractor_version,
             content_hash,
-            facts: facts.into_facts(),
+            facts,
         };
         if use_per_file_cache {
             if let Some(cache) = cache {
@@ -2015,9 +2013,6 @@ impl ExtractorRegistry {
                     writes.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            file_facts
-                .facts
-                .retain(|fact| needed(&fact.relation) && keep_row(&fact.relation, &fact.args));
         }
         Ok(Some(file_facts))
     }
@@ -2073,7 +2068,7 @@ impl ExtractorRegistry {
                     Vec<(&'a str, &'a str)>,
                     Option<&'a str>,
                 );
-                hasher.update(&[3]);
+                hasher.update(&[4]);
                 let mut canonical: Vec<CanonicalDemand<'_>> = demands
                     .iter()
                     .map(|d| {
@@ -2127,17 +2122,48 @@ impl ExtractorRegistry {
 
     /// Extracts facts from in-memory `(rel_path, source)` fixtures for law unit tests (`lawgiver test`).
     pub fn extract_memory_files(&self, files: &[(&str, &str)]) -> Result<FactDatabase, CoreError> {
+        self.extract_memory_files_for_demands(files, None)
+    }
+
+    /// Uses the disk scan's producer selection without reading a workspace or cache.
+    pub fn extract_memory_files_for_demands(
+        &self,
+        files: &[(&str, &str)],
+        demands: Option<&[LawDemand]>,
+    ) -> Result<FactDatabase, CoreError> {
+        let plan = ExtractionPlan::new(demands);
+        let graph = plan.graph();
+        let repo_files = graph || plan.needs(REL_REPO_FILE);
+        let dirs = plan.needs(REL_DIR_ENTRY_COUNT);
         let mut db = FactDatabase::new();
         let mut tsconfig_src: Option<(&str, &str)> = None;
         let mut files_with_lang: Vec<(String, String)> = Vec::new();
         for &(rel_path, source) in files {
             let norm = rel_path.replace('\\', "/");
-            if norm == "tsconfig.json" {
+            if graph && norm == "tsconfig.json" {
                 tsconfig_src = Some((rel_path, source));
             }
-            db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(&norm)]));
+            if repo_files {
+                db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(&norm)]));
+            }
             if let Some(extractor) = self.find_for_path(&norm) {
-                files_with_lang.push((norm.clone(), extractor.language().to_owned()));
+                if dirs {
+                    files_with_lang.push((norm.clone(), extractor.language().to_owned()));
+                }
+                let file = plan.for_file(extractor.as_ref(), &norm);
+                match file.need() {
+                    ExtractorPathNeed::Skip => continue,
+                    ExtractorPathNeed::FileFactOnly => {
+                        for lang in extractor.languages_for_path(&norm) {
+                            db.insert_raw(&RawFact::new(
+                                REL_FILE,
+                                vec![RawValue::str(&norm), RawValue::str(lang)],
+                            ));
+                        }
+                        continue;
+                    }
+                    ExtractorPathNeed::Full => {}
+                }
                 let content_hash = hash_bytes(source.as_bytes());
                 let input = ExtractInput {
                     rel_path: &norm,
@@ -2145,22 +2171,25 @@ impl ExtractorRegistry {
                     source,
                     content_hash: &content_hash,
                 };
-                let mut facts = FactSink::all();
-                extractor.extract(&input, &mut facts)?;
-                for fact in &facts.into_facts() {
+                for fact in &file.extract(extractor.as_ref(), &input)? {
                     db.insert_raw(fact);
                 }
             }
         }
-        let aliases = tsconfig_src
-            .map(|(_, src)| parse_tsconfig_aliases(src, ""))
-            .unwrap_or_default();
-        compute_import_sccs_with_aliases(&mut db, &aliases);
-        let dir_refs: Vec<(&str, &str)> = files_with_lang
-            .iter()
-            .map(|(p, l)| (p.as_str(), l.as_str()))
-            .collect();
-        compute_dir_entry_counts(&mut db, &dir_refs);
+        self.link_sources(&mut db, &plan, &[], true);
+        if graph {
+            let aliases = tsconfig_src
+                .map(|(_, src)| parse_tsconfig_aliases(src, ""))
+                .unwrap_or_default();
+            compute_import_graph(&mut db, &aliases, |rel| plan.needs(rel));
+        }
+        if dirs {
+            let dir_refs: Vec<(&str, &str)> = files_with_lang
+                .iter()
+                .map(|(p, l)| (p.as_str(), l.as_str()))
+                .collect();
+            compute_dir_entry_counts(&mut db, &dir_refs);
+        }
         Ok(db)
     }
 
@@ -2205,6 +2234,16 @@ impl ExtractorRegistry {
         git_base_ref: Option<&str>,
         db: &mut FactDatabase,
     ) -> Result<(), CoreError> {
+        self.extract_git_base_data_for_plan(repo_root, git_base_ref, &ExtractionPlan::new(None), db)
+    }
+
+    fn extract_git_base_data_for_plan(
+        &self,
+        repo_root: &Path,
+        git_base_ref: Option<&str>,
+        plan: &ExtractionPlan<'_>,
+        db: &mut FactDatabase,
+    ) -> Result<(), CoreError> {
         let changed_data_files: Vec<String> = db
             .relation(REL_GIT_CHANGED_FILE)
             .map(|tuples| {
@@ -2220,13 +2259,12 @@ impl ExtractorRegistry {
                         if status == "A" || status == "?" {
                             return None;
                         }
-                        let file = db.interner.resolve(*file_id).to_owned();
-                        let ext = self.find_for_path(&file)?;
-                        if ext.domain() == RelationDomain::Data {
-                            Some(file)
-                        } else {
-                            None
+                        let file = db.interner.resolve(*file_id);
+                        if !plan.needs_global_path(REL_GIT_BASE_DATA_VALUE, file) {
+                            return None;
                         }
+                        let ext = self.find_for_path(file)?;
+                        (ext.domain() == RelationDomain::Data).then(|| file.to_owned())
                     })
                     .collect()
             })
@@ -2356,7 +2394,7 @@ struct PatchExtractCtx<'a> {
     snapshot_key: Option<&'a str>,
     snapshot_started: SystemTime,
     options: &'a ExtractOptions,
-    demanded_relations: Option<&'a HashSet<&'a str>>,
+    plan: &'a ExtractionPlan<'a>,
     need_scc: bool,
     need_repo_file: bool,
     need_dir_entry_count: bool,
@@ -2419,8 +2457,7 @@ fn merge_in_file_order(
 struct SingleFileExtractCtx<'a> {
     cache: Option<&'a FlatCache>,
     options: &'a ExtractOptions,
-    demanded_relations: Option<&'a HashSet<&'a str>>,
-    need_scc: bool,
+    plan: &'a ExtractionPlan<'a>,
     /// When building or patching a workspace snapshot, only files with `mtime_secs >= cutoff`
     /// use the per-file `.bin` cache so settled files avoid redundant per-file NTFS writes.
     snapshot_racy_cutoff_secs: Option<u64>,
@@ -2455,7 +2492,13 @@ enum PreloadedSnapshotOutcome {
 fn is_workspace_derived_relation(name: &str) -> bool {
     matches!(
         name,
-        REL_REPO_FILE | REL_DIR_ENTRY_COUNT | REL_IMPORT_RESOLVED | REL_IMPORT_CYCLE | REL_SCC
+        REL_REPO_FILE
+            | REL_DIR_ENTRY_COUNT
+            | REL_IMPORT_RESOLVED
+            | REL_IMPORT_CYCLE
+            | REL_SCC
+            | REL_SOURCE_REFERENCE
+            | REL_SOURCE_COVERAGE
     )
 }
 

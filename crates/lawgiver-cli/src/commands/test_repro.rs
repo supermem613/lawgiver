@@ -369,6 +369,7 @@ pub(crate) fn build_case_db(
     law_id: &str,
     suite_file: Option<&str>,
     program_lang: Option<&str>,
+    demands: &[lawgiver_extract::LawDemand],
     suite_dir: &Path,
     registry: &ExtractorRegistry,
 ) -> Result<CaseContext, String> {
@@ -466,9 +467,10 @@ pub(crate) fn build_case_db(
             .map(|(p, c)| (p.as_str(), c.as_str()))
             .collect();
         let mut db = registry
-            .extract_memory_files(&pairs)
+            .extract_memory_files_for_demands(&pairs, Some(demands))
             .map_err(|e| format!("extraction error: {e}"))?;
-        if !case.base_files.is_empty() {
+        let needs = |rel: &str| demands.iter().any(|d| d.relations.contains(rel));
+        if !case.base_files.is_empty() && needs(lawgiver_core::facts::REL_GIT_BASE_DATA_VALUE) {
             let base_pairs: Vec<(&str, &str)> = case
                 .base_files
                 .iter()
@@ -478,28 +480,32 @@ pub(crate) fn build_case_db(
                 .extract_memory_base_data(&base_pairs, &mut db)
                 .map_err(|e| format!("base_files extraction error: {e}"))?;
         }
-        for entry in &case.changed_files {
-            if let Some((status, clean)) = parse_and_normalize_changed_file_entry(entry) {
-                db.insert_raw(&RawFact::new(
-                    REL_GIT_CHANGED_FILE,
-                    vec![RawValue::str(clean), RawValue::str(status)],
-                ));
+        if needs(REL_GIT_CHANGED_FILE) {
+            for entry in &case.changed_files {
+                if let Some((status, clean)) = parse_and_normalize_changed_file_entry(entry) {
+                    db.insert_raw(&RawFact::new(
+                        REL_GIT_CHANGED_FILE,
+                        vec![RawValue::str(clean), RawValue::str(status)],
+                    ));
+                }
             }
         }
-        for (file, lines) in &case.changed_lines {
-            let clean = file
-                .trim()
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_owned();
-            if clean.is_empty() {
-                continue;
-            }
-            for &line in lines {
-                db.insert_raw(&RawFact::new(
-                    REL_GIT_CHANGED_LINE,
-                    vec![RawValue::str(&clean), RawValue::int(line)],
-                ));
+        if needs(REL_GIT_CHANGED_LINE) {
+            for (file, lines) in &case.changed_lines {
+                let clean = file
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_owned();
+                if clean.is_empty() {
+                    continue;
+                }
+                for &line in lines {
+                    db.insert_raw(&RawFact::new(
+                        REL_GIT_CHANGED_LINE,
+                        vec![RawValue::str(&clean), RawValue::int(line)],
+                    ));
+                }
             }
         }
         CaseContext {
@@ -518,6 +524,209 @@ pub(crate) fn build_case_db(
     }
 
     Ok(ctx)
+}
+
+#[test]
+fn file_language_guards_do_not_widen_for_exceptions_or_peer_files() {
+    let registry = ExtractorRegistry::with_builtins();
+    let files = [
+        ("a.ts", "check();"),
+        ("peer.ts", ""),
+        ("other.rs", "fn other() {}"),
+    ];
+    let programs = parse_laws(
+        r#"
+@law test/bounds
+@lang ts
+@severity warning
+@message "bounds"
+exempt("skip.ts").
+peer(G) :- file(G, "ts").
+violation(F, L, C, G) :- call(F, L, C, "check", _), !exempt(F), peer(G), F != G.
+"#,
+    )
+    .unwrap();
+    let law = &programs[0];
+    let demands = lawgiver::engine::program_demands(law);
+    let db = registry
+        .extract_memory_files_for_demands(&files, Some(&demands))
+        .unwrap();
+    let sites = evaluate_law(law, &db).unwrap();
+    assert_eq!(
+        (
+            db.relation("file").unwrap().len(),
+            sites.len(),
+            sites[0].symbol.as_str()
+        ),
+        (2, 1, "peer.ts")
+    );
+}
+
+#[test]
+fn scoped_components_match_full_evaluation_alone_and_with_another_graph_law() {
+    let files = [
+        ("a.c", "#include \"b.cpp\"\n"),
+        ("b.cpp", "#include \"a.c\"\n"),
+    ];
+    let registry = ExtractorRegistry::with_builtins();
+    let programs = parse_laws(
+        r#"
+@law test/component
+@lang c
+@severity warning
+@message "component"
+violation(F, 1, 1, Id) :- scc(F, Id).
+@law test/resolved
+@severity warning
+@message "resolved"
+violation(F, 1, 1, T) :- import_resolved(F, T).
+"#,
+    )
+    .unwrap();
+    let sites = |db: &FactDatabase| {
+        evaluate_law(&programs[0], db)
+            .unwrap()
+            .into_iter()
+            .map(|site| (site.file, site.symbol))
+            .collect::<Vec<_>>()
+    };
+    let expected = sites(&registry.extract_memory_files(&files).unwrap());
+    assert_eq!(expected, [("a.c".into(), "0".into())]);
+    let mut demands = Vec::new();
+    for program in &programs {
+        demands.extend(lawgiver::engine::program_demands(program));
+        let db = registry
+            .extract_memory_files_for_demands(&files, Some(&demands))
+            .unwrap();
+        assert_eq!(sites(&db), expected);
+    }
+}
+
+#[test]
+fn language_limits_findings_not_cross_file_dependencies() {
+    let registry = ExtractorRegistry::with_builtins();
+    let files = [
+        ("a.c", "#include \"b.cpp\"\n"),
+        ("b.cpp", "#include \"a.c\"\nvoid run() { check(); }\n"),
+        ("other.rs", "fn other() { check(); }"),
+    ];
+    let full = registry.extract_memory_files(&files).unwrap();
+    let programs = parse_laws(
+        r#"
+@law test/cross
+@lang c
+@severity warning
+@message "cross"
+peer(G) :- call(G, _, _, "check", _).
+violation(F, 1, 1, T) :- import_cycle(F, T).
+violation(F, 1, 1, "peer") :- file(F, "c"), peer("b.cpp").
+violation(F, 1, 1, "missing") :- file(F, "c"), !peer("b.cpp").
+@law test/manifest
+@lang c
+@severity warning
+@message "manifest"
+violation(F, 1, 1, "manifest") :- repo_file(F).
+"#,
+    )
+    .unwrap();
+    let mut results = Vec::new();
+    for (program, expected) in programs
+        .iter()
+        .zip([vec!["b.cpp", "peer"], vec!["manifest"]])
+    {
+        let symbols = |db| {
+            evaluate_law(program, db)
+                .unwrap()
+                .into_iter()
+                .map(|site| site.symbol)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(symbols(&full), expected);
+        let demand = lawgiver::engine::program_demands(program);
+        let planned = registry
+            .extract_memory_files_for_demands(&files, Some(demand.as_slice()))
+            .unwrap();
+        results.push((
+            symbols(&planned),
+            planned.relation("call").map_or(0, |r| r.len()),
+        ));
+    }
+    assert_eq!(
+        results,
+        [
+            (vec!["b.cpp".into(), "peer".into()], 1),
+            (vec!["manifest".into()], 0)
+        ]
+    );
+}
+
+#[test]
+fn planned_fixtures_match_full_evaluation_for_every_builtin() {
+    let registry = ExtractorRegistry::with_builtins();
+    let files = [
+        ("main.rs", "fn run() { check(); }"),
+        ("main.ts", "export function run() { check(); }"),
+        ("main.js", "function run() { check(); }"),
+        ("main.c", "void run(void) { check(); }"),
+        ("main.cpp", "void run() { check(); }"),
+        ("main.h", "static void run(void) { check(); }"),
+        ("Main.cs", "class Main { void Run() { check(); } }"),
+        (
+            "Main.scala",
+            "object Main { def run(): Unit = { check() } }",
+        ),
+        ("doc.md", "# Heading"),
+        ("doc.txt", "plain text"),
+        ("data.json", r#"{"key":1}"#),
+        ("data.yaml", "key: 1"),
+        ("data.toml", "key = 1"),
+    ];
+    let mut case: TestCaseSpec = toml::from_str("name = 'planned'").unwrap();
+    case.files = files
+        .iter()
+        .map(|&(p, s)| (p.to_owned(), s.to_owned()))
+        .collect();
+    let full = registry.extract_memory_files(&files).unwrap();
+    let programs = parse_laws(
+        r#"
+@law test/metadata
+@severity warning
+@message "metadata"
+unused(F) :- string_lit(F, _, _, _).
+violation(F, L, 1, Lang) :- file(F, Lang), line_count(F, L).
+@law test/calls
+@severity warning
+@message "calls"
+ignore(F) :- call(F, _, _, "skip", _).
+violation(F, L, C, "check") :- call(F, L, C, "check", _), !ignore(F).
+"#,
+    )
+    .unwrap();
+    for program in &programs {
+        let demand = lawgiver::engine::program_demands(program);
+        let ctx = build_case_db(
+            &case,
+            &program.id,
+            None,
+            program.lang.as_deref(),
+            demand.as_slice(),
+            Path::new("."),
+            &registry,
+        )
+        .unwrap();
+        let sites =
+            |db| serde_json::to_value(actual_sites(&evaluate_law(program, db).unwrap())).unwrap();
+        let expected = sites(&full);
+        let required = if program.id == "test/metadata" {
+            vec!["file", "line_count"]
+        } else {
+            vec!["call", "file"]
+        };
+        assert_eq!(
+            (ctx.db.relation_names(), sites(&ctx.db)),
+            (required, expected)
+        );
+    }
 }
 
 pub(crate) fn expand_repeat(rep: &RepeatSpec) -> Result<String, String> {

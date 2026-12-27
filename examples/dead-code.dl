@@ -1,72 +1,103 @@
 @schema 1
 
-@law dead-code/unused-exported-symbol
+@law dead-code/unused-binding
 @severity warning
-@message "Exported symbol is never imported by any other module."
-@fix "Remove the unused export or make it module-private."
-@lang ts
+@message "Local binding has no possible read."
 
-used_export(Name) :-
-    import_symbol(_, _, Name).
+violation(F, L, C, Name) :-
+    source_binding(F, B, _, I, L, C, Name),
+    source_body(F, B, true),
+    !starts_with(Name, "_"),
+    !source_read(F, B, _, I, _).
 
-violation(File, Line, Col, Name) :-
-    export(File, Line, Col, Name, _),
-    !used_export(Name),
-    !matches(File, "(^|/)(index|main)\\.(ts|tsx|js|jsx)$"),
-    !contains(File, ".test."),
-    !contains(File, ".spec.").
-
-@law dead-code/unused-internal-module
+@law dead-code/unreachable-statement
 @severity warning
-@message "Internal TypeScript module exports symbols that no other file imports."
-@fix "Delete the dead module or wire it into an active entrypoint."
-@lang ts
+@message "No path from the body entry reaches this statement."
 
-module_used(File) :-
-    export(File, _, _, Name, _),
-    import_symbol(Other, _, Name),
-    Other != File.
+// If every non-entry statement has an earlier predecessor, following those
+// predecessors must lead to entry. Only other bodies need a recursive search.
+forward(F, B, Q) :- source_successor(F, B, P, Q), P < Q.
+check_body(F, B) :-
+    source_body(F, B, true), source_statement(F, B, P, _, _),
+    !source_entry(F, B, P), !forward(F, B, P).
+reached(F, B, P) :- check_body(F, B), source_entry(F, B, P).
+reached(F, B, Q) :- reached(F, B, P), source_successor(F, B, P, Q).
 
-violation(File, 1, 1, File) :-
-    file(File, "ts"),
-    export(File, _, _, _, _),
-    !module_used(File),
-    !matches(File, "(^|/)(index|main)\\.(ts|tsx|js|jsx)$"),
-    !contains(File, ".test."),
-    !contains(File, ".spec.").
+violation(F, L, C, "statement") :-
+    source_statement(F, B, P, L, C),
+    check_body(F, B),
+    !reached(F, B, P).
+
+@law dead-code/unread-write
+@severity warning
+@message "No path reads this value before replacement or exit. Check for side effects."
+
+// Only track values that can change. A read on the right of x = f(x) precedes the write.
+written_at(F, B, P, I) :- source_write(F, B, P, I, _, _, _).
+assigned(F, B, I) :- source_write(F, B, _, I, _, _, false), source_body(F, B, true).
+live_in(F, B, P, I) :- assigned(F, B, I), source_read(F, B, P, I, false).
+live_in(F, B, P, I) :-
+    live_in(F, B, Q, I), source_successor(F, B, P, Q),
+    !written_at(F, B, P, I).
+live_out(F, B, P, I) :- live_in(F, B, Q, I), source_successor(F, B, P, Q).
+
+// Liveness at any point proves the binding was assigned and read, not that this write was read.
+unread(F, B, P, L, C, Name) :-
+    source_write(F, B, P, I, L, C, _),
+    live_in(F, B, _, I),
+    source_binding(F, B, _, I, _, _, Name),
+    !starts_with(Name, "_"),
+    !source_read(F, B, _, I, true),
+    !live_out(F, B, P, I).
+
+reached(F, B, P) :- unread(F, B, _, _, _, _), source_entry(F, B, P).
+reached(F, B, Q) :- reached(F, B, P), source_successor(F, B, P, Q).
+violation(F, L, C, Name) :- unread(F, B, P, L, C, Name), reached(F, B, P).
 
 @law dead-code/unused-private-fn
 @severity warning
-@message "Private function is never called anywhere in the workspace."
-@fix "Remove the unused function or call it from its intended entrypoint."
-@lang rust
+@message "Private function or method has no source reference."
 
-called_name(Name) :-
-    call(_, _, _, Name, _).
-called_name(Name) :-
-    method_call(_, _, _, Name, _, _).
+// A runtime member name can select any method, and the method can call helpers.
+dynamic(F) :- source_mention(F, _, _, "Reflect", _), source_unit(F, "ts", _).
+dynamic(F) :- source_mention(F, _, _, "GetMethod", _), source_unit(F, "csharp", _).
+dynamic(F) :- source_mention(F, _, _, "getDeclaredMethod", _), source_unit(F, "scala", _).
+referenced(F, I) :- source_reference(_, _, F, I).
+referenced(F, I) :- dynamic(F), source_symbol(F, I, _, _, _, "fn", _, _, R), R != "".
+violation(F, L, C, Name) :-
+    source_symbol(F, I, L, C, Name, "fn", "private", false, _),
+    source_coverage(F, true),
+    Name != "main", Name != "Main",
+    !referenced(F, I).
 
-violation(File, Line, Col, Name) :-
-    fn_meta(File, Line, Col, Name, _, false, _, _),
-    !called_name(Name),
-    !test_fn(File, _, _, Name),
-    Name != "main".
+@law dead-code/unused-private-type
+@severity warning
+@message "Private type has no source reference."
+
+referenced(F, I) :- source_reference(_, _, F, I).
+violation(F, L, C, Name) :-
+    source_symbol(F, I, L, C, Name, "type", "private", false, _),
+    source_coverage(F, true),
+    !referenced(F, I).
 
 @law dead-code/unreachable-helper
 @severity warning
-@message "Private helper is unreachable from any public entrypoint or main."
-@fix "Delete the dead call subgraph or expose an active caller."
-@lang rust
+@message "Referenced private declaration has no path from a possible entry point."
 
-reachable(Name) :-
-    fn_meta(_, _, _, Name, _, true, _, _).
-reachable("main").
-reachable(Name) :-
-    test_fn(_, _, _, Name).
-reachable(Callee) :-
-    reachable(Caller),
-    call_edge(Caller, Callee).
+dynamic(F) :- source_mention(F, _, _, "Reflect", _), source_unit(F, "ts", _).
+dynamic(F) :- source_mention(F, _, _, "GetMethod", _), source_unit(F, "csharp", _).
+dynamic(F) :- source_mention(F, _, _, "getDeclaredMethod", _), source_unit(F, "scala", _).
+root(F, I) :- dynamic(F), source_symbol(F, I, _, _, _, "fn", _, _, R), R != "".
+root(F, I) :- source_symbol(F, I, _, _, _, _, Access, _, _), Access != "private".
+root(F, I) :- source_symbol(F, I, _, _, _, _, _, true, _).
+root(F, I) :- source_symbol(F, I, _, _, "main", "fn", _, _, _).
+root(F, I) :- source_symbol(F, I, _, _, "Main", "fn", _, _, _).
+root(F, I) :- source_reference(_, 0, F, I).
+reached(F, I) :- root(F, I).
+reached(G, J) :- reached(F, I), source_reference(F, I, G, J).
+referenced(F, I) :- source_reference(_, _, F, I).
 
-violation(File, Line, Col, Name) :-
-    fn_meta(File, Line, Col, Name, _, false, _, _),
-    !reachable(Name).
+violation(F, L, C, Name) :-
+    source_symbol(F, I, L, C, Name, _, "private", false, _),
+    source_coverage(F, true),
+    referenced(F, I), !reached(F, I).

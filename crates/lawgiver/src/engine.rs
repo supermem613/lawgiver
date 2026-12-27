@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lawgiver_core::cache::{snapshot_stat_matches, FlatCache, SnapshotFileStat};
+use lawgiver_core::facts::{REL_CALL, REL_FILE};
 use lawgiver_core::finding::{Finding, HookDecision, LawLayer, Severity};
 use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
+use lawgiver_datalog::ast::LawProgram;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache, RawViolation};
 use lawgiver_extract::{
     check_git_base_ref, preload_snapshot_for_key, validate_workspace_state_with_walk,
@@ -350,39 +352,46 @@ pub fn raw_to_finding(loaded: &LoadedLaw, raw: RawViolation) -> Finding {
 
 pub fn build_law_demands(laws: &[LoadedLaw]) -> Vec<LawDemand> {
     laws.iter()
-        .filter_map(|loaded| {
-            let relations = loaded.program.edb_relations();
-            if relations.is_empty() {
-                // This law reads no facts. An empty demand would mean "load everything".
-                return None;
-            }
-            let relation_filters = loaded
-                .program
-                .edb_file_filters()
-                .into_iter()
-                .map(|(rel, compiled)| {
-                    (
-                        rel,
-                        RelationPathFilter {
-                            fingerprint: compiled.fingerprint,
-                            matcher: compiled.matcher,
-                        },
-                    )
-                })
-                .collect();
-            Some(LawDemand {
-                lang: loaded.program.lang.clone(),
-                relations,
-                relation_filters,
-                callee_filter: loaded
-                    .program
-                    .callee_filter()
-                    .map(|compiled| RelationPathFilter {
-                        fingerprint: compiled.fingerprint,
-                        matcher: compiled.matcher,
-                    }),
-            })
-        })
+        .flat_map(|loaded| program_demands(&loaded.program))
+        .collect()
+}
+
+/// Split result-file inputs from dependencies that may come from other languages.
+pub fn program_demands(program: &LawProgram) -> Vec<LawDemand> {
+    let plan = program.demand_plan();
+    let convert = |filter: lawgiver_datalog::demand::CompiledPathFilter| RelationPathFilter {
+        fingerprint: filter.fingerprint,
+        matcher: filter.matcher,
+    };
+    let mut local = LawDemand {
+        lang: program.lang.clone(),
+        ..LawDemand::default()
+    };
+    let mut global = LawDemand::default();
+    let mut filters = plan.edb_file_filters();
+    let mut callees = plan.callee_filter().map(convert);
+    for rel in plan.relations {
+        let demand = if plan.cross_file.contains(&rel) {
+            &mut global
+        } else {
+            &mut local
+        };
+        if let Some(filter) = filters.remove(&rel) {
+            demand.relation_filters.insert(rel.clone(), convert(filter));
+        }
+        if rel == REL_CALL {
+            demand.callee_filter = callees.take();
+        }
+        demand.relations.insert(rel);
+    }
+    if plan.needs_language_files && program.lang.as_deref() != Some("hook") {
+        global.relations.insert(REL_FILE.into());
+        global.relation_filters.remove(REL_FILE);
+    }
+    // An empty LawDemand is a wildcard, not a request for zero facts.
+    [local, global]
+        .into_iter()
+        .filter(|d| !d.relations.is_empty())
         .collect()
 }
 

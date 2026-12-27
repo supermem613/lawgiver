@@ -2,74 +2,141 @@ schema_version = 1
 laws = ["dead-code.dl"]
 
 [[case]]
-name = "flags only unused export and ignores referenced export"
-law = "dead-code/unused-exported-symbol"
+name = "exported body still has a local binding"
+law = "dead-code/unused-binding"
+file = "api.ts"
+code = "export function api() {\nconst spare = 1;\nreturn 2;\n}"
 expect_lines = [2]
-[case.files]
-"src/util.ts" = "export function used() { return 1; }\nexport function orphan() { return 2; }\n"
-"src/main.ts" = "import { used } from './util'; export const x = used();\n"
 
 [[case]]
-name = "allows exports from index barrel entrypoint"
-law = "dead-code/unused-exported-symbol"
-file = "src/index.ts"
-code = "export function publicApi() { return 1; }\n"
+name = "captured local"
+law = "dead-code/unused-binding"
+file = "lib.rs"
+code = "pub fn api() -> impl Fn() -> i32 { let value = 2; move || value }"
 expect = "pass"
 
 [[case]]
-name = "allows exports from test files"
-law = "dead-code/unused-exported-symbol"
-file = "src/util.test.ts"
-code = "export function testHelper() { return 1; }\n"
+name = "local after a shadow scope"
+law = "dead-code/unused-binding"
+file = "lib.cpp"
+code = "int api() { int v = 2; { int v = 1; log(v); } return v; }"
 expect = "pass"
 
 [[case]]
-name = "flags internal module whose exports are never imported anywhere"
-law = "dead-code/unused-internal-module"
-expect_lines = [1]
-[case.files]
-"src/dead.ts" = "export const orphan = 1;\n"
-"src/main.ts" = "export const app = 2;\n"
-
-[[case]]
-name = "allows internal module imported by another file"
-law = "dead-code/unused-internal-module"
-expect = "pass"
-[case.files]
-"src/util.ts" = "export const shared = 1;\n"
-"src/main.ts" = "import { shared } from './util'; export const app = shared;\n"
-
-[[case]]
-name = "allows index and test modules without external importers"
-law = "dead-code/unused-internal-module"
-file = "src/helper.spec.ts"
-code = "export const fixture = 1;\n"
+name = "returned local"
+law = "dead-code/unused-binding"
+file = "lib.c"
+code = "int api(void) { int x = 1; return x; }"
 expect = "pass"
 
 [[case]]
-name = "flags unused private function on exact line and ignores called helper"
-law = "dead-code/unused-private-fn"
-file = "src/lib.rs"
-code = """
-pub fn entry() { used_helper(); }
-fn used_helper() {}
-fn unused_helper() {}
-"""
+name = "statement after unconditional exit"
+law = "dead-code/unreachable-statement"
+file = "Lib.cs"
+code = "public class Lib { public void Run() {\nreturn;\nRun();\n} }"
 expect_lines = [3]
 
 [[case]]
-name = "allows main and test functions without explicit callers"
-law = "dead-code/unused-private-fn"
-file = "src/main.rs"
-code = """
-fn main() {}
-#[test]
-fn checks_ok() {}
-"""
+name = "one branch reaches the next statement"
+law = "dead-code/unreachable-statement"
+file = "lib.c"
+code = "int run(int n) { if (n) return 1; return 2; }"
 expect = "pass"
 
 [[case]]
-name = "flags unreachable dead cycle while sparing transitive chain from pub fn"
+name = "loop break reaches the return"
+law = "dead-code/unreachable-statement"
+file = "lib.cpp"
+code = "int run(int n) { while (n) { break; } return n; }"
+expect = "pass"
+
+[[case]]
+name = "assignment kills the previous value"
+law = "dead-code/unread-write"
+file = "lib.js"
+code = "export function api() {\nlet x = 1;\nx = 2;\nreturn x;\n}"
+expect_lines = [2]
+
+[[case]]
+name = "read before replacement"
+law = "dead-code/unread-write"
+file = "Lib.cs"
+code = "class Lib { public int Run() { int x = 1; x = x + 1; return x; } }"
+expect = "pass"
+
+[[case]]
+name = "value read on one path"
+law = "dead-code/unread-write"
+file = "lib.rs"
+code = "pub fn run(p: bool) -> i32 { let mut a = 1; if p { a = 2; } a }"
+expect = "pass"
+
+[[case]]
+name = "static function not referenced"
+law = "dead-code/unused-private-fn"
+file = "lib.c"
+code = "void api(void) {}\nstatic void spare(void) {}"
+expect_lines = [2]
+
+[[case]]
+name = "public and test entry points"
+law = "dead-code/unused-private-fn"
+file = "main.rs"
+code = "fn main() {}\n#[test]\nfn checks_ok() {}\npub fn api() {}"
+expect = "pass"
+
+[[case]]
+name = "export alias and callback reference"
+law = "dead-code/unused-private-fn"
+file = "util.mjs"
+code = "function cb() {} function api() { return cb; } export {api as run};"
+expect = "pass"
+
+[[case]]
+name = "CommonJS exposure"
+law = "dead-code/unused-private-fn"
+file = "lib.cjs"
+code = "function api() {} module.exports = {api};"
+expect = "pass"
+
+[[case]]
+name = "public and protected members"
+law = "dead-code/unused-private-fn"
+file = "lib.hpp"
+code = "class Lib { public: void api() {} protected: void run() {} };"
+expect = "pass"
+
+[[case]]
+name = "partial class can have another caller"
+law = "dead-code/unused-private-fn"
+expect = "pass"
+[case.files]
+"One.cs" = "public partial class A { private void Helper() {} }"
+"Two.cs" = "public partial class A { public void Api() { Helper(); } }"
+
+[[case]]
+name = "private nested type"
+law = "dead-code/unused-private-type"
+file = "Lib.scala"
+code = "object Lib {\nprivate class Spare {}\n}"
+expect_lines = [2]
+
+[[case]]
+name = "construction keeps a class"
+law = "dead-code/unused-private-type"
+file = "widget.tsx"
+code = "class Widget {} export const widget = new Widget();"
+expect = "pass"
+
+[[case]]
+name = "public class not a candidate"
+law = "dead-code/unused-private-type"
+file = "Lib.cs"
+code = "public class Lib {}"
+expect = "pass"
+
+[[case]]
+name = "cycle separate from a public chain"
 law = "dead-code/unreachable-helper"
 file = "src/lib.rs"
 code = """
@@ -82,14 +149,109 @@ fn dead_b() { dead_a(); }
 expect_lines = [4, 5]
 
 [[case]]
-name = "allows private helpers reached from main or #[test]"
+name = "test and main reach helpers"
 law = "dead-code/unreachable-helper"
 file = "src/main.rs"
-code = """
-fn main() { boot(); }
-fn boot() {}
-#[test]
-fn t() { fixture(); }
-fn fixture() {}
-"""
+code = "fn main() { boot(); }\nfn boot() {}\n#[test]\nfn t() { fixture(); }\nfn fixture() {}"
 expect = "pass"
+
+[[case]]
+name = "private method called from public API"
+law = "dead-code/unreachable-helper"
+file = "Lib.scala"
+code = "object Lib { private def step(): Int = 1; def api(): Int = step() }"
+expect = "pass"
+
+[[case]]
+name = "dynamic method can call another private helper"
+law = "dead-code/unreachable-helper"
+file = "lib.ts"
+code = "export class Api { private step() { help(); } run(k: string) { Reflect.get(this, k)(); } } function help() {}"
+expect = "pass"
+
+[[case]]
+name = "reflection does not expose a module-local function"
+law = "dead-code/unused-private-fn"
+file = "lib.ts"
+code = "export class Api { private step() {} run(k: string) { Reflect.get(this, k)(); } }\nfunction spare() {}"
+expect_lines = [2]
+
+[[case]]
+name = "method selected by runtime name"
+law = "dead-code/unused-private-fn"
+file = "Lib.scala"
+code = "object Lib { private def run(): Unit = {}; def get(k: String) = getClass.getDeclaredMethod(k) }"
+expect = "pass"
+
+[[case]]
+name = "destructuring distinguishes an explicit discard from an unread variable"
+law = "dead-code/unused-binding"
+file = "lib.rs"
+code = "pub fn run() {\nlet (_ignored, used) = (1, 2);\nlet spare = 3;\nconsume(used);\n}"
+expect_lines = [3]
+
+[[case]]
+name = "broken caller cannot prove a private helper unused"
+law = "dead-code/unused-private-fn"
+expect = "pass"
+[case.files]
+"lib.rs" = "mod child; fn work() {}"
+"child.rs" = "pub fn api() { super::work("
+
+[[case]]
+name = "incomplete partial class cannot prove absence of callers"
+law = "dead-code/unused-private-fn"
+expect = "pass"
+[case.files]
+"One.cs" = "public partial class A { private void Helper() {} }"
+"Two.cs" = "public partial class A { public void Api() { Helper("
+
+[[case]]
+name = "malformed module does not disable a separate module"
+law = "dead-code/unused-private-fn"
+expect_lines = [2]
+[case.files]
+"other.ts" = "export function broken( {"
+"api.ts" = "export function api() {}\nfunction spare() {}"
+
+[[case]]
+name = "loop can exit through a break in an initializer"
+law = "dead-code/unreachable-statement"
+file = "lib.rs"
+code = "pub fn run(done: bool) { loop { let n = if done { break } else { 1 }; consume(n); } finish(); }"
+expect = "pass"
+
+[[case]]
+name = "loop can exit from a synchronized block"
+law = "dead-code/unreachable-statement"
+file = "Api.cs"
+code = "public class Api { public void Run(object guard) { while (true) { lock (guard) { break; } } Finish(); } }"
+expect = "pass"
+
+[[case]]
+name = "an impossible exit does not reach the next statement"
+law = "dead-code/unreachable-statement"
+file = "lib.ts"
+code = "export function run() {\nwhile (true) {\nif (false) break;\n}\nafter();\n}"
+expect_lines = [3, 5]
+
+[[case]]
+name = "only a dead caller mentions overloaded methods"
+law = "dead-code/unreachable-helper"
+file = "Api.cs"
+code = "public class Api {\nprivate void Step(int n) {}\nprivate void Step(string s) {}\nprivate void Dead() { Step(1); }\n}"
+expect_lines = [2, 3]
+
+[[case]]
+name = "a back edge does not make a disconnected loop reachable"
+law = "dead-code/unreachable-statement"
+file = "lib.ts"
+code = "export function run() {\nreturn;\nwhile (true) {}\n}"
+expect_lines = [3]
+
+[[case]]
+name = "only reachable writes can lose their value"
+law = "dead-code/unread-write"
+file = "lib.js"
+code = "export function run() {\nlet x = 0;\nx = 1;\nreturn x;\nx = 2;\n}"
+expect_lines = [2]

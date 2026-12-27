@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use lawgiver_core::facts::{relation_has_file_col0, REL_CALL};
+use lawgiver_core::facts::{
+    relation_has_file_col0, ENGINE_RELATIONS, REL_CALL, REL_FILE, REL_IMPORT_CYCLE,
+    REL_IMPORT_RESOLVED,
+};
 use regex::Regex;
 
 use crate::ast::{Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
@@ -373,7 +376,7 @@ fn var_filter_in_clause(
 }
 
 /// Finds all IDB predicates whose clauses all have arity 1 and are non-recursive.
-fn non_recursive_unary_idb_preds(program: &LawProgram) -> BTreeSet<String> {
+fn non_recursive_unary_idb_preds(program: &DemandPlan<'_>) -> BTreeSet<String> {
     let mut arities: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
     for clause in &program.clauses {
         arities
@@ -428,7 +431,124 @@ fn can_reach(deps: &BTreeMap<&str, BTreeSet<&str>>, start: &str, target: &str) -
     false
 }
 
+/// The backward slice of one validated law. All clauses remain available for validation.
+pub struct DemandPlan<'a> {
+    clauses: Vec<&'a Clause>,
+    pub relations: BTreeSet<String>,
+    /// Inputs whose first column is not necessarily the reported file.
+    pub cross_file: BTreeSet<String>,
+    /// A finding can originate without a per-file producer supplying its language.
+    pub needs_language_files: bool,
+}
+
+/// A positive file-producing input on every branch already supplies the @lang lookup.
+/// Follow one positive helper if needed. Exceptions and unrelated helpers cannot widen it.
+fn needs_language_files(definitions: &BTreeMap<&str, Vec<&Clause>>) -> bool {
+    let mut pending = vec!["violation"];
+    let mut visited = BTreeSet::new();
+    while let Some(head) = pending.pop() {
+        if !visited.insert(head) {
+            continue;
+        }
+        let Some(clauses) = definitions.get(head) else {
+            continue;
+        };
+        'branch: for clause in clauses {
+            let Some(file @ (Term::Var(_) | Term::Str(_))) = clause.head.terms.first() else {
+                return true;
+            };
+            let mut helper = None;
+            for lit in &clause.body {
+                let Literal::Pos(atom) = lit else { continue };
+                if atom.terms.first() != Some(file) {
+                    continue;
+                }
+                let name = atom.predicate.as_str();
+                if definitions.contains_key(name) {
+                    helper = Some(name);
+                } else if matches!(name, REL_IMPORT_RESOLVED | REL_IMPORT_CYCLE)
+                    || (relation_has_file_col0(name) && !ENGINE_RELATIONS.contains(&name))
+                {
+                    continue 'branch;
+                }
+            }
+            let Some(helper) = helper else { return true };
+            pending.push(helper);
+        }
+    }
+    false
+}
+
 impl LawProgram {
+    pub fn demand_plan(&self) -> DemandPlan<'_> {
+        let mut definitions = BTreeMap::<&str, Vec<&Clause>>::new();
+        for clause in &self.clauses {
+            definitions
+                .entry(&clause.head.predicate)
+                .or_default()
+                .push(clause);
+        }
+        // @lang filters the result, not the inputs to joins or negation. Revisit a helper
+        // reached in both contexts, including through a recursive edge to a different file.
+        let scoped = self.lang.is_some();
+        let mut pending = vec![("violation", scoped)];
+        let mut visited = BTreeSet::new();
+        let mut relations = BTreeSet::new();
+        let mut cross_file = BTreeSet::new();
+        while let Some((head, local)) = pending.pop() {
+            if !visited.insert((head, local)) {
+                continue;
+            }
+            if let Some(clauses) = definitions.get(head) {
+                for clause in clauses {
+                    let file = clause
+                        .head
+                        .terms
+                        .first()
+                        .filter(|t| local && matches!(t, Term::Var(_) | Term::Str(_)));
+                    for literal in &clause.body {
+                        if let Literal::Pos(atom) | Literal::Neg(atom) = literal {
+                            let name = atom.predicate.as_str();
+                            let same_file = file.is_some() && atom.terms.first() == file;
+                            let same_lang = name == REL_FILE
+                                && matches!(atom.terms.get(1), Some(Term::Str(lang)) if self.lang.as_ref() == Some(lang));
+                            pending.push((name, same_file || same_lang));
+                        }
+                    }
+                }
+            } else if head != "violation" {
+                relations.insert(head.to_owned());
+                if scoped && (!local || !relation_has_file_col0(head)) {
+                    cross_file.insert(head.to_owned());
+                }
+            }
+        }
+        let clauses = self
+            .clauses
+            .iter()
+            .filter(|c| {
+                let head = c.head.predicate.as_str();
+                visited.contains(&(head, false)) || visited.contains(&(head, true))
+            })
+            .collect();
+        DemandPlan {
+            clauses,
+            relations,
+            cross_file,
+            needs_language_files: scoped && needs_language_files(&definitions),
+        }
+    }
+
+    pub fn callee_filter(&self) -> Option<CompiledPathFilter> {
+        self.demand_plan().callee_filter()
+    }
+
+    pub fn edb_file_filters(&self) -> BTreeMap<String, CompiledPathFilter> {
+        self.demand_plan().edb_file_filters()
+    }
+}
+
+impl DemandPlan<'_> {
     /// Derives which `Callee` values of `call` this law can use. `None` means any value.
     ///
     /// Only conditions on the variable in the same clause count. A use without one, such as a
@@ -475,7 +595,7 @@ impl LawProgram {
             .map(|p| (p.clone(), PathFilter::Empty))
             .collect();
 
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        for step in 0..MAX_FIXPOINT_ITERS {
             let mut changed = false;
             for pred in &unary_idb {
                 let mut acc = PathFilter::Empty;
@@ -498,6 +618,10 @@ impl LawProgram {
             if !changed {
                 break;
             }
+            // A partial union can exclude files required by a longer dependency chain.
+            if step + 1 == MAX_FIXPOINT_ITERS {
+                return BTreeMap::new();
+            }
         }
 
         // 2. Top-down: propagate caller path demand from `violation` into unary IDB helpers.
@@ -506,7 +630,7 @@ impl LawProgram {
             .map(|p| (p.clone(), PathFilter::Empty))
             .collect();
 
-        for _ in 0..MAX_FIXPOINT_ITERS {
+        for step in 0..MAX_FIXPOINT_ITERS {
             let mut changed = false;
             for clause in &self.clauses {
                 let head_pred = clause.head.predicate.as_str();
@@ -558,6 +682,9 @@ impl LawProgram {
             }
             if !changed {
                 break;
+            }
+            if step + 1 == MAX_FIXPOINT_ITERS {
+                return BTreeMap::new();
             }
         }
 
@@ -625,6 +752,37 @@ impl LawProgram {
 #[cfg(test)]
 mod tests {
     use crate::parser::parse_laws;
+
+    #[test]
+    fn demand_follows_only_violation_dependencies_including_negation_and_cycles() {
+        let laws = parse_laws(
+            r#"
+@law test/closure
+@severity warning
+@message "unreferenced"
+unused(F) :- git_changed_file(F, _), call(F, _, _, _, _).
+unused(F) :- unused(F), string_lit(F, _, _, _).
+root(N) :- export(_, _, _, N, _).
+root(N) :- root(M), call_edge(M, N).
+skip(F) :- call(F, _, _, "ignore", _).
+violation(F, L, C, N) :- def(F, L, C, N), !root(N), !skip(F).
+violation(F, 1, 1, N) :- import(F, N).
+"#,
+        )
+        .unwrap();
+        let law = &laws[0];
+        assert_eq!(
+            law.edb_relations(),
+            ["def", "export", "call_edge", "call", "import"]
+                .map(String::from)
+                .into()
+        );
+        let filter = law
+            .callee_filter()
+            .expect("unused helper must not widen call demand");
+        assert!(filter.matches("ignore"));
+        assert!(!filter.matches("unrelated"));
+    }
 
     #[test]
     fn derives_direct_regex_and_literal_file_filters() {

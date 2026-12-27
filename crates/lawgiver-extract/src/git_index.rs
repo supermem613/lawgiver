@@ -1,14 +1,16 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use lawgiver_core::cache::{
     snapshot_stat_matches, stat_snapshot_path, CachedGitStatus, SnapshotFileStat,
 };
 
-use crate::{stat_from_metadata, WalkOutput};
+use crate::{external::OwnedProcess, stat_from_metadata, WalkOutput};
 
 const MAX_UNIGNORED_EXTRA_FILES: usize = 1024;
 const MAX_UNIGNORED_EXTRA_DIRS: usize = 256;
@@ -368,72 +370,49 @@ fn collect_git_meta_manifest(git_dir: &Path, common_dir: &Path) -> Option<Vec<Sn
     Some(manifest)
 }
 
-/// Runs a single batched `git check-ignore -z --stdin` over `dirs` and returns the subset of
-/// paths that are NOT ignored by Git. Returns `None` if `git check-ignore` fails.
-fn find_unignored_dirs(repo_root: &Path, dirs: &[String]) -> Option<Vec<String>> {
-    if dirs.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut child = Command::new("git")
-        .args(["--no-optional-locks", "check-ignore", "-z", "--stdin"])
-        .current_dir(repo_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdin = child.stdin.take();
-    let output = std::thread::scope(|scope| {
-        let writer = stdin.map(|mut stdin| {
-            scope.spawn(move || {
-                for dir in dirs {
-                    if stdin.write_all(dir.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
-                        return false;
-                    }
-                }
-                true
-            })
-        });
-        let out = child.wait_with_output().ok();
-        let wrote_ok = writer.is_none_or(|h| h.join().unwrap_or(false));
-        if wrote_ok {
-            out
-        } else {
-            None
+/// `check-ignore -v -n -z` reports source, line, pattern and path even for nonmatches.
+/// A negated pattern starts with `!`. Git preserves the backslash on a literal `\!`.
+fn read_ignore_reply(reader: &mut impl BufRead, path: &str, record: &mut Vec<u8>) -> Option<bool> {
+    record.clear();
+    for _ in 0..4 {
+        if reader.read_until(0, record).ok()? == 0 || record.last() != Some(&0) {
+            return None;
         }
-    })?;
-    // `git check-ignore` exits 0 when at least one path is ignored, 1 when none are ignored,
-    // and 128 on fatal errors.
-    if !matches!(output.status.code(), Some(0 | 1)) {
+    }
+    let mut fields = record.split(|&b| b == 0);
+    let (source, line, pattern) = (fields.next()?, fields.next()?, fields.next()?);
+    if fields.next()? != path.as_bytes() {
         return None;
     }
-    let mut ignored: HashSet<&str> = HashSet::new();
-    for entry in output.stdout.split(|&b| b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(entry) {
-            ignored.insert(s.trim_end_matches('/'));
-        }
+    match (source, line, pattern) {
+        ([], [], []) => Some(false),
+        ([], _, _) | (_, [], _) | (_, _, []) => None,
+        _ if line.iter().all(u8::is_ascii_digit) => Some(!pattern.starts_with(b"!")),
+        _ => None,
     }
-    let unignored: Vec<String> = dirs
-        .iter()
-        .filter(|d| !ignored.contains(d.trim_end_matches('/')))
-        .cloned()
-        .collect();
-    Some(unignored)
 }
 
-/// Level-by-level discovery walk of non-gitignored skipped root directories (such as `.lawgiver`,
-/// `build`, `resources`, or `native`). Prunes any gitignored child subdirectories via batched
-/// `git check-ignore` so large ignored caches inside excluded directories stay bounded.
-fn discover_unignored_roots(
+/// Prune ignored directories before reading them, including large caches inside skipped roots.
+fn discover_unignored_extras(
     repo_root: &Path,
-    roots: &[String],
-) -> Option<(Vec<String>, Vec<SnapshotFileStat>)> {
+    skipped_dirs: Vec<String>,
+    symlinks: &[String],
+    mut is_ignored: impl FnMut(&str) -> Option<bool>,
+) -> Option<UnignoredExtras> {
+    for path in symlinks {
+        if !is_ignored(path)? {
+            return None;
+        }
+    }
+    let mut roots = Vec::new();
+    for path in skipped_dirs {
+        if !is_ignored(&path)? {
+            roots.push(path);
+        }
+    }
     let mut files = Vec::new();
     let mut ignored_extra_dirs = Vec::new();
-    let mut frontier: Vec<String> = roots.to_vec();
+    let mut frontier = roots.clone();
     let mut dirs_visited = 0usize;
 
     while !frontier.is_empty() {
@@ -458,7 +437,11 @@ fn discover_unignored_roots(
                     format!("{rel_dir}/{name}")
                 };
                 if ft.is_dir() {
-                    child_dirs.push(rel);
+                    if is_ignored(&rel)? {
+                        ignored_extra_dirs.push(rel);
+                    } else {
+                        child_dirs.push(rel);
+                    }
                 } else if ft.is_file() {
                     if files.len() >= MAX_UNIGNORED_EXTRA_FILES {
                         return None;
@@ -471,25 +454,16 @@ fn discover_unignored_roots(
             }
         }
 
-        if child_dirs.is_empty() {
-            break;
-        }
-        let unignored_children = find_unignored_dirs(repo_root, &child_dirs)?;
-        let unignored_set: HashSet<&str> = unignored_children.iter().map(String::as_str).collect();
-        let mut next_frontier = Vec::new();
-        for d in child_dirs {
-            if unignored_set.contains(d.as_str()) {
-                next_frontier.push(d);
-            } else {
-                ignored_extra_dirs.push(d);
-            }
-        }
-        frontier = next_frontier;
+        frontier = child_dirs;
     }
 
     ignored_extra_dirs.sort_unstable();
     files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    Some((ignored_extra_dirs, files))
+    Some(UnignoredExtras {
+        roots,
+        ignored_dirs: ignored_extra_dirs,
+        files,
+    })
 }
 
 /// Live validation walk of `roots` with ZERO `git` calls, pruning only subdirectories recorded in
@@ -556,41 +530,73 @@ pub(crate) struct UnignoredExtras {
     files: Vec<SnapshotFileStat>,
 }
 
-/// Finds the extras of a finished walk. This starts one `git check-ignore` per directory level,
-/// and needs only the walk, so callers can overlap it with extraction.
+/// Finds the extras of a finished walk using one Git process across all directory levels.
 pub(crate) fn find_unignored_extras(
     repo_root: &Path,
     walk: &WalkOutput,
 ) -> Option<UnignoredExtras> {
     resolve_git_dirs(repo_root)?;
-    // Batch `skipped_dirs` and `symlinks` into a single `git check-ignore` call:
-    // any unignored symlink fails closed (`None`), while gitignored symlinks are safe to skip
-    // as long as the exact set of symlink paths and `.gitignore` / `.git/info/exclude` stay unchanged.
-    let mut check_paths: Vec<String> =
-        Vec::with_capacity(walk.skipped_dirs.len() + walk.symlinks.len());
-    check_paths.extend(walk.skipped_dirs.iter().cloned());
-    check_paths.extend(walk.symlinks.iter().cloned());
-    let unignored_all = find_unignored_dirs(repo_root, &check_paths)?;
-    let unignored_set: HashSet<&str> = unignored_all.iter().map(String::as_str).collect();
-    if walk
-        .symlinks
-        .iter()
-        .any(|s| unignored_set.contains(s.as_str()))
-    {
-        return None;
+    if walk.skipped_dirs.is_empty() && walk.symlinks.is_empty() {
+        return Some(UnignoredExtras {
+            roots: Vec::new(),
+            ignored_dirs: Vec::new(),
+            files: Vec::new(),
+        });
     }
-    let roots: Vec<String> = walk
-        .skipped_dirs
-        .iter()
-        .filter(|d| unignored_set.contains(d.as_str()))
-        .cloned()
-        .collect();
-    let (ignored_dirs, files) = discover_unignored_roots(repo_root, &roots)?;
-    Some(UnignoredExtras {
-        roots,
-        ignored_dirs,
-        files,
-    })
+    let mut git = OwnedProcess::spawn(
+        Command::new("git")
+            .args([
+                "--no-optional-locks",
+                "check-ignore",
+                "-z",
+                "--stdin",
+                "-v",
+                "-n",
+            ])
+            .env("GIT_FLUSH", "1")
+            .current_dir(repo_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
+    let mut stdin = git.child.stdin.take()?;
+    let mut stdout = BufReader::new(git.child.stdout.take()?);
+    let root = repo_root.to_owned();
+    let dirs = walk.skipped_dirs.clone();
+    let symlinks = walk.symlinks.clone();
+    let (tx, rx) = mpsc::channel();
+    // Gort's slowest single-process extraction took 1.55 s in 100 fills. Bound a stalled
+    // exchange independently of both pipes so a buffering Git cannot block enforcement.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut record = Vec::new();
+            let extras = discover_unignored_extras(&root, dirs, &symlinks, |path| {
+                // Keep one request outstanding so neither side can fill the other's pipe.
+                stdin.write_all(path.as_bytes()).ok()?;
+                stdin.write_all(&[0]).ok()?;
+                read_ignore_reply(&mut stdout, path, &mut record)
+            })?;
+            drop(stdin);
+            if !stdout.fill_buf().ok()?.is_empty() {
+                return None;
+            }
+            tx.send(extras).ok()
+        })
+        .ok()?;
+    let extras = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
+    loop {
+        if let Some(status) = git.child.try_wait().ok()? {
+            return matches!(status.code(), Some(0 | 1)).then_some(extras);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Builds a stat-validated `CachedGitStatus` for storage inside the workspace snapshot header.
@@ -1030,6 +1036,125 @@ fn patch_porcelain_nul(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignore_replies_require_complete_matching_records() {
+        let mut record = Vec::new();
+        let mut replies = &b"\0\0\0a\nb\0.gitignore\x001\0cache/\0cache\0"[..];
+        assert_eq!(
+            read_ignore_reply(&mut replies, "a\nb", &mut record),
+            Some(false)
+        );
+        assert_eq!(
+            read_ignore_reply(&mut replies, "cache", &mut record),
+            Some(true)
+        );
+        for mut invalid in [
+            &b"\0\0\0wrong\0"[..],
+            b"\0\0\0cache",
+            b".gitignore\0bad\0cache/\0cache\0",
+            b"\0\0cache/\0cache\0",
+            b".gitignore\0",
+        ] {
+            assert_eq!(read_ignore_reply(&mut invalid, "cache", &mut record), None);
+        }
+    }
+
+    #[test]
+    fn ignore_discovery_requires_every_skipped_symlink_to_be_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        // Supply the walker's result directly so Windows does not need symlink privileges.
+        let walk = WalkOutput {
+            symlinks: vec!["first".into(), "second".into()],
+            ..WalkOutput::default()
+        };
+        let rules = root.join(".gitignore");
+        fs::write(&rules, "first\nsecond\n").unwrap();
+        let extras = find_unignored_extras(root, &walk).expect("both ignored");
+        assert!(extras.roots.is_empty() && extras.files.is_empty());
+        fs::write(rules, "first\n!second\n").unwrap();
+        assert!(find_unignored_extras(root, &walk).is_none());
+    }
+
+    #[test]
+    fn ignore_discovery_matches_git_and_invalidates_on_nested_rule_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            out.stdout
+        };
+        git(&["init", "-q"]);
+        let paths = [
+            "extra/!bang",
+            "extra/drop",
+            "extra/keep me/inside",
+            "extra/tracked",
+        ];
+        for path in paths {
+            fs::create_dir_all(root.join(path)).unwrap();
+            fs::write(root.join(path).join("file"), "content").unwrap();
+        }
+        fs::write(root.join("extra/.gitignore"), "*/\n!keep me/\n\\!bang/\n").unwrap();
+        let nested = root.join("extra/keep me/.gitignore");
+        fs::write(&nested, "!inside/\n").unwrap();
+        git(&["add", "-f", "extra/tracked/file"]);
+        let walk = WalkOutput {
+            skipped_dirs: vec!["extra".into()],
+            ..WalkOutput::default()
+        };
+        let discover = || find_unignored_extras(root, &walk).expect("Git discovery");
+        let extras = discover();
+        let mut args = vec!["check-ignore", "--"];
+        args.extend(paths);
+        let ignored = String::from_utf8(git(&args)).unwrap();
+        assert_eq!(extras.ignored_dirs, ignored.lines().collect::<Vec<_>>());
+        let files: Vec<_> = extras.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            files,
+            [
+                "extra/.gitignore",
+                "extra/keep me/.gitignore",
+                "extra/keep me/inside/file",
+                "extra/tracked/file",
+            ]
+        );
+        let cached = build_cached_git_status(root, &walk, extras, false, b"", None).unwrap();
+        assert!(validate_cached_git_status(
+            root,
+            &cached,
+            &walk,
+            false,
+            u64::MAX
+        ));
+        fs::write(nested, "inside/\n# changed\n").unwrap();
+        assert!(!validate_cached_git_status(
+            root,
+            &cached,
+            &walk,
+            false,
+            u64::MAX
+        ));
+        assert!(
+            refresh_cached_git_status(root, &cached, &walk, u64::MAX, false, b"", None).is_none()
+        );
+        assert_eq!(
+            discover().ignored_dirs,
+            ["extra/!bang", "extra/drop", "extra/keep me/inside"]
+        );
+    }
 
     fn hex_oid(bytes: [u8; 20]) -> String {
         let mut s = String::with_capacity(40);

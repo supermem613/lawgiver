@@ -23,6 +23,21 @@ pub fn compute_import_sccs(db: &mut FactDatabase) {
 
 /// Like [`compute_import_sccs`], additionally resolving path-alias rules (such as `@/*` -> `./src/*`).
 pub fn compute_import_sccs_with_aliases(db: &mut FactDatabase, aliases: &[PathAliasRule]) {
+    compute_import_graph(db, aliases, |_| true);
+}
+
+/// Resolve edges for requested graph relations. Resolution alone does not require Tarjan.
+pub fn compute_import_graph(
+    db: &mut FactDatabase,
+    aliases: &[PathAliasRule],
+    needs: impl Fn(&str) -> bool,
+) {
+    let resolved = needs(REL_IMPORT_RESOLVED);
+    let cycles = needs(REL_IMPORT_CYCLE);
+    let components = needs(REL_SCC);
+    if !resolved && !cycles && !components {
+        return;
+    }
     let mut known_files: BTreeSet<String> = BTreeSet::new();
     for rel in [REL_FILE, REL_REPO_FILE] {
         if let Some(tuples) = db.relation(rel) {
@@ -59,6 +74,17 @@ pub fn compute_import_sccs_with_aliases(db: &mut FactDatabase, aliases: &[PathAl
         })
         .unwrap_or_default();
 
+    if !cycles && !components {
+        let rows = raw_edges
+            .into_iter()
+            .filter_map(|(from, _, target)| {
+                target.map(|path| vec![from, FactValue::Sym(db.interner.intern(&path))])
+            })
+            .collect();
+        db.insert_tuples_bulk(REL_IMPORT_RESOLVED, rows);
+        return;
+    }
+
     let type_only_edges: BTreeSet<(FactValue, FactValue)> = db
         .relation(REL_IMPORT_TYPE)
         .map(|tuples| {
@@ -74,12 +100,14 @@ pub fn compute_import_sccs_with_aliases(db: &mut FactDatabase, aliases: &[PathAl
     let mut nodes: BTreeSet<FactValue> = BTreeSet::new();
     let mut resolved_facts: Vec<Vec<FactValue>> = Vec::new();
 
-    for (from, to, resolved) in raw_edges {
+    for (from, to, path) in raw_edges {
         let is_type_only = type_only_edges.contains(&(from, to));
-        let (target, resolved_path) = match resolved {
+        let (target, resolved_path) = match path {
             Some(path) => {
                 let target_sym = FactValue::Sym(db.interner.intern(&path));
-                resolved_facts.push(vec![from, target_sym]);
+                if resolved {
+                    resolved_facts.push(vec![from, target_sym]);
+                }
                 (target_sym, Some(path))
             }
             None => (to, None),
@@ -116,8 +144,13 @@ pub fn compute_import_sccs_with_aliases(db: &mut FactDatabase, aliases: &[PathAl
     let mut cycle_facts = Vec::new();
 
     for (comp_id, component) in state.sccs.iter().enumerate() {
-        for &node in component {
-            scc_facts.push(vec![node, FactValue::Int(comp_id as i64)]);
+        if components {
+            for &node in component {
+                scc_facts.push(vec![node, FactValue::Int(comp_id as i64)]);
+            }
+        }
+        if !cycles {
+            continue;
         }
         if component.len() > 1 {
             for &a in component {
@@ -139,9 +172,15 @@ pub fn compute_import_sccs_with_aliases(db: &mut FactDatabase, aliases: &[PathAl
         }
     }
 
-    db.insert_tuples_bulk(REL_IMPORT_RESOLVED, resolved_facts);
-    db.insert_tuples_bulk(REL_SCC, scc_facts);
-    db.insert_tuples_bulk(REL_IMPORT_CYCLE, cycle_facts);
+    if resolved {
+        db.insert_tuples_bulk(REL_IMPORT_RESOLVED, resolved_facts);
+    }
+    if components {
+        db.insert_tuples_bulk(REL_SCC, scc_facts);
+    }
+    if cycles {
+        db.insert_tuples_bulk(REL_IMPORT_CYCLE, cycle_facts);
+    }
 }
 
 /// Returns true when `a` and `b` are Rust files in an enclosing parent-module / descendant-module

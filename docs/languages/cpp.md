@@ -107,4 +107,4 @@ expect = "pass"
 - [`examples/security.dl`](../../examples/security.dl) ([tests](../../examples/security.test.toml)): `security/no-process-spawn`, `security/no-env-config-read`
 - [`examples/testing.dl`](../../examples/testing.dl) ([tests](../../examples/testing.test.toml)): `testing/no-ignored-tests`, `testing/no-test-sleep`
 
-The Rust dead-code templates in [`examples/dead-code.dl`](../../examples/dead-code.dl) (`dead-code/unused-private-fn` and `dead-code/unreachable-helper`) also work for C++ when copied with `@lang cpp`.
+[`examples/dead-code.dl`](../../examples/dead-code.dl) includes C++ without an `@lang` override. It checks local bindings and statements inside public functions as well as private declarations.

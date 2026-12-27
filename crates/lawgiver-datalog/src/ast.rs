@@ -22,30 +22,9 @@ pub struct LawProgram {
 }
 
 impl LawProgram {
-    /// Returns base (EDB) relation names read by this law's clause bodies.
+    /// Returns the base relations that can contribute to a violation.
     pub fn edb_relations(&self) -> BTreeSet<String> {
-        let heads: BTreeSet<&str> = self
-            .clauses
-            .iter()
-            .map(|c| c.head.predicate.as_str())
-            .collect();
-        let mut edb = BTreeSet::new();
-        for clause in &self.clauses {
-            for lit in &clause.body {
-                match lit {
-                    Literal::Pos(atom) | Literal::Neg(atom) => {
-                        if !heads.contains(atom.predicate.as_str()) {
-                            edb.insert(atom.predicate.clone());
-                        }
-                    }
-                    Literal::Compare { .. }
-                    | Literal::StringPred { .. }
-                    | Literal::Concat { .. }
-                    | Literal::ResolvePath { .. } => {}
-                }
-            }
-        }
-        edb
+        self.demand_plan().relations
     }
 }
 

@@ -84,10 +84,28 @@ pub const REL_TS_JSX_ATTR: &str = "ts_jsx_attr";
 pub const REL_TS_GLOBAL_ACCESS: &str = "ts_global_access";
 pub const REL_TS_CALL_ARG: &str = "ts_call_arg";
 pub const REL_PROCESS_SPAWN: &str = "process_spawn";
+pub const REL_SOURCE_REFERENCE: &str = "source_reference";
+pub const REL_SOURCE_COVERAGE: &str = "source_coverage";
+
+/// Per-file source evidence shared by the built-in code extractors.
+pub const SOURCE_RELATIONS: &[&str] = &[
+    "source_symbol",
+    "source_mention",
+    "source_unit",
+    "source_body",
+    "source_binding",
+    "source_read",
+    "source_write",
+    "source_statement",
+    "source_entry",
+    "source_successor",
+];
 
 /// Relations emitted directly by the workspace/graph engine rather than a per-file extractor.
 pub const ENGINE_PRODUCER_ID: &str = "engine";
 pub const ENGINE_RELATIONS: &[&str] = &[
+    REL_SOURCE_REFERENCE,
+    REL_SOURCE_COVERAGE,
     REL_REPO_FILE,
     REL_LAW_PARAM,
     REL_IMPORT_RESOLVED,
@@ -220,6 +238,20 @@ pub static DOMAIN_CATALOG: &[DomainSpec] = &[
 
 const fn col(name: &'static str, ty: ColumnType) -> ColumnSpec {
     ColumnSpec { name, ty }
+}
+
+macro_rules! source_relation {
+    ($name:expr, $description:literal, $($column:literal : $ty:ident),+) => {
+        RelationSpec {
+            name: $name,
+            domain: RelationDomain::Code,
+            scope: RelationScope::CrossLanguage,
+            kind: RelationKind::Primitive,
+            language: None,
+            columns: &[col("File", ColumnType::Str), $(col($column, ColumnType::$ty)),+],
+            description: $description,
+        }
+    };
 }
 
 pub static RELATION_CATALOG: &[RelationSpec] = &[
@@ -1274,6 +1306,49 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         ],
         description: "Statically resolved Node child_process API call",
     },
+    source_relation!("source_unit", "Source language and completeness of declaration evidence",
+        "Lang":Str, "Complete":Bool),
+    source_relation!("source_symbol", "Declaration identity, access and export evidence",
+        "Id":Int, "Line":Int, "Col":Int, "Name":Str, "Kind":Str, "Access":Str, "Exported":Bool, "Receiver":Str),
+    source_relation!("source_mention", "Identifier use in a declaration or the file scope (owner zero)",
+        "Owner":Int, "Point":Int, "Name":Str, "Receiver":Str),
+    RelationSpec {
+        name: REL_SOURCE_REFERENCE,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Owner", ColumnType::Int),
+            col("TargetFile", ColumnType::Str),
+            col("Target", ColumnType::Int),
+        ],
+        description: "Possible reference edge. Zero is file scope and negative IDs are groups of possible targets.",
+    },
+    RelationSpec {
+        name: REL_SOURCE_COVERAGE,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[col("File", ColumnType::Str), col("Complete", ColumnType::Bool)],
+        description: "Declaration coverage of the configured workspace for this file",
+    },
+    source_relation!("source_body", "Body identity and completeness of local evidence",
+        "Body":Int, "Complete":Bool),
+    source_relation!("source_binding", "Lexical binding introduced at a statement",
+        "Body":Int, "Point":Int, "Id":Int, "Line":Int, "Col":Int, "Name":Str),
+    source_relation!("source_read", "Possible read of a binding or escape beyond local analysis",
+        "Body":Int, "Point":Int, "Id":Int, "Escaped":Bool),
+    source_relation!("source_write", "Definite initialization or assignment to a binding",
+        "Body":Int, "Point":Int, "Id":Int, "Line":Int, "Col":Int, "Initial":Bool),
+    source_relation!("source_statement", "Statement location in a body",
+        "Body":Int, "Point":Int, "Line":Int, "Col":Int),
+    source_relation!("source_entry", "First executable point of a body",
+        "Body":Int, "Point":Int),
+    source_relation!("source_successor", "Possible next point in the same body",
+        "Body":Int, "From":Int, "To":Int),
 ];
 
 pub fn relation_spec(name: &str) -> Option<&'static RelationSpec> {

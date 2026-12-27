@@ -38,7 +38,7 @@ impl Extractor for CExtractor {
     }
 
     fn version(&self) -> &str {
-        "2"
+        "5"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -112,7 +112,7 @@ impl Extractor for CppExtractor {
     }
 
     fn version(&self) -> &str {
-        "2"
+        "5"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -166,6 +166,27 @@ fn extract_c_like(
     let Some(tree) = parse_source(language, input.source, input.rel_path, emits, facts)? else {
         return Ok(());
     };
+    if crate::source::produce_only(input.rel_path, lang_tag, facts, emits, |demand| {
+        let mut unit = super::source::collect(tree.root_node(), input.source, demand, lang_tag);
+        // A header can supply a separate internal-linkage definition to each including unit.
+        if demand.symbols
+            && input.rel_path.rsplit('.').next().is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "h" | "hh" | "hpp" | "hxx"
+                )
+            })
+        {
+            for symbol in &mut unit.symbols {
+                if symbol.receiver.is_empty() && symbol.access == "private" {
+                    symbol.access = "unknown";
+                }
+            }
+        }
+        unit
+    }) {
+        return Ok(());
+    }
     let mut ctx = WalkCtx {
         rel_path: input.rel_path,
         source: input.source,

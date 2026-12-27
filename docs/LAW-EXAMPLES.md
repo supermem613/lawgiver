@@ -194,12 +194,28 @@ or [Codex CLI](agents/codex-cli.md).
 
 ## Unused code
 
+These source-only checks apply to Rust, TypeScript and JavaScript, C, C++, C# and Scala.
+An exported function is not a candidate, but its locals and statements are.
+Use a workspace scan for private declarations. A targeted scan cannot establish
+that a caller is absent. Ambiguous references can keep extra declarations live.
+Review findings before removing code: an unread value can have an initializer with side effects.
+
+The pack uses the existing parsers. It does not expand macros, run a build, or
+resolve types. A body with incomplete evidence, for example a Rust macro statement
+or a C++ local with static storage, does not produce local or flow warnings.
+This does not disable checks in other bodies. A script global with unknown
+visibility is not a private declaration. The laws treat `Reflect`, `GetMethod`
+and `getDeclaredMethod` as possible uses of methods in the same source file.
+They cannot identify every runtime lookup or generated caller.
+
 | Law | Purpose | Tests |
 | --- | --- | --- |
-| [`dead-code/unused-exported-symbol`](../examples/dead-code.dl#L3) | Find TypeScript exports with no matching imported name. | [Cases](../examples/dead-code.test.toml#L6) |
-| [`dead-code/unused-internal-module`](../examples/dead-code.dl#L19) | Find internal TypeScript modules whose exported names have no imports in other files. | [Cases](../examples/dead-code.test.toml#L28) |
-| [`dead-code/unused-private-fn`](../examples/dead-code.dl#L38) | Find private Rust functions with no matching call by name. | [Cases](../examples/dead-code.test.toml#L51) |
-| [`dead-code/unreachable-helper`](../examples/dead-code.dl#L55) | Trace Rust calls from public functions, tests and `main` to find unreachable helpers. | [Cases](../examples/dead-code.test.toml#L73) |
+| [`dead-code/unused-binding`](../examples/dead-code.dl#L3) | Find local bindings with no read or escape. | [Cases](../examples/dead-code.test.toml#L6) |
+| [`dead-code/unreachable-statement`](../examples/dead-code.dl#L13) | Find statements with no path from body entry. | [Cases](../examples/dead-code.test.toml#L34) |
+| [`dead-code/unread-write`](../examples/dead-code.dl#L31) | Find values that no path reads before replacement or exit. | [Cases](../examples/dead-code.test.toml#L55) |
+| [`dead-code/unused-private-fn`](../examples/dead-code.dl#L57) | Find unreferenced private functions and methods. | [Cases](../examples/dead-code.test.toml#L76) |
+| [`dead-code/unused-private-type`](../examples/dead-code.dl#L73) | Find unreferenced private types. | [Cases](../examples/dead-code.test.toml#L119) |
+| [`dead-code/unreachable-helper`](../examples/dead-code.dl#L83) | Find private groups with references but no path from a possible entry point. | [Cases](../examples/dead-code.test.toml#L140) |
 
 ## Documentation
 

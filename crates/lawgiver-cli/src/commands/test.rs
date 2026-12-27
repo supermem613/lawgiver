@@ -402,6 +402,7 @@ pub fn run<W: Write>(
 
     let eval_start = Instant::now();
     let mut tested_laws: BTreeSet<String> = BTreeSet::new();
+    let mut demands = BTreeMap::new();
     let mut failures: Vec<TestCaseFailure> = Vec::new();
     let mut suite_results: Vec<SuiteResult> = Vec::with_capacity(suites.len());
     let mut outcomes: Vec<TestCaseOutcome> = Vec::new();
@@ -642,11 +643,15 @@ pub fn run<W: Write>(
 
             tested_laws.insert(law_id.clone());
 
+            let demand = demands
+                .entry(law_id.clone())
+                .or_insert_with(|| lawgiver::engine::program_demands(program));
             let case_ctx = match build_case_db(
                 case,
                 &law_id,
                 suite.spec.file.as_deref(),
                 program.lang.as_deref(),
+                demand.as_slice(),
                 suite_dir,
                 &registry,
             ) {

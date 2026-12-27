@@ -295,7 +295,7 @@ Each starter pack in [examples/](examples/) pairs a `.dl` file with a sibling `*
 | `examples/cli-switches.dl` | Command-line switches | Single-letter names, long names in parsers, global switch reuse, a reserved switch owner, one meaning per letter |
 | `examples/correctness.dl` | Code hygiene and shape | Lint suppressions, parameter and function-body limits, redundant unit returns, bare `JSON.parse`, production `.unwrap()`, zip archives |
 | `examples/data-registry.dl` | Ownership registries | Command owners, file references, specifications and paired changes |
-| `examples/dead-code.dl` | Reachability and unused code | Unused exported symbols, unused internal modules, unused private functions, unreachable call subgraphs |
+| `examples/dead-code.dl` | Reachability and unused code | Unused locals, unread writes, unreachable statements and private declarations across all six code extractors |
 | `examples/docs.dl` | Prose and documentation quality | Emojis, marketing cliches, em-dashes, semicolons, `TODO` and `TBD` placeholders |
 | `examples/hooks.dl` | Agent and CLI runtime guardrails | Bypass-resistant shell lexer (`shell_cmd`/`shell_arg`/`shell_io`/`shell_opaque`), force push, destructive `rm`, pipe-to-shell, opaque `eval`, Stop test-freshness (`session_edited`/`session_test_run`), protected guard edits, secret exfiltration, marker-gated wrapper VCS checks |
 | `examples/performance.dl` | Hot paths and async latency | Sequential `await` in loops, regex compilation in loops, blocking I/O in loops and async functions, deep loop nesting, namespace star imports |

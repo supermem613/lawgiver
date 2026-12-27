@@ -34,7 +34,7 @@ impl Extractor for CSharpExtractor {
     }
 
     fn version(&self) -> &str {
-        "2"
+        "5"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -65,6 +65,11 @@ impl Extractor for CSharpExtractor {
         else {
             return Ok(());
         };
+        if crate::source::produce_only(input.rel_path, "csharp", facts, &self.emits, |demand| {
+            super::source::collect(tree.root_node(), input.source, demand, "csharp")
+        }) {
+            return Ok(());
+        }
         let mut ctx = WalkCtx {
             rel_path: input.rel_path,
             source: input.source,

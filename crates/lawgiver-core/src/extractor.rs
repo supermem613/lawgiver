@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::facts::{RawFact, RawValue, RelationDomain};
+use crate::facts::{RawFact, RawValue, RelationDomain, REL_CALL};
 use crate::CoreError;
 
 pub struct ExtractInput<'a> {
@@ -49,6 +49,7 @@ pub struct FactSink<'n> {
     // `None` keeps every relation.
     needed: Option<&'n dyn Fn(&str) -> bool>,
     keep_row: Option<&'n RowFilter<'n>>,
+    keep_callee: Option<&'n dyn Fn(&str) -> bool>,
     // `needed` can test path globs for every law, so ask it once per relation.
     decided: Vec<(String, bool)>,
     facts: Vec<RawFact>,
@@ -59,16 +60,18 @@ impl<'n> FactSink<'n> {
         Self {
             needed: Some(needed),
             keep_row: None,
+            keep_callee: None,
             decided: Vec::new(),
             facts: Vec::new(),
         }
     }
 
-    /// Keeps every relation. Caches that serve other law sets need this.
+    /// Keeps every relation.
     pub fn all() -> Self {
         Self {
             needed: None,
             keep_row: None,
+            keep_callee: None,
             decided: Vec::new(),
             facts: Vec::new(),
         }
@@ -77,6 +80,11 @@ impl<'n> FactSink<'n> {
     /// Also drops each row of a needed relation for which `keep_row` returns false.
     pub fn with_row_filter(mut self, keep_row: &'n RowFilter<'n>) -> Self {
         self.keep_row = Some(keep_row);
+        self
+    }
+
+    pub fn with_callee_filter(mut self, keep: &'n dyn Fn(&str) -> bool) -> Self {
+        self.keep_callee = Some(keep);
         self
     }
 
@@ -92,6 +100,12 @@ impl<'n> FactSink<'n> {
         wanted
     }
 
+    /// Probe an optional family without allocating decision entries on the common negative path.
+    pub fn wants_any(&self, relations: &[&str]) -> bool {
+        self.needed
+            .is_none_or(|needed| relations.iter().any(|relation| needed(relation)))
+    }
+
     /// True when the caller needs a relation from `emits` that is not in `cheap`.
     ///
     /// Extractors pass the relations that need no parse as `cheap`, and skip the parse when this
@@ -105,9 +119,31 @@ impl<'n> FactSink<'n> {
     pub fn push(&mut self, relation: &str, row: impl FnOnce() -> Vec<RawValue>) {
         if self.wants(relation) {
             let row = row();
-            if self.keep_row.is_none_or(|keep| keep(relation, &row)) {
-                self.facts.push(RawFact::new(relation, row));
+            // External extractors supply complete rows rather than calling push_call.
+            if relation == REL_CALL {
+                if let (Some(keep), Some(RawValue::Str(name))) = (self.keep_callee, row.get(3)) {
+                    if !keep(name) {
+                        return;
+                    }
+                }
             }
+            self.keep(relation, row);
+        }
+    }
+
+    /// Check the callee before allocating the call row, independently of other call-site facts.
+    pub fn push_call(&mut self, callee: &str, row: impl FnOnce() -> Vec<RawValue>) {
+        if self.wants(REL_CALL) && self.keep_callee.is_none_or(|keep| keep(callee)) {
+            let row = row();
+            debug_assert!(matches!(row.get(3), Some(RawValue::Str(name)) if name == callee));
+            self.keep(REL_CALL, row);
+        }
+    }
+
+    #[inline(always)]
+    fn keep(&mut self, relation: &str, row: Vec<RawValue>) {
+        if self.keep_row.is_none_or(|keep| keep(relation, &row)) {
+            self.facts.push(RawFact::new(relation, row));
         }
     }
 

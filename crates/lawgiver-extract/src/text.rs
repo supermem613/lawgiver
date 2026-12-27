@@ -67,18 +67,22 @@ impl Extractor for TextExtractor {
             .source
             .strip_prefix('\u{feff}')
             .unwrap_or(input.source);
-        let lines: Vec<&str> = source.lines().collect();
-        let line_count = lines.len() as i64;
         facts.push(REL_FILE, || {
             vec![RawValue::str(input.rel_path), RawValue::str("text")]
         });
+        let parse = facts.wants_beyond(&self.emits, &[REL_FILE, REL_LINE_COUNT]);
+        let lines = parse.then(|| source.lines().collect::<Vec<_>>());
         facts.push(REL_LINE_COUNT, || {
+            let line_count = lines
+                .as_ref()
+                .map_or_else(|| source.lines().count(), Vec::len)
+                as i64;
             vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
         });
 
-        if !facts.wants_beyond(&self.emits, &[REL_FILE, REL_LINE_COUNT]) {
+        let Some(lines) = lines else {
             return Ok(());
-        }
+        };
 
         let body_start = parse_frontmatter(input.rel_path, &lines, facts);
 

@@ -4,8 +4,60 @@ use lawgiver_core::facts::RawFact;
 use std::path::Path;
 
 #[test]
-fn process_spawn_extractor_version_invalidates_cached_facts() {
-    assert_eq!(TsExtractor::new().version(), "8");
+fn stale_flow_cache_is_rebuilt_and_keeps_process_spawn() {
+    let repo = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(storage.path(), repo.path());
+    let path = repo.path().join("api.ts");
+    let source = "import { spawn } from 'node:child_process'; export function api() { const p = spawn('tool'); while (true) {} return p; } export function each(items) { for (const item of items) {} }";
+    std::fs::write(&path, source).unwrap();
+    let registry = crate::ExtractorRegistry::with_builtins();
+    let scan = || {
+        registry
+            .extract_paths(
+                repo.path(),
+                std::slice::from_ref(&path),
+                Some(&cache),
+                &crate::ExtractOptions::default(),
+            )
+            .unwrap()
+    };
+    let hash = crate::hash_bytes(source.as_bytes());
+    let ext = TsExtractor::new();
+    let mut previous = crate::FileFacts {
+        path: "api.ts".into(),
+        language: "ts".into(),
+        extractor_id: ext.id().into(),
+        extractor_version: "10".into(),
+        content_hash: hash,
+        facts: ext
+            .extract_all(&ExtractInput {
+                rel_path: "api.ts",
+                abs_path: &path,
+                source,
+                content_hash: "",
+            })
+            .unwrap(),
+    };
+    // The previous collector did not emit a binding for a for-of declaration.
+    previous
+        .facts
+        .retain(|fact| fact.relation != "source_binding" || fact.args[6] != RawValue::str("item"));
+    cache.put(&previous).unwrap();
+    let fresh = scan();
+    assert_eq!(fresh.cache_stats.misses, 1);
+    let warm = scan();
+    assert_eq!(warm.cache_stats.hits, 1);
+    for db in [fresh.db, warm.db] {
+        assert_eq!(db.relation(REL_PROCESS_SPAWN).unwrap().len(), 1);
+        let bindings = db.relation("source_binding").unwrap();
+        assert!(bindings
+            .iter()
+            .any(|row| row[6].as_str(&db.interner) == Some("item")));
+        let edges = db.relation("source_successor").unwrap();
+        assert_eq!(edges.len(), 3);
+        assert_eq!(edges.iter().filter(|edge| edge[2] == edge[3]).count(), 2);
+    }
 }
 
 #[test]

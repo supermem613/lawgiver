@@ -129,7 +129,7 @@ expect = "pass"
 
 - [`examples/architecture.dl`](../../examples/architecture.dl) ([tests](../../examples/architecture.test.toml)): `arch/no-import-cycles`, `arch/no-runtime-builtins-in-shared`, `arch/no-host-bridge-globals`, `arch/no-bare-ipc-registration`, `arch/single-owner-parser`, `arch/no-owned-style-override`
 - [`examples/correctness.dl`](../../examples/correctness.dl) ([tests](../../examples/correctness.test.toml)): `correctness/no-lint-suppression`, `correctness/max-fn-params`, `correctness/max-fn-body-lines`, `correctness/no-bare-json-parse`
-- [`examples/dead-code.dl`](../../examples/dead-code.dl) ([tests](../../examples/dead-code.test.toml)): `dead-code/unused-exported-symbol`, `dead-code/unused-internal-module`
+- [`examples/dead-code.dl`](../../examples/dead-code.dl) ([tests](../../examples/dead-code.test.toml)): local bindings, unread writes, statements and private declarations. Exported declarations are not candidates.
 - [`examples/performance.dl`](../../examples/performance.dl) ([tests](../../examples/performance.test.toml)): `perf/no-await-in-loop`, `perf/no-regex-compile-in-loop`, `perf/no-blocking-io-in-loop`, `perf/no-wildcard-namespace-import`
 - [`examples/security.dl`](../../examples/security.dl) ([tests](../../examples/security.test.toml)): `security/no-dynamic-eval`, `security/no-dangerous-inner-html`, `security/no-env-config-read`, `security/no-raw-egress`
 - [`examples/testing.dl`](../../examples/testing.dl) ([tests](../../examples/testing.test.toml)): `testing/no-ignored-tests`, `testing/no-focused-tests`, `testing/no-networkidle-wait`

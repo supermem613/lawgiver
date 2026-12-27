@@ -256,14 +256,14 @@ mod win_job {
     }
 }
 
-struct OwnedProcess {
-    child: std::process::Child,
+pub(super) struct OwnedProcess {
+    pub(super) child: std::process::Child,
     #[cfg(windows)]
     job: win_job::JobGuard,
 }
 
 impl OwnedProcess {
-    fn spawn(cmd: &mut Command) -> Result<Self, String> {
+    pub(super) fn spawn(cmd: &mut Command) -> Result<Self, String> {
         #[cfg(windows)]
         {
             let (child, job) = win_job::spawn_contained(cmd)?;

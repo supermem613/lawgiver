@@ -1,4 +1,5 @@
 mod comments;
+mod source;
 mod spans;
 #[cfg(test)]
 mod tests;
@@ -30,7 +31,7 @@ impl RustExtractor {
     pub fn new() -> Self {
         Self {
             extensions: vec![".rs".into()],
-            emits: vec![
+            emits: crate::source::with_relations(vec![
                 REL_FILE.into(),
                 REL_LINE_COUNT.into(),
                 REL_DEF.into(),
@@ -62,7 +63,7 @@ impl RustExtractor {
                 REL_RUST_CALL_ARG.into(),
                 REL_RUST_METHOD_CHAIN.into(),
                 REL_RUST_PATH_REF.into(),
-            ],
+            ]),
         }
     }
 }
@@ -79,7 +80,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "10"
+        "13"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -99,11 +100,11 @@ impl Extractor for RustExtractor {
     }
 
     fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
-        let line_count = input.source.lines().count() as i64;
         facts.push(REL_FILE, || {
             vec![RawValue::str(input.rel_path), RawValue::str("rust")]
         });
         facts.push(REL_LINE_COUNT, || {
+            let line_count = input.source.lines().count() as i64;
             vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
         });
 
@@ -116,8 +117,21 @@ impl Extractor for RustExtractor {
         }
 
         let Ok(syntax) = syn::parse_file(input.source) else {
+            facts.push("source_unit", || {
+                vec![
+                    RawValue::str(input.rel_path),
+                    RawValue::str("rust"),
+                    RawValue::bool(false),
+                ]
+            });
             return Ok(());
         };
+
+        if crate::source::produce_only(input.rel_path, "rust", facts, &self.emits, |demand| {
+            source::collect(&syntax, demand)
+        }) {
+            return Ok(());
+        }
 
         let in_test_path = is_test_path(input.rel_path) || has_cfg_test(&syntax.attrs);
         let mut visitor = RustVisitor {
@@ -209,16 +223,14 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
 
     fn resolve_path_with_flag(&self, path: &syn::Path) -> (String, bool) {
         let raw = path_to_string(path);
-        let segments: Vec<&str> = raw.split("::").collect();
-        if let Some((first, rest)) = segments.split_first() {
-            if let Some(expanded) = self.use_aliases.get(*first) {
-                let full = if rest.is_empty() {
-                    expanded.clone()
-                } else {
-                    format!("{expanded}::{}", rest.join("::"))
-                };
-                return (full, true);
-            }
+        let (first, rest) = raw.split_once("::").unwrap_or((&raw, ""));
+        if let Some(expanded) = self.use_aliases.get(first) {
+            let full = if rest.is_empty() {
+                expanded.clone()
+            } else {
+                format!("{expanded}::{rest}")
+            };
+            return (full, true);
         }
         (raw, false)
     }
@@ -226,7 +238,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
     fn push_cfg_guards(&mut self, attrs: &[syn::Attribute]) -> usize {
         let saved = self.cfg_guards.len();
         // Only path references report cfg guards.
-        if !self.facts.wants(REL_RUST_PATH_REF) {
+        if attrs.is_empty() || !self.facts.wants(REL_RUST_PATH_REF) {
             return saved;
         }
         for attr in attrs {
@@ -1031,9 +1043,8 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
         if self.facts.wants(REL_RUST_PATH_REF) {
-            let raw = path_to_string(&node.path);
             let (resolved, was_expanded) = self.resolve_path_with_flag(&node.path);
-            if raw.contains("::") || was_expanded {
+            if was_expanded || node.path.segments.len() > 1 {
                 self.push_path_ref(path_start(&node.path), &resolved, "expr_path", false);
             }
         }
@@ -1188,7 +1199,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             let start = item_start(&node.attrs, None, &[], expr_start(&node.func));
             let callee = self.resolve_path(&expr_path.path);
             let (line, col) = Self::line_col(start);
-            self.facts.push(REL_CALL, || {
+            self.facts.push_call(&callee, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -1338,6 +1349,9 @@ fn visibility_to_string(vis: &syn::Visibility) -> String {
 }
 
 fn path_to_string(path: &syn::Path) -> String {
+    if path.segments.len() == 1 {
+        return path.segments[0].ident.to_string();
+    }
     path.segments
         .iter()
         .map(|s| s.ident.to_string())

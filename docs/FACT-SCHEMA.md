@@ -64,6 +64,8 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `import_resolved(FromFile, TargetFile)` | `str, str` | `primitive` | `engine` | Intra-repository import edge resolved against workspace files, tsconfig path aliases, and Rust `crate::`/`super::`/`self::` module paths |
 | `import_cycle(FileA, FileB)` | `str, str` | `primitive` | `engine` | Computed by Tarjan SCC when two files participate in a dependency cycle |
 | `scc(File, ComponentId)` | `str, int` | `primitive` | `engine` | Strongly connected component assignment for `import` edges |
+| `source_reference(File, Owner, TargetFile, Target)` | `str, int, str, int` | `primitive` | `engine` | Possible reference edge. Owner zero denotes file scope. A negative ID denotes a group of possible targets. |
+| `source_coverage(File, Complete)` | `str, bool` | `primitive` | `engine` | Whether the requested workspace supplies declaration evidence. False for targeted scans. |
 | `dir_entry_count(Dir, Lang, DirectFiles, DirectSubdirs, TotalEntries)` | `str, str, int, int, int` | `primitive` | `engine` | Per-directory count of direct source files and non-empty immediate subdirectories for each language |
 | `git_changed_file(File, Status)` | `str, str` | `primitive` | `engine` | Changed or untracked file from `<base>...HEAD` (`-r`), working tree `git status`, or `-G` (`A`, `M`, `D`, `R`, `?`) |
 | `git_changed_line(File, Line)` | `str, int` | `primitive` | `engine` | 1-based added or modified line number from `<base>...HEAD` (`-r`) or `git diff -U0 HEAD` |
@@ -72,12 +74,34 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 
 ## Cross-Language Code Relations
 
+The `source_*` relations reuse the parser for each file. The planner requests only the
+families an active law needs. Join identities with their file, and points with their
+file and body. IDs are opaque within one scan, not stable across edits. A read with
+`Escaped` set can outlive the statement. A write occurs after reads at the same point.
+Successors describe possible paths, not execution traces. Only use absence of a row
+as evidence when the relevant body or workspace has complete coverage.
+
+A reference with one possible target links the caller to that declaration.
+For multiple targets, follow the edge to the group, then the edges from the
+group to its candidates. A group is not an entry point. Only a reachable caller
+can make the group reachable.
+
 | Relation | Columns | Kind | Supported By | Missing In | Description |
 |---|---|---|---|---|---|
 | `def(File, Line, Col, Name)` | `str, int, int, str` | `primitive` | All 6 `code` extractors | None | Top-level or nested function, method, or symbol definition |
 | `call(File, Line, Col, Callee, InTest)` | `str, int, int, str, bool` | `primitive` | All 6 `code` extractors | None | Function or qualified call expression (`InTest` marks test context) |
 | `method_call(File, Line, Col, Method, Receiver, InTest)` | `str, int, int, str, str, bool` | `primitive` | All 6 `code` extractors | None | Receiver method call (for example `unwrap`, `expect`, `handle`) |
 | `call_edge(Caller, Callee)` | `str, str` | `primitive` | All 6 `code` extractors | None | Intra-procedural call graph edge for reachability queries |
+| `source_unit(File, Lang, Complete)` | `str, str, bool` | `primitive` | All 6 `code` extractors | None | File language and declaration coverage |
+| `source_symbol(File, Id, Line, Col, Name, Kind, Access, Exported, Receiver)` | `str, int, int, int, str, str, str, bool, str` | `primitive` | All 6 `code` extractors | None | Declaration identity, access, export and enclosing type name when known |
+| `source_mention(File, Owner, Point, Name, Receiver)` | `str, int, int, str, str` | `primitive` | All 6 `code` extractors | None | Possible use in a declaration or file scope (owner zero). Empty receiver means unresolved. |
+| `source_body(File, Body, Complete)` | `str, int, bool` | `primitive` | All 6 `code` extractors | None | Body and local evidence coverage |
+| `source_binding(File, Body, Point, Id, Line, Col, Name)` | `str, int, int, int, int, int, str` | `primitive` | All 6 `code` extractors | None | Lexical binding and its declaration point |
+| `source_read(File, Body, Point, Id, Escaped)` | `str, int, int, int, bool` | `primitive` | All 6 `code` extractors | None | Possible read or escape of a binding |
+| `source_write(File, Body, Point, Id, Line, Col, Initial)` | `str, int, int, int, int, int, bool` | `primitive` | All 6 `code` extractors | None | Definite initialization or assignment |
+| `source_statement(File, Body, Point, Line, Col)` | `str, int, int, int, int` | `primitive` | All 6 `code` extractors | None | Statement location |
+| `source_entry(File, Body, Point)` | `str, int, int` | `primitive` | All 6 `code` extractors | None | Entry point of a nonempty body |
+| `source_successor(File, Body, From, To)` | `str, int, int, int` | `primitive` | All 6 `code` extractors | None | Possible next point within a body |
 | `import(File, Spec)` | `str, str` | `primitive` | All 6 `code` extractors | None | Module, crate, `#include`, `using`, or package import path |
 | `import_type(File, Spec)` | `str, str` | `primitive` | `ts-oxc`, `rust-syn` | None | Non-runtime import path (TypeScript `import type`/`export type` or inline Rust `#[cfg(test)]` imports); included in `import_resolved` but excluded from runtime `import_cycle` |
 | `import_symbol(File, Spec, Symbol)` | `str, str, str` | `primitive` | All 6 `code` extractors | None | Imported symbol name (`*` for namespace, glob, or header imports) |

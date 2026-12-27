@@ -68,11 +68,11 @@ impl Extractor for TomlExtractor {
     }
 
     fn extract(&self, input: &ExtractInput<'_>, facts: &mut FactSink<'_>) -> Result<(), CoreError> {
-        let line_count = input.source.lines().count() as i64;
         facts.push(REL_FILE, || {
             vec![RawValue::str(input.rel_path), RawValue::str("toml")]
         });
         facts.push(REL_LINE_COUNT, || {
+            let line_count = input.source.lines().count() as i64;
             vec![RawValue::str(input.rel_path), RawValue::int(line_count)]
         });
 
