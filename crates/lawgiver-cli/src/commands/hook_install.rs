@@ -339,8 +339,7 @@ fn write_hook_text(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(path, content)
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
         if existed {
             "updated"
         } else {

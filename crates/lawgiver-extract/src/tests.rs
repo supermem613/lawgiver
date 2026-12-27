@@ -423,8 +423,7 @@ fn capability_matrix_covers_every_catalog_relation_and_surfaces_gaps() {
 
 #[test]
 fn law_demands_skip_unrequested_languages_and_route_dot_h_to_c_and_cpp() {
-    let dir =
-        std::env::temp_dir().join(format!("lawgiver-extract-filter-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lawgiver-extract-filter-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
     std::fs::write(dir.join("main.rs"), "fn main() {}\n").expect("write rs");
@@ -501,10 +500,8 @@ fn law_demands_skip_unrequested_languages_and_route_dot_h_to_c_and_cpp() {
 #[test]
 fn extracts_tsconfig_aliases_and_import_resolved_in_workspace() {
     use lawgiver_core::facts::{FactValue, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED};
-    let dir = std::env::temp_dir().join(format!(
-        "lawgiver_tsconfig_aliases_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("lawgiver_tsconfig_aliases_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src/ui")).expect("mkdir src/ui");
     std::fs::create_dir_all(dir.join("common")).expect("mkdir common");
@@ -532,8 +529,7 @@ fn extracts_tsconfig_aliases_and_import_resolved_in_workspace() {
         "import { load } from '@/ui/page';\nexport const u = load;\n",
     )
     .expect("write util.ts");
-    std::fs::write(dir.join("common/err.ts"), "export const err = 1;\n")
-        .expect("write err.ts");
+    std::fs::write(dir.join("common/err.ts"), "export const err = 1;\n").expect("write err.ts");
 
     let registry = ExtractorRegistry::with_builtins();
     let out = registry
@@ -581,10 +577,7 @@ fn extracts_tsconfig_aliases_and_import_resolved_in_workspace() {
 #[test]
 fn extracts_git_base_data_value_for_changed_jsonc_config() {
     use lawgiver_core::facts::{FactValue, REL_DATA_VALUE, REL_GIT_BASE_DATA_VALUE};
-    let dir = std::env::temp_dir().join(format!(
-        "lawgiver_base_data_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("lawgiver_base_data_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
 
@@ -626,10 +619,7 @@ fn extracts_git_base_data_value_for_changed_jsonc_config() {
                 use_cache: false,
                 law_demands: Some(vec![LawDemand {
                     lang: None,
-                    relations: BTreeSet::from([
-                        "data_value".into(),
-                        "git_base_data_value".into(),
-                    ]),
+                    relations: BTreeSet::from(["data_value".into(), "git_base_data_value".into()]),
                     ..LawDemand::default()
                 }]),
                 ..ExtractOptions::default()
@@ -666,7 +656,10 @@ fn extracts_git_base_data_value_for_changed_jsonc_config() {
             )
         });
 
-    assert!(has_base, "expected committed baseline error in git_base_data_value");
+    assert!(
+        has_base,
+        "expected committed baseline error in git_base_data_value"
+    );
     assert!(has_curr, "expected modified warn in data_value");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -674,18 +667,18 @@ fn extracts_git_base_data_value_for_changed_jsonc_config() {
 
 #[test]
 fn collect_files_prunes_excluded_dir_subtrees_without_over_pruning() {
-    let dir = std::env::temp_dir().join(format!(
-        "lawgiver_dir_prune_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("lawgiver_dir_prune_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src").join("keep")).expect("src/keep");
     std::fs::create_dir_all(dir.join("release").join("nested")).expect("release/nested");
     std::fs::create_dir_all(dir.join("extensions").join("vs").join("dist"))
         .expect("extensions/vs/dist");
 
-    std::fs::write(dir.join("src").join("keep").join("app.ts"), "export const x = 1;")
-        .expect("write app.ts");
+    std::fs::write(
+        dir.join("src").join("keep").join("app.ts"),
+        "export const x = 1;",
+    )
+    .expect("write app.ts");
     std::fs::write(
         dir.join("src").join("keep").join("generated.ts"),
         "export const g = 1;",
@@ -697,7 +690,10 @@ fn collect_files_prunes_excluded_dir_subtrees_without_over_pruning() {
     )
     .expect("write bundle.js");
     std::fs::write(
-        dir.join("extensions").join("vs").join("dist").join("out.js"),
+        dir.join("extensions")
+            .join("vs")
+            .join("dist")
+            .join("out.js"),
         "console.log(2);",
     )
     .expect("write out.js");
@@ -726,19 +722,17 @@ fn collect_files_prunes_excluded_dir_subtrees_without_over_pruning() {
 
 #[test]
 fn workspace_snapshot_invalidates_on_rapid_edit_and_file_add() {
-    let dir = std::env::temp_dir().join(format!(
-        "lawgiver_ws_snap_{}",
-        std::process::id()
-    ));
-    let cache_dir = std::env::temp_dir().join(format!(
-        "lawgiver_ws_snap_cache_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("lawgiver_ws_snap_{}", std::process::id()));
+    let cache_dir =
+        std::env::temp_dir().join(format!("lawgiver_ws_snap_cache_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cache_dir);
     std::fs::create_dir_all(dir.join("src")).expect("create src");
-    std::fs::write(dir.join("src").join("a.ts"), "export function alpha() { return 1; }\n")
-        .expect("write a.ts");
+    std::fs::write(
+        dir.join("src").join("a.ts"),
+        "export function alpha() { return 1; }\n",
+    )
+    .expect("write a.ts");
 
     let registry = ExtractorRegistry::with_builtins();
     let cache = lawgiver_core::cache::FlatCache::for_repo(&cache_dir, &dir);
@@ -751,8 +745,11 @@ fn workspace_snapshot_invalidates_on_rapid_edit_and_file_add() {
     assert!(first.db.interner.get("alpha").is_some());
 
     // Rapid same-second edit must never return stale snapshot facts.
-    std::fs::write(dir.join("src").join("a.ts"), "export function beta() { return 2; }\n")
-        .expect("overwrite a.ts");
+    std::fs::write(
+        dir.join("src").join("a.ts"),
+        "export function beta() { return 2; }\n",
+    )
+    .expect("overwrite a.ts");
     let second = registry
         .extract_paths(&dir, &[], Some(&cache), &opts)
         .expect("second extract");
@@ -767,8 +764,11 @@ fn workspace_snapshot_invalidates_on_rapid_edit_and_file_add() {
     );
 
     // Adding a new file must also invalidate the snapshot.
-    std::fs::write(dir.join("src").join("b.ts"), "export function gamma() { return 3; }\n")
-        .expect("write b.ts");
+    std::fs::write(
+        dir.join("src").join("b.ts"),
+        "export function gamma() { return 3; }\n",
+    )
+    .expect("write b.ts");
     let third = registry
         .extract_paths(&dir, &[], Some(&cache), &opts)
         .expect("third extract");
@@ -781,14 +781,9 @@ fn workspace_snapshot_invalidates_on_rapid_edit_and_file_add() {
 
 #[test]
 fn cached_git_status_validates_and_invalidates_soundly() {
-    let dir = std::env::temp_dir().join(format!(
-        "lawgiver_git_snap_test_{}",
-        std::process::id()
-    ));
-    let cache_dir = std::env::temp_dir().join(format!(
-        "lawgiver_git_snap_cache_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("lawgiver_git_snap_test_{}", std::process::id()));
+    let cache_dir =
+        std::env::temp_dir().join(format!("lawgiver_git_snap_cache_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&cache_dir);
     std::fs::create_dir_all(dir.join("src")).expect("create src");
@@ -825,7 +820,10 @@ fn cached_git_status_validates_and_invalidates_soundly() {
     let cached = crate::git_index::build_cached_git_status(&dir, &walk, extras, false, b"", None)
         .expect("build cached git status");
     assert!(
-        cached.unignored_extra_roots.iter().any(|r| r == ".lawgiver"),
+        cached
+            .unignored_extra_roots
+            .iter()
+            .any(|r| r == ".lawgiver"),
         "non-gitignored .lawgiver must be tracked in unignored_extra_roots"
     );
     assert!(crate::git_index::validate_cached_git_status(
@@ -919,10 +917,7 @@ fn relation_path_filters_prune_unmatched_files_and_relations() {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    let dir = std::env::temp_dir().join(format!(
-        "lawgiver_rel_filter_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("lawgiver_rel_filter_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();
@@ -1041,7 +1036,10 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
         f.set_modified(mtime).unwrap();
     };
     for (name, body) in [
-        ("src/a.ts", "import { b } from './b';\nexport function a() { return b(); }\n"),
+        (
+            "src/a.ts",
+            "import { b } from './b';\nexport function a() { return b(); }\n",
+        ),
         ("src/b.ts", "export function b() { return foo(); }\n"),
         ("src/c.ts", "export function c() { return 1; }\n"),
         ("src/d.ts", "export function d() { return 2; }\n"),
@@ -1079,7 +1077,9 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
         ..ExtractOptions::default()
     };
 
-    let initial = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let initial = registry
+        .extract_paths(&dir, &[], Some(&cache), &cached_opts)
+        .unwrap();
     assert_eq!(initial.files_scanned, 6);
 
     // 1. Body-only edit (no import change) -> incremental patch reuses SCC and matches cold.
@@ -1088,7 +1088,9 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
         "export function b() { return bar(); }\n",
         SystemTime::now() - Duration::from_secs(5),
     );
-    let patched1 = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let patched1 = registry
+        .extract_paths(&dir, &[], Some(&cache), &cached_opts)
+        .unwrap();
     let cold1 = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
     assert_eq!(patched1.files_scanned, cold1.files_scanned);
     assert_eq!(patched1.files_skipped, cold1.files_skipped);
@@ -1102,10 +1104,15 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
         "import { a } from './a';\nexport function b() { return a(); }\n",
         SystemTime::now() - Duration::from_secs(4),
     );
-    let patched2 = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let patched2 = registry
+        .extract_paths(&dir, &[], Some(&cache), &cached_opts)
+        .unwrap();
     let cold2 = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
     assert_eq!(db_signature(&patched2.db), db_signature(&cold2.db));
-    assert!(patched2.db.relation("import_cycle").is_some_and(|r| !r.is_empty()));
+    assert!(patched2
+        .db
+        .relation("import_cycle")
+        .is_some_and(|r| !r.is_empty()));
 
     // 3. Add a new file -> repo_file, dir_entry_count, files_scanned updated.
     write_with_mtime(
@@ -1113,14 +1120,18 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
         "export function g() { return baz(); }\n",
         SystemTime::now() - Duration::from_secs(3),
     );
-    let patched3 = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let patched3 = registry
+        .extract_paths(&dir, &[], Some(&cache), &cached_opts)
+        .unwrap();
     let cold3 = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
     assert_eq!(patched3.files_scanned, 7);
     assert_eq!(db_signature(&patched3.db), db_signature(&cold3.db));
 
     // 4. Delete a file -> stale facts evicted and matches cold.
     std::fs::remove_file(dir.join("src/g.ts")).unwrap();
-    let patched4 = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let patched4 = registry
+        .extract_paths(&dir, &[], Some(&cache), &cached_opts)
+        .unwrap();
     let cold4 = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
     assert_eq!(patched4.files_scanned, 6);
     assert_eq!(db_signature(&patched4.db), db_signature(&cold4.db));
@@ -1211,8 +1222,13 @@ fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
     };
 
     // Cold seed: clean working tree -> no `git_changed_file` rows.
-    let seed = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
-    assert!(seed.db.relation("git_changed_file").is_none_or(|r| r.is_empty()));
+    let seed = registry
+        .extract_paths(&dir, &[], Some(&cache), &cached_opts)
+        .unwrap();
+    assert!(seed
+        .db
+        .relation("git_changed_file")
+        .is_none_or(|r| r.is_empty()));
 
     // 1. Real content edit on tracked `src/b.ts` -> clean -> dirty (`M`) via in-process patch.
     std::fs::write(dir.join("src/b.ts"), "export function b() { return 99; }\n").unwrap();
@@ -1222,7 +1238,9 @@ fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
         .unwrap()
         .set_modified(SystemTime::now() - Duration::from_secs(10))
         .unwrap();
-    let dirty_patched = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let dirty_patched = registry
+        .extract_paths(&dir, &[], Some(&cache), &cached_opts)
+        .unwrap();
     let dirty_cold = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
     let dirty_rows = dirty_patched
         .db
@@ -1230,13 +1248,19 @@ fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
         .expect("git_changed_file present");
     assert_eq!(dirty_rows.len(), 1);
     assert_eq!(
-        dirty_patched.db.interner.resolve(match dirty_rows.iter().next().unwrap()[0] {
-            lawgiver_core::facts::FactValue::Sym(s) => s,
-            _ => panic!("expected sym"),
-        }),
+        dirty_patched
+            .db
+            .interner
+            .resolve(match dirty_rows.iter().next().unwrap()[0] {
+                lawgiver_core::facts::FactValue::Sym(s) => s,
+                _ => panic!("expected sym"),
+            }),
         "src/b.ts"
     );
-    assert_eq!(dirty_rows.len(), dirty_cold.db.relation("git_changed_file").unwrap().len());
+    assert_eq!(
+        dirty_rows.len(),
+        dirty_cold.db.relation("git_changed_file").unwrap().len()
+    );
 
     // 2. Revert `src/b.ts` back to exact HEAD bytes -> dirty -> clean (`git_changed_file` empty).
     std::fs::write(dir.join("src/b.ts"), orig_b).unwrap();
@@ -1246,7 +1270,9 @@ fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
         .unwrap()
         .set_modified(SystemTime::now() - Duration::from_secs(5))
         .unwrap();
-    let clean_patched = registry.extract_paths(&dir, &[], Some(&cache), &cached_opts).unwrap();
+    let clean_patched = registry
+        .extract_paths(&dir, &[], Some(&cache), &cached_opts)
+        .unwrap();
     let clean_cold = registry.extract_paths(&dir, &[], None, &cold_opts).unwrap();
     assert!(clean_patched
         .db
@@ -1267,13 +1293,21 @@ fn merge_result_does_not_depend_on_arrival_order() {
         // Some files are skipped, as for paths that no extractor handles.
         (index != 2 && index != 5).then(|| FileFacts {
             path: format!("f{index}.rs"),
-            language: if index.is_multiple_of(2) { "rust" } else { "ts" }.to_owned(),
+            language: if index.is_multiple_of(2) {
+                "rust"
+            } else {
+                "ts"
+            }
+            .to_owned(),
             extractor_id: String::new(),
             extractor_version: String::new(),
             content_hash: String::new(),
             facts: vec![RawFact::new(
                 REL_FILE,
-                vec![RawValue::str(format!("f{index}.rs")), RawValue::str("shared")],
+                vec![
+                    RawValue::str(format!("f{index}.rs")),
+                    RawValue::str("shared"),
+                ],
             )],
         })
     };

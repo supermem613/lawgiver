@@ -2325,8 +2325,8 @@ fn decode_typed_fixed_rows<const N: usize>(
     row_count: usize,
     interner_len: usize,
 ) -> Option<Vec<[FactValue; N]>> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let raw_types = read_fact_slice(data, pos, N)?;
     let mut col_types = [0u8; N];
@@ -2460,9 +2460,9 @@ impl FactRelation {
                 2 => RelationStorage::Arity2(vec![[tuple[0], tuple[1]]]),
                 3 => RelationStorage::Arity3(vec![[tuple[0], tuple[1], tuple[2]]]),
                 4 => RelationStorage::Arity4(vec![[tuple[0], tuple[1], tuple[2], tuple[3]]]),
-                5 => {
-                    RelationStorage::Arity5(vec![[tuple[0], tuple[1], tuple[2], tuple[3], tuple[4]]])
-                }
+                5 => RelationStorage::Arity5(vec![[
+                    tuple[0], tuple[1], tuple[2], tuple[3], tuple[4],
+                ]]),
                 6 => RelationStorage::Arity6(vec![[
                     tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5],
                 ]]),
@@ -2640,7 +2640,8 @@ impl FactRelation {
                     let target = evict_sorted[0];
                     let start = v.partition_point(|row| row.first().is_none_or(|&c| c < target));
                     let end = start
-                        + v[start..].partition_point(|row| row.first().is_some_and(|&c| c == target));
+                        + v[start..]
+                            .partition_point(|row| row.first().is_some_and(|&c| c == target));
                     if end > start {
                         v.drain(start..end);
                     }
@@ -2784,7 +2785,11 @@ impl FactDatabase {
         }
     }
 
-    fn intern_raw_into<'a>(&mut self, args: &[RawValue], scratch: &'a mut Vec<FactValue>) -> &'a [FactValue] {
+    fn intern_raw_into<'a>(
+        &mut self,
+        args: &[RawValue],
+        scratch: &'a mut Vec<FactValue>,
+    ) -> &'a [FactValue] {
         scratch.clear();
         for v in args {
             let fv = match v {
@@ -2823,7 +2828,11 @@ impl FactDatabase {
     }
 
     /// Appends all facts from a `FileFacts` bundle without sorting (for bulk load paths).
-    pub fn push_file_facts_unsorted(&mut self, file_facts: &FileFacts, scratch: &mut Vec<FactValue>) {
+    pub fn push_file_facts_unsorted(
+        &mut self,
+        file_facts: &FileFacts,
+        scratch: &mut Vec<FactValue>,
+    ) {
         for fact in &file_facts.facts {
             self.push_raw_unsorted(fact, scratch);
         }

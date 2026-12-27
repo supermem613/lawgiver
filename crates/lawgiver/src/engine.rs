@@ -6,8 +6,8 @@ use lawgiver_core::finding::{Finding, HookDecision, LawLayer, Severity};
 use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache, RawViolation};
 use lawgiver_extract::{
-    check_git_base_ref, preload_snapshot_for_key, validate_workspace_state_with_walk, walk_workspace_files,
-    ExtractOptions, LawDemand, RelationPathFilter, WorkspaceValidationState,
+    check_git_base_ref, preload_snapshot_for_key, validate_workspace_state_with_walk,
+    walk_workspace_files, ExtractOptions, LawDemand, RelationPathFilter, WorkspaceValidationState,
 };
 use lawgiver_extract::{ExternalExtractorSpec, ExtractorRegistry};
 use lawgiver_laws::config::{default_cache_dir, LawgiverConfig};
@@ -374,12 +374,13 @@ pub fn build_law_demands(laws: &[LoadedLaw]) -> Vec<LawDemand> {
                 lang: loaded.program.lang.clone(),
                 relations,
                 relation_filters,
-                callee_filter: loaded.program.callee_filter().map(|compiled| {
-                    RelationPathFilter {
+                callee_filter: loaded
+                    .program
+                    .callee_filter()
+                    .map(|compiled| RelationPathFilter {
                         fingerprint: compiled.fingerprint,
                         matcher: compiled.matcher,
-                    }
-                }),
+                    }),
             })
         })
         .collect()
@@ -421,9 +422,8 @@ pub fn scan(
     // 0. Deterministic findings-result cache fast path for unchanged whole-workspace scans.
     // Bypasses `.dl` parsing, 11+ MB snapshot decoding, Datalog evaluation, and heap teardown
     // whenever config, `.dl` files, workspace files, and git state all match before `safe_cutoff`.
-    let eligible_for_findings_cache = opts.use_cache
-        && opts.paths.is_empty()
-        && perf.mode != PerfMode::Verbose;
+    let eligible_for_findings_cache =
+        opts.use_cache && opts.paths.is_empty() && perf.mode != PerfMode::Verbose;
     let mut early_manifest = None;
     let mut early_cache: Option<FlatCache> = None;
     let mut findings_key: Option<String> = None;

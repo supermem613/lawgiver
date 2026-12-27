@@ -387,9 +387,7 @@ fn find_unignored_dirs(repo_root: &Path, dirs: &[String]) -> Option<Vec<String>>
         let writer = stdin.map(|mut stdin| {
             scope.spawn(move || {
                 for dir in dirs {
-                    if stdin.write_all(dir.as_bytes()).is_err()
-                        || stdin.write_all(&[0]).is_err()
-                    {
+                    if stdin.write_all(dir.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
                         return false;
                     }
                 }
@@ -780,8 +778,7 @@ pub(crate) fn refresh_cached_git_status(
                 .iter()
                 .zip(prev_gitignores.iter())
                 .all(|(a, e)| {
-                    a.rel_path == e.rel_path
-                        && snapshot_stat_matches(a, e, prev_safe_cutoff_secs)
+                    a.rel_path == e.rel_path && snapshot_stat_matches(a, e, prev_safe_cutoff_secs)
                 })
         {
             return None;
@@ -944,7 +941,9 @@ fn patch_porcelain_nul(
     need_changed_lines: bool,
 ) -> Option<(Vec<u8>, bool, Vec<u8>)> {
     let mut records: Vec<(u8, u8, String, Option<String>)> = Vec::new();
-    let mut iter = prev_porcelain.split(|&b| b == 0).filter(|tok| !tok.is_empty());
+    let mut iter = prev_porcelain
+        .split(|&b| b == 0)
+        .filter(|tok| !tok.is_empty());
     while let Some(rec) = iter.next() {
         if rec.len() < 4 || rec[2] != b' ' {
             return None;
@@ -1070,9 +1069,14 @@ mod tests {
         assert!(diff2.is_empty());
 
         // Clean -> touched (still clean) preserves unified diff even when `need_changed_lines` is true.
-        let (porc3, inc3, diff3) =
-            patch_porcelain_nul(b" M src/other.ts\0", true, b"@@ -1 +1 @@\n", &[("src/a.ts", false)], true)
-                .expect("touched clean");
+        let (porc3, inc3, diff3) = patch_porcelain_nul(
+            b" M src/other.ts\0",
+            true,
+            b"@@ -1 +1 @@\n",
+            &[("src/a.ts", false)],
+            true,
+        )
+        .expect("touched clean");
         assert_eq!(porc3, b" M src/other.ts\0");
         assert!(inc3);
         assert_eq!(diff3, b"@@ -1 +1 @@\n");

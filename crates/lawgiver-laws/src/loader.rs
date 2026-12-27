@@ -116,7 +116,10 @@ pub fn collect_law_and_config_manifest(options: &LoadOptions) -> LawConfigManife
     let mut config_manifest = Vec::with_capacity(3);
     if options.include_user_laws {
         let p = user_dir.join("lawgiver.toml");
-        config_manifest.push(stat_snapshot_path(&p, format!("user:{}", p.to_string_lossy())));
+        config_manifest.push(stat_snapshot_path(
+            &p,
+            format!("user:{}", p.to_string_lossy()),
+        ));
     }
     match &options.config_path {
         Some(explicit) => {
@@ -279,11 +282,8 @@ pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws,
         .filter(|l| l.locked)
         .map(|l| l.program.id.clone())
         .collect();
-    let effective_params = build_effective_params(
-        user_config.as_ref(),
-        repo_config.as_ref(),
-        &locked_ids,
-    );
+    let effective_params =
+        build_effective_params(user_config.as_ref(), repo_config.as_ref(), &locked_ids);
 
     let law_set = deduplicate_laws(candidates);
 
@@ -479,17 +479,18 @@ fn load_dl_dir(dir: &Path) -> Result<Vec<(PathBuf, lawgiver_datalog::ast::LawPro
     files.sort();
 
     use rayon::prelude::*;
-    let load_one = |path: PathBuf| -> Result<(PathBuf, Vec<lawgiver_datalog::ast::LawProgram>), LawsError> {
-        let raw = fs::read_to_string(&path).map_err(|source| LawsError::Io {
-            path: path.to_string_lossy().to_string(),
-            source,
-        })?;
-        let parsed = parse_laws(&raw).map_err(|source| LawsError::Datalog {
-            path: path.to_string_lossy().to_string(),
-            source,
-        })?;
-        Ok((path, parsed))
-    };
+    let load_one =
+        |path: PathBuf| -> Result<(PathBuf, Vec<lawgiver_datalog::ast::LawProgram>), LawsError> {
+            let raw = fs::read_to_string(&path).map_err(|source| LawsError::Io {
+                path: path.to_string_lossy().to_string(),
+                source,
+            })?;
+            let parsed = parse_laws(&raw).map_err(|source| LawsError::Datalog {
+                path: path.to_string_lossy().to_string(),
+                source,
+            })?;
+            Ok((path, parsed))
+        };
     let parsed_files: Result<Vec<_>, LawsError> = if files.len() >= 4 {
         files.into_par_iter().map(load_one).collect()
     } else {

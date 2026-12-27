@@ -4,7 +4,6 @@ use lawgiver_core::facts::{
     REL_DATA_SCALAR, REL_DATA_VALUE, REL_YAML_ANCHOR,
 };
 
-
 /// Precomputed byte offsets of line starts for O(log N) byte-offset-to-1-based-line conversion.
 pub struct LineIndex {
     line_starts: Vec<usize>,

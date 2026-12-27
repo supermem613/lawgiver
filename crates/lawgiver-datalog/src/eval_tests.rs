@@ -634,7 +634,10 @@ violation(F, L, C, Callee) :-
 "#,
     )
     .expect("parse");
-    assert_eq!(evaluate_law(&negated_absent[0], &db).expect("eval").len(), 2);
+    assert_eq!(
+        evaluate_law(&negated_absent[0], &db).expect("eval").len(),
+        2
+    );
 
     // An invalid regex in the same clause must still error even when ExactAny short-circuits.
     let invalid = parse_laws(
@@ -700,7 +703,10 @@ violation(From, 1, 1, Target) :-
         .iter()
         .map(|h| (h.file.as_str(), h.symbol.as_str()))
         .collect();
-    assert_eq!(pairs, vec![("a.ts", "t2.ts"), ("b.ts", "t2.ts"), ("c.ts", "t2.ts")]);
+    assert_eq!(
+        pairs,
+        vec![("a.ts", "t2.ts"), ("b.ts", "t2.ts"), ("c.ts", "t2.ts")]
+    );
 }
 
 #[test]
@@ -784,7 +790,11 @@ fn dead_var_in_place_semi_join_and_sym_memo_reuse_preserve_semantics() {
     // predicate results across clauses in the same law.
     for i in 0..600 {
         let file = format!("src/mod_{}.ts", i % 10);
-        let callee = if i == 5 { "writeFileSync" } else { "readFileSync" };
+        let callee = if i == 5 {
+            "writeFileSync"
+        } else {
+            "readFileSync"
+        };
         db.insert_raw(&RawFact::new(
             "call",
             vec![

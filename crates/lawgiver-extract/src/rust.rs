@@ -877,7 +877,10 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let start = item_start(
             &node.attrs,
             None,
-            &[node.defaultness.map(|t| t.span), node.unsafety.map(|t| t.span)],
+            &[
+                node.defaultness.map(|t| t.span),
+                node.unsafety.map(|t| t.span),
+            ],
             node.impl_token.span,
         );
         for attr in &node.attrs {
@@ -908,7 +911,10 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let start = item_start(
             &node.attrs,
             Some(&node.vis),
-            &[node.unsafety.map(|t| t.span), node.auto_token.map(|t| t.span)],
+            &[
+                node.unsafety.map(|t| t.span),
+                node.auto_token.map(|t| t.span),
+            ],
             node.trait_token.span,
         );
         for attr in &node.attrs {
@@ -993,13 +999,8 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             .as_ref()
             .map(|b| Self::span_lines(b.brace_token.span.join()))
             .unwrap_or(1);
-        let (prev_in_test, prev_fn) = self.record_fn_signature(
-            &node.sig,
-            &node.attrs,
-            node.sig.span(),
-            false,
-            body_lines,
-        );
+        let (prev_in_test, prev_fn) =
+            self.record_fn_signature(&node.sig, &node.attrs, node.sig.span(), false, body_lines);
         if let Some(block) = &node.default {
             self.visit_block(block);
         }
@@ -1018,7 +1019,12 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         if self.facts.wants(REL_RUST_PATH_REF) {
             let (resolved, _) = self.resolve_path_with_flag(&node.path);
             let context = if self.in_fn_param { "fn_param" } else { "type" };
-            self.push_path_ref(path_start(&node.path), &resolved, context, self.borrowed_depth > 0);
+            self.push_path_ref(
+                path_start(&node.path),
+                &resolved,
+                context,
+                self.borrowed_depth > 0,
+            );
         }
         visit::visit_type_path(self, node);
     }
@@ -1591,10 +1597,7 @@ fn collect_cfg_tokens(tokens: TokenStream, out: &mut Vec<String>) {
                 if idx + 2 < items.len() {
                     if let TokenTree::Punct(p) = &items[idx + 1] {
                         if p.as_char() == '=' {
-                            let val = items[idx + 2]
-                                .to_string()
-                                .trim_matches('"')
-                                .to_owned();
+                            let val = items[idx + 2].to_string().trim_matches('"').to_owned();
                             out.push(format!("{name}={val}"));
                             idx += 3;
                             continue;

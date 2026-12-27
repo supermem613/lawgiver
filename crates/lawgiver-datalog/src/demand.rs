@@ -134,7 +134,11 @@ impl CompiledAtom {
             }
             CompiledAtom::GlobMatch { negated, pattern } => (*negated, glob_matches(path, pattern)),
         };
-        if negated { !hit } else { hit }
+        if negated {
+            !hit
+        } else {
+            hit
+        }
     }
 }
 

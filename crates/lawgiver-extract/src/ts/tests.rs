@@ -284,7 +284,11 @@ fn extracts_dynamic_literal_import_and_ts_call_args() {
         .collect();
     assert!(imports.contains(&"./lazy-panel"));
     assert!(imports.contains(&"@/features/modal"));
-    assert_eq!(imports.len(), 2, "non-literal dynamic import must not emit import()");
+    assert_eq!(
+        imports.len(),
+        2,
+        "non-literal dynamic import must not emit import()"
+    );
 
     let call_args: Vec<(i64, &str, &str)> = facts
         .iter()

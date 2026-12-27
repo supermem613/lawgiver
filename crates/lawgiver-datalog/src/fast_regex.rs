@@ -80,7 +80,9 @@ impl CompiledRegex {
                 delim_prefixed,
             } => {
                 needles.iter().any(|n| haystack.starts_with(n.as_str()))
-                    || delim_prefixed.iter().any(|dn| haystack.contains(dn.as_str()))
+                    || delim_prefixed
+                        .iter()
+                        .any(|dn| haystack.contains(dn.as_str()))
             }
             Self::DelimTokenAny { tokens, delim } => haystack
                 .split(delim.as_str())
@@ -173,8 +175,7 @@ fn try_compile_fast(pattern: &str) -> Option<CompiledRegex> {
             // 5. `(^|<D>)<U>` — needle at start of string or immediately after delimiter.
             if let Some(needles) = parse_literal_union(after_start) {
                 if needles.len().saturating_mul(start_delims.len()) <= MAX_EXPANDED_BRANCHES {
-                    let mut delim_prefixed =
-                        Vec::with_capacity(needles.len() * start_delims.len());
+                    let mut delim_prefixed = Vec::with_capacity(needles.len() * start_delims.len());
                     for d in &start_delims {
                         for n in &needles {
                             delim_prefixed.push(format!("{d}{n}"));
@@ -388,10 +389,7 @@ fn find_matching_paren(after_open: &str) -> Option<usize> {
 /// escaped punctuation, and optional literal groups `(foo)?`) into its exact finite set of matched
 /// strings. Returns `None` on any non-literal regex syntax or branch count exceeding the cap.
 fn parse_literal_union(input: &str) -> Option<Vec<String>> {
-    let mut parser = LitParser {
-        src: input,
-        pos: 0,
-    };
+    let mut parser = LitParser { src: input, pos: 0 };
     let out = parser.parse_alt()?;
     if parser.pos != parser.src.len() {
         return None;
@@ -492,9 +490,7 @@ impl<'a> LitParser<'a> {
                             break;
                         }
                         // Reject negated classes, ranges, escapes, or nested brackets.
-                        if (chars.is_empty() && cb == b'^')
-                            || matches!(cb, b'-' | b'\\' | b'[')
-                        {
+                        if (chars.is_empty() && cb == b'^') || matches!(cb, b'-' | b'\\' | b'[') {
                             return None;
                         }
                         let ch = self.src[self.pos..].chars().next()?;

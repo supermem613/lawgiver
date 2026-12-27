@@ -37,9 +37,10 @@ use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     relation_has_file_col0, ColumnSpec, FactDatabase, FactRelation, FactValue, FileFacts, RawFact,
     RawValue, RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
-    ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL, REL_CALL_EDGE, REL_DATA_VALUE, REL_DIR_ENTRY_COUNT,
-    REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_IMPORT,
-    REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
+    ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL, REL_CALL_EDGE, REL_DATA_VALUE,
+    REL_DIR_ENTRY_COUNT, REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE,
+    REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE,
+    REL_REPO_FILE, REL_SCC,
 };
 use lawgiver_core::graph::{
     compute_dir_entry_counts, compute_import_sccs_with_aliases, PathAliasRule,
@@ -511,14 +512,14 @@ pub fn validate_workspace_state_with_walk(
         return (false, timings);
     }
 
-    let files_valid = walk
-        .files
-        .iter()
-        .zip(state.file_manifest.iter())
-        .all(|(candidate, expected)| {
-            candidate.rel_path == expected.rel_path
-                && snapshot_stat_matches(&candidate.stat, expected, safe_cutoff_secs)
-        });
+    let files_valid =
+        walk.files
+            .iter()
+            .zip(state.file_manifest.iter())
+            .all(|(candidate, expected)| {
+                candidate.rel_path == expected.rel_path
+                    && snapshot_stat_matches(&candidate.stat, expected, safe_cutoff_secs)
+            });
     if !files_valid {
         return (false, timings);
     }
@@ -864,130 +865,127 @@ impl ExtractorRegistry {
                 collect_git_diff_raw(&repo_root, base_ref.as_deref(), need_git_changed_line)
             })
         };
-        let (walk, pending_git_diff) =
-            if snapshot_key.is_some() && options.git_base_ref.is_none() {
-                let matching_preloaded = preloaded_snapshot.and_then(|(k, p)| {
-                    if snapshot_key.as_deref() == Some(k.as_str()) {
-                        Some((p.bytes, p.header))
-                    } else {
-                        None
+        let (walk, pending_git_diff) = if snapshot_key.is_some() && options.git_base_ref.is_none() {
+            let matching_preloaded = preloaded_snapshot.and_then(|(k, p)| {
+                if snapshot_key.as_deref() == Some(k.as_str()) {
+                    Some((p.bytes, p.header))
+                } else {
+                    None
+                }
+            });
+            let (walk_res, preloaded_snap) = match (pre_walk, matching_preloaded) {
+                (Some(walk), Some(snap)) => (Ok(walk), Some(snap)),
+                (Some(walk), None) => {
+                    let t_pre = collect_timings.then(std::time::Instant::now);
+                    let snap = snapshot_key
+                        .as_deref()
+                        .and_then(|key| preload_workspace_snapshot(cache?, key));
+                    if let Some(t0) = t_pre {
+                        timings.push(ExtractPhaseSample {
+                            name: "extract.preload_only",
+                            duration: t0.elapsed(),
+                            detail: None,
+                        });
                     }
-                });
-                let (walk_res, preloaded_snap) = match (pre_walk, matching_preloaded) {
-                    (Some(walk), Some(snap)) => (Ok(walk), Some(snap)),
-                    (Some(walk), None) => {
-                        let t_pre = collect_timings.then(std::time::Instant::now);
-                        let snap = snapshot_key
-                            .as_deref()
-                            .and_then(|key| preload_workspace_snapshot(cache?, key));
-                        if let Some(t0) = t_pre {
-                            timings.push(ExtractPhaseSample {
-                                name: "extract.preload_only",
-                                duration: t0.elapsed(),
-                                detail: None,
-                            });
-                        }
-                        (Ok(walk), snap)
+                    (Ok(walk), snap)
+                }
+                (None, Some(snap)) => {
+                    let t_w = collect_timings.then(std::time::Instant::now);
+                    let w =
+                        collect_files_with_walk(repo_root, targets, &exclude_set, &dir_prune_set);
+                    if let Some(t0) = t_w {
+                        timings.push(ExtractPhaseSample {
+                            name: "extract.walk_only",
+                            duration: t0.elapsed(),
+                            detail: None,
+                        });
                     }
-                    (None, Some(snap)) => {
-                        let t_w = collect_timings.then(std::time::Instant::now);
-                        let w = collect_files_with_walk(
+                    (w, Some(snap))
+                }
+                (None, None) => {
+                    let t_par = collect_timings.then(std::time::Instant::now);
+                    let mut walk_dur = std::time::Duration::ZERO;
+                    let mut preload_dur = std::time::Duration::ZERO;
+                    let (walk_res, preloaded_snap) = std::thread::scope(|scope| {
+                        let snap_handle = scope.spawn(|| {
+                            let t0 = collect_timings.then(std::time::Instant::now);
+                            let res = snapshot_key
+                                .as_deref()
+                                .and_then(|key| preload_workspace_snapshot(cache?, key));
+                            let elapsed = t0.map(|t| t.elapsed()).unwrap_or_default();
+                            (res, elapsed)
+                        });
+                        let tw = collect_timings.then(std::time::Instant::now);
+                        let walk_res = collect_files_with_walk(
                             repo_root,
                             targets,
                             &exclude_set,
                             &dir_prune_set,
                         );
-                        if let Some(t0) = t_w {
-                            timings.push(ExtractPhaseSample {
-                                name: "extract.walk_only",
-                                duration: t0.elapsed(),
-                                detail: None,
-                            });
+                        if let Some(t) = tw {
+                            walk_dur = t.elapsed();
                         }
-                        (w, Some(snap))
-                    }
-                    (None, None) => {
-                        let t_par = collect_timings.then(std::time::Instant::now);
-                        let mut walk_dur = std::time::Duration::ZERO;
-                        let mut preload_dur = std::time::Duration::ZERO;
-                        let (walk_res, preloaded_snap) = std::thread::scope(|scope| {
-                            let snap_handle = scope.spawn(|| {
-                                let t0 = collect_timings.then(std::time::Instant::now);
-                                let res = snapshot_key
-                                    .as_deref()
-                                    .and_then(|key| preload_workspace_snapshot(cache?, key));
-                                let elapsed = t0.map(|t| t.elapsed()).unwrap_or_default();
-                                (res, elapsed)
-                            });
-                            let tw = collect_timings.then(std::time::Instant::now);
-                            let walk_res = collect_files_with_walk(
-                                repo_root,
-                                targets,
-                                &exclude_set,
-                                &dir_prune_set,
-                            );
-                            if let Some(t) = tw {
-                                walk_dur = t.elapsed();
-                            }
-                            let (snap_opt, p_elapsed) = snap_handle
-                                .join()
-                                .ok()
-                                .unwrap_or((None, std::time::Duration::ZERO));
-                            preload_dur = p_elapsed;
-                            (walk_res, snap_opt)
-                        });
-                        if let Some(t0) = t_par {
-                            timings.push(ExtractPhaseSample {
-                                name: "extract.walk_and_preload",
-                                duration: t0.elapsed(),
-                                detail: Some(format!(
-                                    "walk={:.2}ms preload={:.2}ms",
-                                    walk_dur.as_secs_f64() * 1000.0,
-                                    preload_dur.as_secs_f64() * 1000.0,
-                                )),
-                            });
-                        }
-                        (walk_res, preloaded_snap)
-                    }
-                };
-                let walk = walk_res?;
-                let t_cls = collect_timings.then(std::time::Instant::now);
-                let need_call_edge = demanded_relations
-                    .as_ref()
-                    .is_none_or(|s| s.contains(REL_CALL_EDGE));
-                let snap_outcome = match preloaded_snap {
-                    Some((bytes, header)) => classify_preloaded_snapshot(
-                        bytes,
-                        header,
-                        repo_root,
-                        &walk.files,
-                        !need_call_edge,
-                    ),
-                    None => PreloadedSnapshotOutcome::FullRebuild,
-                };
-                if let Some(t0) = t_cls {
-                    let detail = match &snap_outcome {
-                        PreloadedSnapshotOutcome::ExactHit(_) => "exact_hit".to_owned(),
-                        PreloadedSnapshotOutcome::Patchable(p) => format!(
-                            "patchable(+{} ~{} -{})",
-                            p.added_indices.len(),
-                            p.modified_indices.len(),
-                            p.removed_paths.len()
-                        ),
-                        PreloadedSnapshotOutcome::FullRebuild => "full_rebuild".to_owned(),
-                    };
-                    timings.push(ExtractPhaseSample {
-                        name: "extract.classify",
-                        duration: t0.elapsed(),
-                        detail: Some(detail),
+                        let (snap_opt, p_elapsed) = snap_handle
+                            .join()
+                            .ok()
+                            .unwrap_or((None, std::time::Duration::ZERO));
+                        preload_dur = p_elapsed;
+                        (walk_res, snap_opt)
                     });
+                    if let Some(t0) = t_par {
+                        timings.push(ExtractPhaseSample {
+                            name: "extract.walk_and_preload",
+                            duration: t0.elapsed(),
+                            detail: Some(format!(
+                                "walk={:.2}ms preload={:.2}ms",
+                                walk_dur.as_secs_f64() * 1000.0,
+                                preload_dur.as_secs_f64() * 1000.0,
+                            )),
+                        });
+                    }
+                    (walk_res, preloaded_snap)
                 }
+            };
+            let walk = walk_res?;
+            let t_cls = collect_timings.then(std::time::Instant::now);
+            let need_call_edge = demanded_relations
+                .as_ref()
+                .is_none_or(|s| s.contains(REL_CALL_EDGE));
+            let snap_outcome = match preloaded_snap {
+                Some((bytes, header)) => classify_preloaded_snapshot(
+                    bytes,
+                    header,
+                    repo_root,
+                    &walk.files,
+                    !need_call_edge,
+                ),
+                None => PreloadedSnapshotOutcome::FullRebuild,
+            };
+            if let Some(t0) = t_cls {
+                let detail = match &snap_outcome {
+                    PreloadedSnapshotOutcome::ExactHit(_) => "exact_hit".to_owned(),
+                    PreloadedSnapshotOutcome::Patchable(p) => format!(
+                        "patchable(+{} ~{} -{})",
+                        p.added_indices.len(),
+                        p.modified_indices.len(),
+                        p.removed_paths.len()
+                    ),
+                    PreloadedSnapshotOutcome::FullRebuild => "full_rebuild".to_owned(),
+                };
+                timings.push(ExtractPhaseSample {
+                    name: "extract.classify",
+                    duration: t0.elapsed(),
+                    detail: Some(detail),
+                });
+            }
 
-                match snap_outcome {
-                    PreloadedSnapshotOutcome::ExactHit(snap) => {
-                        if !need_git_diff {
-                            let validation = snapshot_key.as_ref().map(|snap_key| {
-                                WorkspaceValidationState {
+            match snap_outcome {
+                PreloadedSnapshotOutcome::ExactHit(snap) => {
+                    if !need_git_diff {
+                        let validation =
+                            snapshot_key
+                                .as_ref()
+                                .map(|snap_key| WorkspaceValidationState {
                                     written_at_secs: snap.header.written_at_secs,
                                     snapshot_key: snap_key.clone(),
                                     exclude_globs: options.exclude_globs.clone(),
@@ -996,56 +994,57 @@ impl ExtractorRegistry {
                                     need_git_diff: false,
                                     need_git_changed_line: false,
                                     git_status: None,
-                                }
-                            });
-                            if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                                decode_workspace_snapshot_body(snap, collect_timings, &mut timings)
-                            {
-                                if need_base_data {
-                                    self.extract_git_base_data_facts(repo_root, None, &mut db)?;
-                                }
-                                return Ok(ExtractOutput {
-                                    db,
-                                    files_scanned,
-                                    files_skipped,
-                                    cache_stats: CacheStats {
-                                        hits: files_scanned,
-                                        misses: 0,
-                                        writes: 0,
-                                    },
-                                    languages_seen,
-                                    timings,
-                                    validation,
                                 });
+                        if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
+                            decode_workspace_snapshot_body(snap, collect_timings, &mut timings)
+                        {
+                            if need_base_data {
+                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
                             }
-                        } else if let Some(cached_git) = {
-                            let t_gv = collect_timings.then(std::time::Instant::now);
-                            let res = snap.header.git_status.as_ref().filter(|g| {
-                                git_index::validate_cached_git_status(
-                                    repo_root,
-                                    g,
-                                    &walk,
-                                    need_git_changed_line,
-                                    snap.safe_cutoff,
-                                )
+                            return Ok(ExtractOutput {
+                                db,
+                                files_scanned,
+                                files_skipped,
+                                cache_stats: CacheStats {
+                                    hits: files_scanned,
+                                    misses: 0,
+                                    writes: 0,
+                                },
+                                languages_seen,
+                                timings,
+                                validation,
                             });
-                            if let Some(t0) = t_gv {
-                                timings.push(ExtractPhaseSample {
-                                    name: "extract.validate_git",
-                                    duration: t0.elapsed(),
-                                    detail: Some(if res.is_some() { "hit" } else { "miss" }.to_owned()),
-                                });
-                            }
-                            res
-                        } {
-                            let collected = CollectedGitDiff {
-                                name_status_nul: None,
-                                porcelain_nul: Some((cached_git.porcelain_nul.clone(), false)),
-                                unified_diff: need_git_changed_line
-                                    .then(|| cached_git.unified_diff.clone()),
-                            };
-                            let validation = snapshot_key.as_ref().map(|snap_key| {
-                                WorkspaceValidationState {
+                        }
+                    } else if let Some(cached_git) = {
+                        let t_gv = collect_timings.then(std::time::Instant::now);
+                        let res = snap.header.git_status.as_ref().filter(|g| {
+                            git_index::validate_cached_git_status(
+                                repo_root,
+                                g,
+                                &walk,
+                                need_git_changed_line,
+                                snap.safe_cutoff,
+                            )
+                        });
+                        if let Some(t0) = t_gv {
+                            timings.push(ExtractPhaseSample {
+                                name: "extract.validate_git",
+                                duration: t0.elapsed(),
+                                detail: Some(if res.is_some() { "hit" } else { "miss" }.to_owned()),
+                            });
+                        }
+                        res
+                    } {
+                        let collected = CollectedGitDiff {
+                            name_status_nul: None,
+                            porcelain_nul: Some((cached_git.porcelain_nul.clone(), false)),
+                            unified_diff: need_git_changed_line
+                                .then(|| cached_git.unified_diff.clone()),
+                        };
+                        let validation =
+                            snapshot_key
+                                .as_ref()
+                                .map(|snap_key| WorkspaceValidationState {
                                     written_at_secs: snap.header.written_at_secs,
                                     snapshot_key: snap_key.clone(),
                                     exclude_globs: options.exclude_globs.clone(),
@@ -1054,112 +1053,109 @@ impl ExtractorRegistry {
                                     need_git_diff,
                                     need_git_changed_line,
                                     git_status: Some(strip_git_payloads(cached_git)),
-                                }
-                            });
-                            if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                                decode_workspace_snapshot_body(snap, collect_timings, &mut timings)
-                            {
-                                let t_apply = collect_timings.then(std::time::Instant::now);
-                                apply_collected_git_diff(&options.changed_files, &collected, &mut db);
-                                if let Some(t0) = t_apply {
-                                    timings.push(ExtractPhaseSample {
-                                        name: "extract.apply_git",
-                                        duration: t0.elapsed(),
-                                        detail: None,
-                                    });
-                                }
-                                if need_base_data {
-                                    self.extract_git_base_data_facts(repo_root, None, &mut db)?;
-                                }
-                                return Ok(ExtractOutput {
-                                    db,
-                                    files_scanned,
-                                    files_skipped,
-                                    cache_stats: CacheStats {
-                                        hits: files_scanned,
-                                        misses: 0,
-                                        writes: 0,
-                                    },
-                                    languages_seen,
-                                    timings,
-                                    validation,
+                                });
+                        if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
+                            decode_workspace_snapshot_body(snap, collect_timings, &mut timings)
+                        {
+                            let t_apply = collect_timings.then(std::time::Instant::now);
+                            apply_collected_git_diff(&options.changed_files, &collected, &mut db);
+                            if let Some(t0) = t_apply {
+                                timings.push(ExtractPhaseSample {
+                                    name: "extract.apply_git",
+                                    duration: t0.elapsed(),
+                                    detail: None,
                                 });
                             }
-                        } else {
-                            // Workspace FactDatabase is fresh, only git status needs refreshing:
-                            // overlap snapshot body decode with live git status/diff, then persist
-                            // the refreshed CachedGitStatus so subsequent runs skip `git.exe`.
-                            let refresh_manifest = snap.header.file_manifest.clone();
-                            let refresh_extra = snap.header.extra_manifest.clone();
-                            let prev_git_status = snap.header.git_status.clone();
-                            let prev_safe_cutoff = snap.safe_cutoff;
-                            let (decoded_opt, git_res) = std::thread::scope(|scope| {
-                                let git_handle = scope.spawn(|| {
-                                    collect_git_diff_raw(repo_root, None, need_git_changed_line)
-                                });
-                                let decoded = decode_workspace_snapshot_body(
-                                    snap,
-                                    collect_timings,
-                                    &mut timings,
-                                );
-                                let git_res = match git_handle.join() {
-                                    Ok(res) => res,
-                                    Err(_) => Ok(CollectedGitDiff::default()),
-                                };
-                                (decoded, git_res)
+                            if need_base_data {
+                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
+                            }
+                            return Ok(ExtractOutput {
+                                db,
+                                files_scanned,
+                                files_skipped,
+                                cache_stats: CacheStats {
+                                    hits: files_scanned,
+                                    misses: 0,
+                                    writes: 0,
+                                },
+                                languages_seen,
+                                timings,
+                                validation,
                             });
-                            let collected = git_res?;
-                            if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
-                                decoded_opt
-                            {
-                                let mut refreshed_git_validation = None;
-                                if let (Some(cache), Some(ref snap_key)) = (cache, &snapshot_key) {
-                                    let fresh_git = build_git_status_for_snapshot(
-                                        repo_root,
-                                        &walk,
-                                        need_git_changed_line,
-                                        &collected,
-                                        prev_git_status.as_ref().map(|g| (g, prev_safe_cutoff)),
-                                        || git_index::find_unignored_extras(repo_root, &walk),
+                        }
+                    } else {
+                        // Workspace FactDatabase is fresh, only git status needs refreshing:
+                        // overlap snapshot body decode with live git status/diff, then persist
+                        // the refreshed CachedGitStatus so subsequent runs skip `git.exe`.
+                        let refresh_manifest = snap.header.file_manifest.clone();
+                        let refresh_extra = snap.header.extra_manifest.clone();
+                        let prev_git_status = snap.header.git_status.clone();
+                        let prev_safe_cutoff = snap.safe_cutoff;
+                        let (decoded_opt, git_res) = std::thread::scope(|scope| {
+                            let git_handle = scope.spawn(|| {
+                                collect_git_diff_raw(repo_root, None, need_git_changed_line)
+                            });
+                            let decoded =
+                                decode_workspace_snapshot_body(snap, collect_timings, &mut timings);
+                            let git_res = match git_handle.join() {
+                                Ok(res) => res,
+                                Err(_) => Ok(CollectedGitDiff::default()),
+                            };
+                            (decoded, git_res)
+                        });
+                        let collected = git_res?;
+                        if let Some((mut db, files_scanned, files_skipped, languages_seen)) =
+                            decoded_opt
+                        {
+                            let mut refreshed_git_validation = None;
+                            if let (Some(cache), Some(ref snap_key)) = (cache, &snapshot_key) {
+                                let fresh_git = build_git_status_for_snapshot(
+                                    repo_root,
+                                    &walk,
+                                    need_git_changed_line,
+                                    &collected,
+                                    prev_git_status.as_ref().map(|g| (g, prev_safe_cutoff)),
+                                    || git_index::find_unignored_extras(repo_root, &walk),
+                                );
+                                if let Some(ref cached_git) = fresh_git {
+                                    refreshed_git_validation = Some(strip_git_payloads(cached_git));
+                                    let t_enc = collect_timings.then(std::time::Instant::now);
+                                    let encoded = encode_workspace_snapshot_with_git(
+                                        WorkspaceSnapshotInput {
+                                            written_at: snapshot_started,
+                                            files_scanned,
+                                            files_skipped,
+                                            languages_seen: &languages_seen,
+                                            file_manifest: &refresh_manifest,
+                                            extra_manifest: &refresh_extra,
+                                            git_status: Some(cached_git),
+                                        },
+                                        &db,
                                     );
-                                    if let Some(ref cached_git) = fresh_git {
-                                        refreshed_git_validation =
-                                            Some(strip_git_payloads(cached_git));
-                                        let t_enc = collect_timings.then(std::time::Instant::now);
-                                        let encoded = encode_workspace_snapshot_with_git(
-                                            WorkspaceSnapshotInput {
-                                                written_at: snapshot_started,
-                                                files_scanned,
-                                                files_skipped,
-                                                languages_seen: &languages_seen,
-                                                file_manifest: &refresh_manifest,
-                                                extra_manifest: &refresh_extra,
-                                                git_status: Some(cached_git),
-                                            },
-                                            &db,
-                                        );
-                                        let t_wr = collect_timings.then(std::time::Instant::now);
-                                        let _ = cache.write_snapshot_bytes(snap_key, &encoded);
-                                        if let (Some(t0), Some(tw)) = (t_enc, t_wr) {
-                                            timings.push(ExtractPhaseSample {
-                                                name: "extract.encode_snapshot",
-                                                duration: t0.elapsed(),
-                                                detail: Some(format!(
-                                                    "bytes={}KB encode={:.2}ms write={:.2}ms",
-                                                    encoded.len() / 1024,
-                                                    tw.duration_since(t0).as_secs_f64() * 1000.0,
-                                                    tw.elapsed().as_secs_f64() * 1000.0,
-                                                )),
-                                            });
-                                        }
+                                    let t_wr = collect_timings.then(std::time::Instant::now);
+                                    let _ = cache.write_snapshot_bytes(snap_key, &encoded);
+                                    if let (Some(t0), Some(tw)) = (t_enc, t_wr) {
+                                        timings.push(ExtractPhaseSample {
+                                            name: "extract.encode_snapshot",
+                                            duration: t0.elapsed(),
+                                            detail: Some(format!(
+                                                "bytes={}KB encode={:.2}ms write={:.2}ms",
+                                                encoded.len() / 1024,
+                                                tw.duration_since(t0).as_secs_f64() * 1000.0,
+                                                tw.elapsed().as_secs_f64() * 1000.0,
+                                            )),
+                                        });
                                     }
                                 }
-                                apply_collected_git_diff(&options.changed_files, &collected, &mut db);
-                                if need_base_data {
-                                    self.extract_git_base_data_facts(repo_root, None, &mut db)?;
-                                }
-                                let validation = snapshot_key.as_ref().map(|snap_key| {
-                                    WorkspaceValidationState {
+                            }
+                            apply_collected_git_diff(&options.changed_files, &collected, &mut db);
+                            if need_base_data {
+                                self.extract_git_base_data_facts(repo_root, None, &mut db)?;
+                            }
+                            let validation =
+                                snapshot_key
+                                    .as_ref()
+                                    .map(|snap_key| WorkspaceValidationState {
                                         written_at_secs: snapshot_started_secs,
                                         snapshot_key: snap_key.clone(),
                                         exclude_globs: options.exclude_globs.clone(),
@@ -1168,103 +1164,94 @@ impl ExtractorRegistry {
                                         need_git_diff,
                                         need_git_changed_line,
                                         git_status: refreshed_git_validation,
-                                    }
-                                });
-                                return Ok(ExtractOutput {
-                                    db,
-                                    files_scanned,
-                                    files_skipped,
-                                    cache_stats: CacheStats {
-                                        hits: files_scanned,
-                                        misses: 0,
-                                        writes: 0,
-                                    },
-                                    languages_seen,
-                                    timings,
-                                    validation,
-                                });
-                            }
+                                    });
+                            return Ok(ExtractOutput {
+                                db,
+                                files_scanned,
+                                files_skipped,
+                                cache_stats: CacheStats {
+                                    hits: files_scanned,
+                                    misses: 0,
+                                    writes: 0,
+                                },
+                                languages_seen,
+                                timings,
+                                validation,
+                            });
                         }
                     }
-                    PreloadedSnapshotOutcome::Patchable(patch) => {
-                        let patch_ctx = PatchExtractCtx {
-                            repo_root,
-                            walk: &walk,
-                            cache,
-                            snapshot_key: snapshot_key.as_deref(),
-                            snapshot_started,
-                            options,
-                            demanded_relations: demanded_relations.as_ref(),
-                            need_scc,
-                            need_repo_file,
-                            need_dir_entry_count,
-                            need_git_diff,
-                            need_git_changed_line,
-                            need_base_data,
-                        };
-                        if let Some(output) = self.apply_incremental_snapshot_patch(
-                            &patch_ctx,
-                            patch,
-                            &mut timings,
-                        )? {
-                            return Ok(output);
-                        }
-                    }
-                    PreloadedSnapshotOutcome::FullRebuild => {}
                 }
-
-                (walk, None)
-            } else {
-                // Overlap read-only git status/diff subprocesses with directory walking and
-                // workspace snapshot loading when `-r <ref>` or non-snapshot scans are active.
-                let pending_git_diff = need_git_diff.then(spawn_git_diff);
-                let walk = match pre_walk {
-                    Some(walk) => walk,
-                    None => collect_files_with_walk(
+                PreloadedSnapshotOutcome::Patchable(patch) => {
+                    let patch_ctx = PatchExtractCtx {
                         repo_root,
-                        targets,
-                        &exclude_set,
-                        &dir_prune_set,
-                    )?,
-                };
-                let loaded_snap = match (cache, &snapshot_key) {
-                    (Some(cache), Some(snap_key)) => {
-                        validate_workspace_snapshot(cache, snap_key, repo_root, &walk.files)
-                            .and_then(|snap| {
-                                decode_workspace_snapshot_body(snap, false, &mut Vec::new())
-                            })
+                        walk: &walk,
+                        cache,
+                        snapshot_key: snapshot_key.as_deref(),
+                        snapshot_started,
+                        options,
+                        demanded_relations: demanded_relations.as_ref(),
+                        need_scc,
+                        need_repo_file,
+                        need_dir_entry_count,
+                        need_git_diff,
+                        need_git_changed_line,
+                        need_base_data,
+                    };
+                    if let Some(output) =
+                        self.apply_incremental_snapshot_patch(&patch_ctx, patch, &mut timings)?
+                    {
+                        return Ok(output);
                     }
-                    _ => None,
-                };
-
-                if let Some((mut db, files_scanned, files_skipped, languages_seen)) = loaded_snap {
-                    if let Some(collected) = pending_git_diff.map(join_git_diff).transpose()? {
-                        apply_collected_git_diff(&options.changed_files, &collected, &mut db);
-                    }
-                    if need_base_data {
-                        self.extract_git_base_data_facts(
-                            repo_root,
-                            options.git_base_ref.as_deref(),
-                            &mut db,
-                        )?;
-                    }
-                    return Ok(ExtractOutput {
-                        db,
-                        files_scanned,
-                        files_skipped,
-                        cache_stats: CacheStats {
-                            hits: files_scanned,
-                            misses: 0,
-                            writes: 0,
-                        },
-                        languages_seen,
-                        timings,
-                        validation: None,
-                    });
                 }
+                PreloadedSnapshotOutcome::FullRebuild => {}
+            }
 
-                (walk, pending_git_diff)
+            (walk, None)
+        } else {
+            // Overlap read-only git status/diff subprocesses with directory walking and
+            // workspace snapshot loading when `-r <ref>` or non-snapshot scans are active.
+            let pending_git_diff = need_git_diff.then(spawn_git_diff);
+            let walk = match pre_walk {
+                Some(walk) => walk,
+                None => collect_files_with_walk(repo_root, targets, &exclude_set, &dir_prune_set)?,
             };
+            let loaded_snap = match (cache, &snapshot_key) {
+                (Some(cache), Some(snap_key)) => {
+                    validate_workspace_snapshot(cache, snap_key, repo_root, &walk.files).and_then(
+                        |snap| decode_workspace_snapshot_body(snap, false, &mut Vec::new()),
+                    )
+                }
+                _ => None,
+            };
+
+            if let Some((mut db, files_scanned, files_skipped, languages_seen)) = loaded_snap {
+                if let Some(collected) = pending_git_diff.map(join_git_diff).transpose()? {
+                    apply_collected_git_diff(&options.changed_files, &collected, &mut db);
+                }
+                if need_base_data {
+                    self.extract_git_base_data_facts(
+                        repo_root,
+                        options.git_base_ref.as_deref(),
+                        &mut db,
+                    )?;
+                }
+                return Ok(ExtractOutput {
+                    db,
+                    files_scanned,
+                    files_skipped,
+                    cache_stats: CacheStats {
+                        hits: files_scanned,
+                        misses: 0,
+                        writes: 0,
+                    },
+                    languages_seen,
+                    timings,
+                    validation: None,
+                });
+            }
+
+            (walk, pending_git_diff)
+        };
 
         let candidate_files = &walk.files;
 
@@ -1273,8 +1260,7 @@ impl ExtractorRegistry {
         let writes = AtomicUsize::new(0);
         let skipped = AtomicUsize::new(0);
 
-        let pending_git_diff =
-            pending_git_diff.or_else(|| need_git_diff.then(spawn_git_diff));
+        let pending_git_diff = pending_git_diff.or_else(|| need_git_diff.then(spawn_git_diff));
         let caches_git_status =
             need_git_diff && snapshot_key.is_some() && options.git_base_ref.is_none();
         let (merged, unignored_extras) = std::thread::scope(|scope| {
@@ -1556,7 +1542,14 @@ impl ExtractorRegistry {
             timings.push(ExtractPhaseSample {
                 name: "extract.patch_git",
                 duration: t0.elapsed(),
-                detail: Some(if patched_git_status.is_some() { "hit" } else { "miss" }.to_owned()),
+                detail: Some(
+                    if patched_git_status.is_some() {
+                        "hit"
+                    } else {
+                        "miss"
+                    }
+                    .to_owned(),
+                ),
             });
         }
 
@@ -1628,7 +1621,8 @@ impl ExtractorRegistry {
 
         let t_patch_merge = collect_timings.then(std::time::Instant::now);
         // Build sorted SymbolId eviction list for removed and modified paths.
-        let mut evict_syms: Vec<FactValue> = Vec::with_capacity(removed_paths.len() + modified_indices.len());
+        let mut evict_syms: Vec<FactValue> =
+            Vec::with_capacity(removed_paths.len() + modified_indices.len());
         for rel in &removed_paths {
             if let Some(sym) = db.interner.get(rel) {
                 evict_syms.push(FactValue::Sym(sym));
@@ -1643,7 +1637,8 @@ impl ExtractorRegistry {
         evict_syms.dedup();
 
         // Snapshot prior import specs for modified files when SCC might be reusable.
-        let can_reuse_scc = need_scc && extras_valid && removed_paths.is_empty() && added_indices.is_empty();
+        let can_reuse_scc =
+            need_scc && extras_valid && removed_paths.is_empty() && added_indices.is_empty();
         let old_imports = if can_reuse_scc {
             Some(collect_file_imports_from_db(&db, &evict_syms))
         } else {
@@ -1756,8 +1751,11 @@ impl ExtractorRegistry {
                         files_scanned += 1;
                         if let FactValue::Sym(sym_id) = first {
                             let rel_path = db.interner.resolve(sym_id);
-                            if let Some((ext, _)) =
-                                self.extractors.iter().rev().find(|(e, _)| e.matches_path(rel_path))
+                            if let Some((ext, _)) = self
+                                .extractors
+                                .iter()
+                                .rev()
+                                .find(|(e, _)| e.matches_path(rel_path))
                             {
                                 lang_set.insert(ext.language());
                             }
@@ -1953,12 +1951,9 @@ impl ExtractorRegistry {
 
         if use_per_file_cache {
             if let Some(cache) = cache {
-                if let Some(mut cached) = cache.get(
-                    &content_hash,
-                    extractor.id(),
-                    extractor.version(),
-                    rel_path,
-                ) {
+                if let Some(mut cached) =
+                    cache.get(&content_hash, extractor.id(), extractor.version(), rel_path)
+                {
                     hits.fetch_add(1, Ordering::Relaxed);
                     if demanded_relations.is_some() || options.law_demands.is_some() {
                         let demands_slice = options.law_demands.as_deref();
@@ -2020,7 +2015,9 @@ impl ExtractorRegistry {
                     writes.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            file_facts.facts.retain(|fact| needed(&fact.relation) && keep_row(&fact.relation, &fact.args));
+            file_facts
+                .facts
+                .retain(|fact| needed(&fact.relation) && keep_row(&fact.relation, &fact.args));
         }
         Ok(Some(file_facts))
     }
@@ -2243,7 +2240,13 @@ impl ExtractorRegistry {
             resolve_git_merge_base(repo_root, raw_base.trim())?
         } else {
             let ok = std::process::Command::new("git")
-                .args(["--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD"])
+                .args([
+                    "--no-optional-locks",
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "HEAD",
+                ])
                 .current_dir(repo_root)
                 .output()
                 .map(|o| o.status.success())
@@ -2260,7 +2263,13 @@ impl ExtractorRegistry {
             };
             let spec = format!("{base_commit}:{rel_path}");
             let Ok(output) = std::process::Command::new("git")
-                .args(["--no-optional-locks", "-c", "core.quotepath=false", "show", &spec])
+                .args([
+                    "--no-optional-locks",
+                    "-c",
+                    "core.quotepath=false",
+                    "show",
+                    &spec,
+                ])
                 .current_dir(repo_root)
                 .output()
             else {
@@ -2497,13 +2506,14 @@ fn classify_preloaded_snapshot(
 
     // Fast path: check exact 1:1 match first when manifest length matches.
     if extras_valid && header.file_manifest.len() == candidate_files.len() {
-        let all_match = candidate_files
-            .iter()
-            .zip(header.file_manifest.iter())
-            .all(|(candidate, expected)| {
-                candidate.rel_path == expected.rel_path
-                    && snapshot_stat_matches(&candidate.stat, expected, safe_cutoff)
-            });
+        let all_match =
+            candidate_files
+                .iter()
+                .zip(header.file_manifest.iter())
+                .all(|(candidate, expected)| {
+                    candidate.rel_path == expected.rel_path
+                        && snapshot_stat_matches(&candidate.stat, expected, safe_cutoff)
+                });
         if all_match {
             return PreloadedSnapshotOutcome::ExactHit(ValidatedSnapshot {
                 bytes,
@@ -2611,8 +2621,8 @@ fn build_git_status_for_snapshot(
     if *untracked_only {
         return None;
     }
-    let includes_unified_diff = porcelain_bytes.is_empty()
-        || (need_changed_lines && collected.unified_diff.is_some());
+    let includes_unified_diff =
+        porcelain_bytes.is_empty() || (need_changed_lines && collected.unified_diff.is_some());
     if let Some((prev, prev_safe_cutoff)) = prev_hint {
         if let Some(refreshed) = git_index::refresh_cached_git_status(
             repo_root,
@@ -2667,13 +2677,14 @@ fn validate_preloaded_snapshot(
     // Strictly require mtime < written_at - 1s to defeat coarse filesystem timestamp races.
     let safe_cutoff = header.written_at_secs.saturating_sub(1);
 
-    let files_valid = candidate_files
-        .iter()
-        .zip(header.file_manifest.iter())
-        .all(|(candidate, expected)| {
-            candidate.rel_path == expected.rel_path
-                && snapshot_stat_matches(&candidate.stat, expected, safe_cutoff)
-        });
+    let files_valid =
+        candidate_files
+            .iter()
+            .zip(header.file_manifest.iter())
+            .all(|(candidate, expected)| {
+                candidate.rel_path == expected.rel_path
+                    && snapshot_stat_matches(&candidate.stat, expected, safe_cutoff)
+            });
     if !files_valid {
         return None;
     }
@@ -2764,8 +2775,17 @@ fn decode_workspace_snapshot_body(
 fn load_tsconfig_aliases_from_disk(repo_root: &Path) -> (Vec<PathAliasRule>, Vec<String>) {
     let mut rules = Vec::new();
     let mut visited = BTreeSet::new();
-    load_tsconfig_chain(repo_root, Path::new("tsconfig.json"), 0, &mut visited, &mut rules);
-    let visited_rels = visited.into_iter().map(|p| normalize_rel_path(&p)).collect();
+    load_tsconfig_chain(
+        repo_root,
+        Path::new("tsconfig.json"),
+        0,
+        &mut visited,
+        &mut rules,
+    );
+    let visited_rels = visited
+        .into_iter()
+        .map(|p| normalize_rel_path(&p))
+        .collect();
     (rules, visited_rels)
 }
 
@@ -2861,7 +2881,10 @@ fn parse_tsconfig_aliases(source: &str, config_dir: &str) -> Vec<PathAliasRule> 
 }
 
 fn join_rel_prefix(base: &str, rel: &str) -> String {
-    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    let mut parts: Vec<&str> = base
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
     let normalized_rel = rel.replace('\\', "/");
     for seg in normalized_rel.split('/') {
         match seg {
@@ -2943,12 +2966,20 @@ struct CollectedGitDiff {
 fn join_git_diff(
     handle: std::thread::JoinHandle<Result<CollectedGitDiff, CoreError>>,
 ) -> Result<CollectedGitDiff, CoreError> {
-    handle.join().unwrap_or_else(|_| Ok(CollectedGitDiff::default()))
+    handle
+        .join()
+        .unwrap_or_else(|_| Ok(CollectedGitDiff::default()))
 }
 
 fn git_porcelain_status(repo_root: &Path) -> Option<Vec<u8>> {
     let output = std::process::Command::new("git")
-        .args(["--no-optional-locks", "status", "--porcelain", "-uall", "-z"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-uall",
+            "-z",
+        ])
         .current_dir(repo_root)
         .output()
         .ok()?;
@@ -3526,10 +3557,7 @@ fn collect_files_with_walk(
             continue;
         }
 
-        let initial_rel = target
-            .strip_prefix(repo_root)
-            .ok()
-            .map(normalize_rel_path);
+        let initial_rel = target.strip_prefix(repo_root).ok().map(normalize_rel_path);
         let mut dir_walk = walk_dir_parallel(
             repo_root,
             &target,
@@ -3543,7 +3571,8 @@ fn collect_files_with_walk(
         out.symlinks.append(&mut dir_walk.symlinks);
     }
 
-    out.files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    out.files
+        .sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     out.files.dedup_by(|a, b| a.rel_path == b.rel_path);
     out.skipped_dirs.sort_unstable();
     out.skipped_dirs.dedup();

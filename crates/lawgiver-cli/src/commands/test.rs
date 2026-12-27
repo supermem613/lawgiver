@@ -793,8 +793,11 @@ pub fn run<W: Write>(
                                 Some(root) => EvalCache::with_ancestor_root(root.to_path_buf()),
                                 None => EvalCache::new(),
                             };
-                            let mutant_violations =
-                                match evaluate_law_with_cache(&mutant, &case_ctx.db, &mut mutant_cache) {
+                            let mutant_violations = match evaluate_law_with_cache(
+                                &mutant,
+                                &case_ctx.db,
+                                &mut mutant_cache,
+                            ) {
                                 Ok(v) => v,
                                 Err(err) => {
                                     s_failed += 1;

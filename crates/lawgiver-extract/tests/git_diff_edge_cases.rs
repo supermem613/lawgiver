@@ -340,13 +340,23 @@ fn git_options_load_facts_only_when_a_law_needs_them() {
             .extract_paths(root, &[], None, &options)
             .map(|out| {
                 let rows = |name| out.db.relation(name).map_or(0, |r| r.len());
-                (rows("def"), rows(REL_GIT_CHANGED_FILE), rows(REL_GIT_CHANGED_LINE))
+                (
+                    rows("def"),
+                    rows(REL_GIT_CHANGED_FILE),
+                    rows(REL_GIT_CHANGED_LINE),
+                )
             })
     };
 
     // A law that reads no git facts gets none, and still gets its own facts.
-    assert_eq!(extract(Some("def"), Some("HEAD"), &[]).expect("ref"), (2, 0, 0));
-    assert_eq!(extract(Some("def"), None, &["x.rs"]).expect("list"), (2, 0, 0));
+    assert_eq!(
+        extract(Some("def"), Some("HEAD"), &[]).expect("ref"),
+        (2, 0, 0)
+    );
+    assert_eq!(
+        extract(Some("def"), None, &["x.rs"]).expect("list"),
+        (2, 0, 0)
+    );
     // A law that reads them, or a caller without law demands, still gets them.
     let changed = Some(REL_GIT_CHANGED_FILE);
     assert_eq!(extract(changed, Some("HEAD"), &[]).expect("ref").1, 1);

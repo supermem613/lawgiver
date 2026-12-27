@@ -229,9 +229,7 @@ impl StringInterner {
             offsets.push(0);
             for chunk in &chunks[1..] {
                 let off = u32::from_le_bytes(*chunk) as usize;
-                if off < prev
-                    || off > buf_len
-                    || (off < buf_len && (buf_bytes[off] & 0xC0) == 0x80)
+                if off < prev || off > buf_len || (off < buf_len && (buf_bytes[off] & 0xC0) == 0x80)
                 {
                     return None;
                 }
@@ -248,9 +246,7 @@ impl StringInterner {
             offsets.push(0);
             for chunk in &chunks[1..] {
                 let off = usize::try_from(u64::from_le_bytes(*chunk)).ok()?;
-                if off < prev
-                    || off > buf_len
-                    || (off < buf_len && (buf_bytes[off] & 0xC0) == 0x80)
+                if off < prev || off > buf_len || (off < buf_len && (buf_bytes[off] & 0xC0) == 0x80)
                 {
                     return None;
                 }

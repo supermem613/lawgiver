@@ -3324,8 +3324,11 @@ fn findings_result_cache_hits_and_invalidates_across_all_inputs() {
 
     fs::create_dir_all(root.join(".lawgiver").join("laws")).expect("mkdir laws");
     fs::create_dir_all(root.join("src")).expect("mkdir src");
-    fs::write(root.join(".lawgiver").join("lawgiver.toml"), "exclude = []\n")
-        .expect("write config");
+    fs::write(
+        root.join(".lawgiver").join("lawgiver.toml"),
+        "exclude = []\n",
+    )
+    .expect("write config");
     fs::write(
         root.join(".lawgiver").join("laws").join("no_todo.dl"),
         r#"@law no-todo
@@ -3337,8 +3340,11 @@ violation(F, L, "found marker") :-
 "#,
     )
     .expect("write law");
-    fs::write(root.join("src").join("a.rs"), "fn a() { /* BANNED_MARKER */ }\n")
-        .expect("write a.rs");
+    fs::write(
+        root.join("src").join("a.rs"),
+        "fn a() { /* BANNED_MARKER */ }\n",
+    )
+    .expect("write a.rs");
 
     // 1. Immediate run while files are unsettled (< 1s old) misses and skips un-hittable write.
     let (c0, out0, err0) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
@@ -3381,7 +3387,10 @@ violation(F, L, "found marker") :-
 
     // 3. Post-processing flags (-S shadow capture, -f sarif, -q quiet, -b baseline) still execute fresh on hit.
     let (cs, outs, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-S", "-d", &cache_s]);
-    assert_eq!(cs, 1, "shadow capture preserves error enforcement on cache hit:\n{outs}");
+    assert_eq!(
+        cs, 1,
+        "shadow capture preserves error enforcement on cache hit:\n{outs}"
+    );
     let js = parse_json(&outs);
     assert!(
         find_phase(&js, "findings_cache")
@@ -3436,16 +3445,22 @@ violation(F, L, "found marker") :-
     assert_eq!(jb["data"]["findings"].as_array().map(|a| a.len()), Some(0));
 
     // 4. Editing a source file invalidates immediately.
-    fs::write(root.join("src").join("a.rs"), "fn a() { /* SECOND_MARKER */ }\n")
-        .expect("fix a.rs");
+    fs::write(
+        root.join("src").join("a.rs"),
+        "fn a() { /* SECOND_MARKER */ }\n",
+    )
+    .expect("fix a.rs");
     let (c4, out4, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
     assert_eq!(c4, 0, "fixed source must exit 0:\n{out4}");
     let j4 = parse_json(&out4);
     assert_eq!(j4["data"]["findings"].as_array().map(|a| a.len()), Some(0));
 
     // 5. Adding a source file invalidates immediately.
-    fs::write(root.join("src").join("b.rs"), "fn b() { /* BANNED_MARKER */ }\n")
-        .expect("write b.rs");
+    fs::write(
+        root.join("src").join("b.rs"),
+        "fn b() { /* BANNED_MARKER */ }\n",
+    )
+    .expect("write b.rs");
     let (c5, out5, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
     assert_eq!(c5, 1, "added violating file must exit 1:\n{out5}");
     let j5 = parse_json(&out5);
@@ -3482,7 +3497,10 @@ violation(F, L, "found second marker") :-
     )
     .expect("update config");
     let (c7, out7, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
-    assert_eq!(c7, 0, "updated exclude config must clear b.rs violation:\n{out7}");
+    assert_eq!(
+        c7, 0,
+        "updated exclude config must clear b.rs violation:\n{out7}"
+    );
     let j7 = parse_json(&out7);
     assert_eq!(j7["data"]["findings"].as_array().map(|a| a.len()), Some(0));
 }
@@ -3516,8 +3534,11 @@ fn findings_result_cache_validates_and_invalidates_git_diff_state() {
     run_git(&["config", "user.name", "Test"]);
 
     fs::create_dir_all(root.join(".lawgiver").join("laws")).expect("mkdir laws");
-    fs::write(root.join(".lawgiver").join("lawgiver.toml"), "exclude = []\n")
-        .expect("write config");
+    fs::write(
+        root.join(".lawgiver").join("lawgiver.toml"),
+        "exclude = []\n",
+    )
+    .expect("write config");
     fs::write(
         root.join(".lawgiver").join("laws").join("no_dirty.dl"),
         r#"@law no-dirty
@@ -3561,7 +3582,10 @@ violation(F, 1, "dirty") :-
     // Dirtying tracked file invalidates immediately and reports git_diff_file violation.
     fs::write(root.join("tracked.txt"), "dirty\n").expect("modify tracked.txt");
     let (c3, out3, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-z", "-d", &cache_s]);
-    assert_eq!(c3, 1, "dirty tracked file must invalidate and exit 1:\n{out3}");
+    assert_eq!(
+        c3, 1,
+        "dirty tracked file must invalidate and exit 1:\n{out3}"
+    );
     let j3 = parse_json(&out3);
     assert_eq!(j3["data"]["findings"].as_array().map(|a| a.len()), Some(1));
 }
@@ -4207,17 +4231,32 @@ fn hook_install_global_and_global_approvals() {
         .env("COPILOT_HOME", &copilot_home)
         .env("HOME", &fake_home)
         .env("USERPROFILE", &fake_home)
-        .args(["-C", &repo.to_string_lossy(), "hook-install", "-a", "copilot", "-g"])
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "hook-install",
+            "-a",
+            "copilot",
+            "-g",
+        ])
         .output()
         .expect("run hook-install -g");
     assert_eq!(out_ext.status.code(), Some(0));
-    assert!(copilot_home.join("extensions").join("lawgiver").join("extension.mjs").is_file());
+    assert!(copilot_home
+        .join("extensions")
+        .join("lawgiver")
+        .join("extension.mjs")
+        .is_file());
     assert!(copilot_home
         .join("extensions")
         .join("lawgiver")
         .join("copilot-lawgiver-bridge.mjs")
         .is_file());
-    assert!(copilot_home.join("extensions").join("lawgiver").join("package.json").is_file());
+    assert!(copilot_home
+        .join("extensions")
+        .join("lawgiver")
+        .join("package.json")
+        .is_file());
 
     // 2. Global Copilot JSON hook install (-g -j).
     let out_json = Command::new(bin())
@@ -4249,13 +4288,26 @@ fn hook_install_global_and_global_approvals() {
     let out_claude = Command::new(bin())
         .env("HOME", &fake_home)
         .env("USERPROFILE", &fake_home)
-        .args(["-C", &repo.to_string_lossy(), "hook-install", "-a", "claude", "-g"])
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "hook-install",
+            "-a",
+            "claude",
+            "-g",
+        ])
         .output()
         .expect("run hook-install -a claude -g");
     assert_eq!(out_claude.status.code(), Some(0));
     let claude_raw = fs::read_to_string(&claude_settings).expect("read claude settings");
-    assert!(claude_raw.contains("custom-guard"), "must preserve existing hooks: {claude_raw}");
-    assert!(claude_raw.contains("lawgiver hook -f claude"), "must merge lawgiver hook: {claude_raw}");
+    assert!(
+        claude_raw.contains("custom-guard"),
+        "must preserve existing hooks: {claude_raw}"
+    );
+    assert!(
+        claude_raw.contains("lawgiver hook -f claude"),
+        "must merge lawgiver hook: {claude_raw}"
+    );
 
     // 3. Repo-local approval must NOT satisfy a locked user law; global approval (-g) must.
     fs::write(
@@ -4393,7 +4445,13 @@ violation("<hook>", 1, 1, Cmd) :-
     let out_claude = Command::new(bin())
         .env("HOME", &fake_home)
         .env("USERPROFILE", &fake_home)
-        .args(["-C", &repo.to_string_lossy(), "hook-install", "-a", "claude"])
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "hook-install",
+            "-a",
+            "claude",
+        ])
         .output()
         .expect("run hook-install -a claude");
     assert_eq!(out_claude.status.code(), Some(0));
@@ -4505,8 +4563,13 @@ fn law_that_reads_no_facts_loads_nothing_and_doctor_names_it() {
         let (code, out, err) = run_cli(&["-C", &root_s, "enforce", "-U", "-N", "-z"]);
         assert!(code < 2, "{out}{err}");
         let json = parse_json(&out);
-        let facts = json["perf"]["counts"]["totalFacts"].as_u64().expect("totalFacts");
-        (facts, json["data"]["findings"].as_array().expect("findings").len())
+        let facts = json["perf"]["counts"]["totalFacts"]
+            .as_u64()
+            .expect("totalFacts");
+        (
+            facts,
+            json["data"]["findings"].as_array().expect("findings").len(),
+        )
     };
     let doctor = || {
         let (code, out, _) = run_cli(&["-C", &root_s, "doctor", "-U"]);
@@ -4519,7 +4582,10 @@ fn law_that_reads_no_facts_loads_nothing_and_doctor_names_it() {
     let (facts, findings) = total_facts();
     let (code, check) = doctor();
     assert_eq!((code, check["ok"].as_bool()), (0, Some(true)));
-    assert!(!check["detail"].as_str().expect("detail").contains("warning"));
+    assert!(!check["detail"]
+        .as_str()
+        .expect("detail")
+        .contains("warning"));
 
     fs::write(
         laws.join("constant.dl"),
@@ -4528,9 +4594,16 @@ fn law_that_reads_no_facts_loads_nothing_and_doctor_names_it() {
     .expect("write constant law");
     assert_eq!(total_facts(), (facts, findings + 1));
     let (code, check) = doctor();
-    assert_eq!((code, check["ok"].as_bool()), (0, Some(true)), "a warning is not a failure");
+    assert_eq!(
+        (code, check["ok"].as_bool()),
+        (0, Some(true)),
+        "a warning is not a failure"
+    );
     let detail = check["detail"].as_str().expect("detail");
-    assert!(detail.contains("warning") && detail.contains("test/constant"), "{detail}");
+    assert!(
+        detail.contains("warning") && detail.contains("test/constant"),
+        "{detail}"
+    );
     assert!(!detail.contains("test/defs"), "{detail}");
 }
 
@@ -4566,7 +4639,13 @@ fn call_filter_follows_the_active_laws_in_every_cache_mode() {
                 .as_array()
                 .expect("findings")
                 .iter()
-                .map(|f| format!("{}:{}", f["file"].as_str().unwrap(), f["symbol"].as_str().unwrap()))
+                .map(|f| {
+                    format!(
+                        "{}:{}",
+                        f["file"].as_str().unwrap(),
+                        f["symbol"].as_str().unwrap()
+                    )
+                })
                 .collect();
             found.sort();
             assert_eq!(found, names, "{extra:?}");
@@ -4607,7 +4686,9 @@ fn invalid_pattern_is_an_error_even_when_no_fact_reaches_it() {
     ] {
         fs::write(
             laws.join("bad.dl"),
-            format!("@law t/bad\n@severity error\n@message \"m\"\nviolation(F, L, C, N) :- {body}.\n"),
+            format!(
+                "@law t/bad\n@severity error\n@message \"m\"\nviolation(F, L, C, N) :- {body}.\n"
+            ),
         )
         .expect("write law");
         let (code, out, _) = run_cli(&["-C", &root_s, "enforce", "-U", "-N"]);

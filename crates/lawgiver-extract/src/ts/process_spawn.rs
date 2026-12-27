@@ -503,9 +503,10 @@ impl<'b> Visit<'b> for ProcessSpawnCollector {
     }
 }
 
-pub(super) fn collect_process_spawn_calls(program: &Program<'_>) -> BTreeMap<u32, (String, String)> {
+pub(super) fn collect_process_spawn_calls(
+    program: &Program<'_>,
+) -> BTreeMap<u32, (String, String)> {
     let mut collector = ProcessSpawnCollector::new();
     collector.visit_program(program);
     collector.calls
 }
-

@@ -699,7 +699,11 @@ mod tests {
         assert!(resolved.contains(&("src/features/home.ts".into(), "common/types.ts".into())));
         assert!(resolved.contains(&("src/app.ts".into(), "common/midgard-error.ts".into())));
         assert!(resolved.contains(&("src/features/home.ts".into(), "src/app.ts".into())));
-        assert_eq!(resolved.len(), 4, "external package `react` must not appear in import_resolved");
+        assert_eq!(
+            resolved.len(),
+            4,
+            "external package `react` must not appear in import_resolved"
+        );
 
         let cycles = db.relation(REL_IMPORT_CYCLE).expect("cycle across alias");
         assert_eq!(cycles.len(), 2);
@@ -763,11 +767,17 @@ mod tests {
         let mut db = FactDatabase::new();
         db.insert_raw(&RawFact::new(
             REL_FILE,
-            vec![RawValue::str("src/components/ui/sonner.tsx"), RawValue::str("ts")],
+            vec![
+                RawValue::str("src/components/ui/sonner.tsx"),
+                RawValue::str("ts"),
+            ],
         ));
         db.insert_raw(&RawFact::new(
             REL_IMPORT,
-            vec![RawValue::str("src/components/ui/sonner.tsx"), RawValue::str("sonner")],
+            vec![
+                RawValue::str("src/components/ui/sonner.tsx"),
+                RawValue::str("sonner"),
+            ],
         ));
 
         compute_import_sccs(&mut db);
@@ -950,8 +960,14 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(rows.get(&("src/ops/sub".into(), "rust".into())), Some(&(1, 0, 1)));
-        assert_eq!(rows.get(&("src/ops".into(), "rust".into())), Some(&(2, 1, 3)));
+        assert_eq!(
+            rows.get(&("src/ops/sub".into(), "rust".into())),
+            Some(&(1, 0, 1))
+        );
+        assert_eq!(
+            rows.get(&("src/ops".into(), "rust".into())),
+            Some(&(2, 1, 3))
+        );
         assert_eq!(rows.get(&("src".into(), "rust".into())), Some(&(1, 1, 2)));
         assert_eq!(rows.get(&(".".into(), "rust".into())), Some(&(0, 1, 1)));
         assert_eq!(
@@ -963,11 +979,7 @@ mod tests {
     #[test]
     fn rust_mod_parent_child_is_not_a_cycle_but_sibling_cycle_is() {
         let mut db = FactDatabase::new();
-        for f in [
-            "src/ops/mod.rs",
-            "src/ops/a.rs",
-            "src/ops/b.rs",
-        ] {
+        for f in ["src/ops/mod.rs", "src/ops/a.rs", "src/ops/b.rs"] {
             let sym = FactValue::Sym(db.interner.intern(f));
             let lang = FactValue::Sym(db.interner.intern("rust"));
             db.insert_tuple(REL_FILE, vec![sym, lang]);

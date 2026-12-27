@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 #[cfg(unix)]
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, PermissionsExt};
 
 const ZIP_NAME: &str = "lawgiver-windows-x86_64.zip";
 const BINARY_NAME: &str = "lawgiver.exe";
@@ -68,19 +68,16 @@ fn crc32(data: &[u8]) -> u32 {
 
 fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b,
-        0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
-        0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7,
-        0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
-        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152,
-        0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
-        0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
-        0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
 
     let mut padded = data.to_vec();
@@ -92,8 +89,14 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut hash = [
-        0x6a09e667_u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667_u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
     ];
 
     for chunk in padded.as_chunks::<64>().0 {
@@ -289,12 +292,7 @@ esac
 
 #[cfg(unix)]
 fn resolve_unix_executable(name: &str) -> Option<PathBuf> {
-    for directory in [
-        "/usr/bin",
-        "/bin",
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-    ] {
+    for directory in ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
         let candidate = Path::new(directory).join(name);
         if candidate.is_file() {
             return Some(candidate);
@@ -307,18 +305,26 @@ fn resolve_unix_executable(name: &str) -> Option<PathBuf> {
 fn create_unix_coreutils(coreutils_dir: &Path) -> PathBuf {
     fs::create_dir_all(coreutils_dir).expect("failed to create Unix coreutils directory");
     for name in [
-        "sh", "bash", "awk", "mktemp", "mkdir", "rm", "cp",
-        "sha256sum", "shasum",
+        "sh",
+        "bash",
+        "awk",
+        "mktemp",
+        "mkdir",
+        "rm",
+        "cp",
+        "sha256sum",
+        "shasum",
     ] {
         if let Some(source) = resolve_unix_executable(name) {
             let destination = coreutils_dir.join(name);
             let _ = fs::remove_file(&destination);
-            symlink(&source, &destination)
-                .unwrap_or_else(|error| panic!(
+            symlink(&source, &destination).unwrap_or_else(|error| {
+                panic!(
                     "failed to symlink coreutils {name} from {} to {}: {error}",
                     source.display(),
                     destination.display()
-                ));
+                )
+            });
         }
     }
     coreutils_dir.to_path_buf()
@@ -365,13 +371,12 @@ fn find_git_bash() -> Option<(PathBuf, PathBuf)> {
                 }
                 for bash in candidates {
                     if bash.is_file() {
-                        let usr_bin = if bash.parent()
+                        let usr_bin = if bash
+                            .parent()
                             .is_some_and(|parent| parent.ends_with("usr\\bin"))
                         {
                             bash.parent().unwrap().to_path_buf()
-                        } else if let Some(parent) = bash.parent()
-                            .and_then(|bin| bin.parent())
-                        {
+                        } else if let Some(parent) = bash.parent().and_then(|bin| bin.parent()) {
                             parent.join("usr").join("bin")
                         } else {
                             continue;
@@ -386,14 +391,18 @@ fn find_git_bash() -> Option<(PathBuf, PathBuf)> {
 }
 
 #[cfg(windows)]
-fn create_windows_coreutils(
-    coreutils_dir: &Path,
-    source_usr_bin: &Path,
-) -> io::Result<()> {
+fn create_windows_coreutils(coreutils_dir: &Path, source_usr_bin: &Path) -> io::Result<()> {
     fs::create_dir_all(coreutils_dir)?;
     for name in [
-        "sh", "bash", "awk", "mktemp", "mkdir", "rm", "cp",
-        "sha256sum", "shasum",
+        "sh",
+        "bash",
+        "awk",
+        "mktemp",
+        "mkdir",
+        "rm",
+        "cp",
+        "sha256sum",
+        "shasum",
     ] {
         for candidate_name in [format!("{name}.exe"), name.to_string()] {
             let source = source_usr_bin.join(&candidate_name);
@@ -406,7 +415,9 @@ fn create_windows_coreutils(
     if let Ok(entries) = fs::read_dir(source_usr_bin) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str())
+            if path
+                .extension()
+                .and_then(|extension| extension.to_str())
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
             {
                 if let Some(filename) = path.file_name() {
@@ -481,12 +492,9 @@ fn build_harness(with_extractors: bool) -> Harness {
     };
     #[cfg(windows)]
     let bash = {
-        let (bash, usr_bin) = find_git_bash()
-            .unwrap_or_else(|| panic!("bash not found"));
+        let (bash, usr_bin) = find_git_bash().unwrap_or_else(|| panic!("bash not found"));
         create_windows_coreutils(&coreutils_dir, &usr_bin)
-            .unwrap_or_else(|error| {
-                panic!("failed to prepare Windows coreutils: {error}")
-            });
+            .unwrap_or_else(|error| panic!("failed to prepare Windows coreutils: {error}"));
         bash
     };
 
@@ -512,11 +520,7 @@ fn build_harness(with_extractors: bool) -> Harness {
     }
 }
 
-fn run_action(
-    script: &str,
-    harness: &Harness,
-    with_extractors: bool,
-) -> Output {
+fn run_action(script: &str, harness: &Harness, with_extractors: bool) -> Output {
     let tool_cache = harness.temp.path().join("cache");
     let github_path = harness.temp.path().join("github_path");
     let github_output = harness.temp.path().join("github_output");
@@ -541,9 +545,7 @@ fn run_action(
 
     let path = path_separator_join(&path_parts);
     let stub_curl = harness.stub_dir.join("curl");
-    let script = format!(
-        "curl() {{ sh \"$STUB_CURL\" \"$@\"; }}\nexport -f curl\n{script}"
-    );
+    let script = format!("curl() {{ sh \"$STUB_CURL\" \"$@\"; }}\nexport -f curl\n{script}");
     Command::new(&harness.bash)
         .arg("-c")
         .arg(script)
@@ -603,7 +605,10 @@ fn action_yml_extracts_windows_zip_without_unzip() {
     let output = run_action(&script, &harness, true);
     assert_status_zero(&output);
 
-    let cache_dir = harness.temp.path().join("cache/lawgiver/v0.4.2/windows-x86_64");
+    let cache_dir = harness
+        .temp
+        .path()
+        .join("cache/lawgiver/v0.4.2/windows-x86_64");
     let extracted = cache_dir.join(BINARY_NAME);
     assert_eq!(
         fs::read(&extracted).unwrap_or_else(|error| {
@@ -627,7 +632,9 @@ fn action_yml_extracts_windows_zip_without_unzip() {
         "GITHUB_OUTPUT did not contain version=v0.4.2:\n{github_output}"
     );
     assert!(
-        github_output.lines().any(|line| line == format!("path={}", cache_dir.to_string_lossy())),
+        github_output
+            .lines()
+            .any(|line| line == format!("path={}", cache_dir.to_string_lossy())),
         "GITHUB_OUTPUT did not contain path=<cache-dir>:\n{github_output}"
     );
 }

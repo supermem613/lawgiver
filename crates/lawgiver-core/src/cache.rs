@@ -169,9 +169,8 @@ pub fn encode_workspace_snapshot_with_git(
             .map(|(_, plan)| plan.encoded_len())
             .sum::<usize>();
 
-    let mut header = Vec::with_capacity(
-        256 + input.file_manifest.len() * 64 + input.extra_manifest.len() * 64,
-    );
+    let mut header =
+        Vec::with_capacity(256 + input.file_manifest.len() * 64 + input.extra_manifest.len() * 64);
     header.extend_from_slice(WORKSPACE_SNAPSHOT_MAGIC);
     header.extend_from_slice(&written_at_secs.to_le_bytes());
     header.extend_from_slice(&written_at_nanos.to_le_bytes());
@@ -1389,7 +1388,9 @@ mod tests {
         );
 
         let key = blake3::hash(b"snap-test").to_hex().to_string();
-        cache.write_snapshot_bytes(&key, &encoded).expect("write snap");
+        cache
+            .write_snapshot_bytes(&key, &encoded)
+            .expect("write snap");
         let raw = cache.read_snapshot_bytes(&key).expect("read snap");
         let header = decode_workspace_snapshot_header(&raw).expect("decode header");
         assert_eq!(header.files_scanned, 1);
@@ -1404,8 +1405,9 @@ mod tests {
         assert_eq!(interner.len(), db.interner.len());
 
         for (name, off, len) in &header.relation_spans {
-            let rel = crate::facts::FactRelation::decode_binary(&raw[*off..*off + *len], interner.len())
-                .expect("decode relation");
+            let rel =
+                crate::facts::FactRelation::decode_binary(&raw[*off..*off + *len], interner.len())
+                    .expect("decode relation");
             let orig = db.relation(name).expect("orig relation");
             assert_eq!(rel.len(), orig.len());
             let a: Vec<Vec<_>> = rel.iter().map(|r| r.to_vec()).collect();
@@ -1441,8 +1443,8 @@ mod tests {
         .expect("write recent");
 
         let cache2 = FlatCache::for_repo(&cache_root, &repo_root);
-        let after_recent =
-            validate_existing_backlink(&cache2.root().join(BACKLINK_FILE)).expect("recent backlink");
+        let after_recent = validate_existing_backlink(&cache2.root().join(BACKLINK_FILE))
+            .expect("recent backlink");
         assert_eq!(after_recent.last_accessed_unix, recent_ts);
 
         // Backdate past the 3600s window: touch must refresh last_accessed_unix.

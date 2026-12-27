@@ -310,7 +310,8 @@ pub fn run<W: Write>(
     };
 
     if opts.list {
-        let (records, needs_legacy_upgrade) = match load_approvals_from_path_with_meta(&store_path) {
+        let (records, needs_legacy_upgrade) = match load_approvals_from_path_with_meta(&store_path)
+        {
             Ok(res) => res,
             Err(err) => {
                 return write_err(
@@ -377,10 +378,7 @@ pub fn run<W: Write>(
         );
     }
 
-    if opts.revoke.is_none()
-        && opts.law.is_none()
-        && opts.command.is_none()
-        && opts.path.is_none()
+    if opts.revoke.is_none() && opts.law.is_none() && opts.command.is_none() && opts.path.is_none()
     {
         return write_err(
             "approve",

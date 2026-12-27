@@ -6,7 +6,6 @@ use lawgiver_core::facts::{
 };
 use lawgiver_core::CoreError;
 
-
 pub struct TextExtractor {
     extensions: Vec<String>,
     emits: Vec<String>,

@@ -597,13 +597,9 @@ fn run_stream<W: Write>(
         perf.record_phase("extract_hook", extract_start.elapsed(), None);
 
         let session_id = extract_session_id(trimmed);
-        if let Err(err) = apply_session_lifecycle(
-            &effective_cwd,
-            &session_id,
-            trimmed,
-            &mut calls,
-            workspace,
-        ) {
+        if let Err(err) =
+            apply_session_lifecycle(&effective_cwd, &session_id, trimmed, &mut calls, workspace)
+        {
             let _ = write_hook_runtime_error(
                 HookErrorTarget {
                     format: opts.format,
@@ -1156,13 +1152,7 @@ fn evaluate_and_write<W: Write>(
             if let Some(warn_ctx) = format_warning_contexts(&warn_findings) {
                 ctx_parts.push(warn_ctx);
             }
-            (
-                "allow",
-                "allow",
-                None,
-                Some(ctx_parts.join("\n")),
-                None,
-            )
+            ("allow", "allow", None, Some(ctx_parts.join("\n")), None)
         } else if !deny_findings.is_empty() {
             let mut escalated_notes: Vec<String> = Vec::new();
             let mut seen_law_ids: BTreeSet<&str> = BTreeSet::new();

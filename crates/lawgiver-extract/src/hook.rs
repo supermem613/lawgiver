@@ -314,11 +314,8 @@ fn extract_single_tool_call(
     }
 
     let base_dir = resolve_outer_base_dir(event_name, node, root_working_dir, base_dir_override);
-    let effective_base_dir = resolve_effective_tool_dir(
-        has_nested_input,
-        input_obj,
-        base_dir.as_deref(),
-    );
+    let effective_base_dir =
+        resolve_effective_tool_dir(has_nested_input, input_obj, base_dir.as_deref());
     let fallback_dirs: Vec<String> = possible_paths
         .iter()
         .filter_map(|p| resolve_candidate_dir(base_dir.as_deref(), p))
@@ -473,10 +470,9 @@ fn resolve_effective_tool_dir(
     base_dir: Option<&str>,
 ) -> Option<String> {
     if has_nested_input {
-        if let Some(tool_cwd) = first_str(
-            input_obj,
-            &["cwd", "workingDirectory", "working_directory"],
-        ) {
+        if let Some(tool_cwd) =
+            first_str(input_obj, &["cwd", "workingDirectory", "working_directory"])
+        {
             if let Some(resolved) = resolve_candidate_dir(base_dir, &tool_cwd) {
                 return Some(resolved);
             }
@@ -498,7 +494,9 @@ fn extract_structured_exec_args(
         Value::String(s) => vec![s.clone()],
         Value::Object(map) => {
             if let Some(file_path) = map.get("file").and_then(Value::as_str) {
-                if let Some(content) = read_bounded_file_arg(tool_name, file_path, effective_base_dir, db) {
+                if let Some(content) =
+                    read_bounded_file_arg(tool_name, file_path, effective_base_dir, db)
+                {
                     return vec![content];
                 }
             }
@@ -1019,7 +1017,10 @@ mod tests {
                 )
             })
         });
-        assert!(has_label, "nested JSON array must be flattened into hook_arg");
+        assert!(
+            has_label,
+            "nested JSON array must be flattened into hook_arg"
+        );
 
         // File-backed argument content is surfaced in shell_arg and hook_arg.
         let has_file_content = db.relation(REL_SHELL_ARG).is_some_and(|rows| {
@@ -1031,7 +1032,10 @@ mod tests {
                 )
             })
         });
-        assert!(has_file_content, "file-backed arg content must be extracted");
+        assert!(
+            has_file_content,
+            "file-backed arg content must be extracted"
+        );
     }
 
     #[test]
@@ -1099,7 +1103,8 @@ mod tests {
 
         // 7. Structured exec (`atrium-run`) uses the same command-specific `-C` position rules.
         let struct_commit = r#"{"toolName":"atrium-run","cwd":"/repos/soda","toolArgs":{"tool":"git","args":["commit","-C","HEAD"]}}"#;
-        let db_struct = extract_hook_payload(struct_commit, None).expect("extract structured commit");
+        let db_struct =
+            extract_hook_payload(struct_commit, None).expect("extract structured commit");
         assert_eq!(target_dirs_of(&db_struct), vec!["/repos/soda"]);
 
         // 8. Final pipeline stage `cd` runs in a subshell (POSIX/bash default) so a subsequent
