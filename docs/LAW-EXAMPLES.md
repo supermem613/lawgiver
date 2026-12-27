@@ -190,6 +190,7 @@ or [Codex CLI](agents/codex-cli.md).
 | [`rust/no-hardcoded-bypass-in-macros`](../examples/rust-guards.dl#L59) | Locate the same verification bypass in Rust string literals and macro arguments. | [Cases](../examples/rust-guards.test.toml#L121) |
 | [`rust/max-dir-entries`](../examples/rust-guards.dl#L101) | Limit the combined number of direct Rust source files and subdirectories. | [Cases](../examples/rust-guards.test.toml#L210) |
 | [`render/explicit-inputs`](../examples/correctness.dl#L85) | Keep `Date.now()` and `Math.random()` calls out of the TypeScript renderer. | [Cases](../examples/correctness.test.toml#L152) |
+| [`correctness/no-zip-files`](../examples/correctness.dl#L99) | Keep `.zip` files out of the source tree. | [Cases](../examples/correctness.test.toml#L171) |
 
 ## Unused code
 

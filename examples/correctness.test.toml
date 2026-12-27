@@ -167,3 +167,24 @@ law = "render/explicit-inputs"
 file = "src/preview/page.ts"
 code = "const time = Date.now();"
 expect = "pass"
+
+[[case]]
+name = "flags a zip archive with any letter case"
+law = "correctness/no-zip-files"
+file = "tests/fixtures/State.ZIP"
+code = "archive"
+expect_lines = [1]
+
+[[case]]
+name = "allows source that only has zip in its name"
+law = "correctness/no-zip-files"
+file = "src/zip.rs"
+code = "pub fn open() {}"
+expect = "pass"
+
+[[case]]
+name = "allows zip before another extension"
+law = "correctness/no-zip-files"
+file = "docs/state.zip.md"
+code = "archive"
+expect = "pass"
