@@ -3,6 +3,121 @@ use crate::parser::parse_laws;
 use lawgiver_core::facts::{RawFact, RawValue};
 
 #[test]
+fn join_selection_uses_one_plan_and_keeps_only_matching_rows() {
+    use FactValue::{Bool, Int};
+    let mut db = FactDatabase::new();
+    db.insert_tuples_bulk(
+        "enabled",
+        vec![
+            vec![Int(1), Bool(true)],
+            vec![Int(2), Bool(false)],
+            vec![Int(3), Bool(true)],
+        ],
+    );
+    db.insert_tuples_bulk(
+        "item",
+        (1..=4)
+            .flat_map(|k| (1..=2).map(move |n| vec![Int(k), Int(n), Int(0)]))
+            .collect(),
+    );
+    db.insert_tuples_bulk("hidden", vec![vec![Int(1), Int(2)]]);
+    let check = |db: &FactDatabase, item: &str| {
+        let law = parse_laws(&format!(
+            "@law test/selection\n@severity warning\n@message \"visible\"\n\
+             violation(\"items\", N, K, \"row\") :- enabled(K, true), {item}, !hidden(K, N)."
+        ))
+        .unwrap();
+        let mut cache = EvalCache::new();
+        let found = evaluate_law_with_cache(&law[0], db, &mut cache).unwrap();
+        (
+            cache.join_plans,
+            found
+                .into_iter()
+                .map(|v| (v.line, v.column))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        check(&db, "item(K, N, _)"),
+        (
+            vec![JoinStrategy::SortedMerge],
+            vec![(1, 1), (1, 3), (2, 3)]
+        )
+    );
+    assert_eq!(
+        check(&db, "item(N, K, _)"),
+        (vec![JoinStrategy::General], vec![(1, 1), (3, 1), (4, 1)])
+    );
+    db.insert_tuples_bulk(
+        "item",
+        (5..=100).map(|k| vec![Int(k), Int(1), Int(0)]).collect(),
+    );
+    assert_eq!(
+        check(&db, "item(K, N, _)"),
+        (vec![JoinStrategy::Indexed], vec![(1, 1), (1, 3), (2, 3)])
+    );
+    db.insert_tuples_bulk(
+        "enabled",
+        (4..=100).map(|k| vec![Int(k), Bool(false)]).collect(),
+    );
+    assert_eq!(
+        check(&db, "item(K, N, _)"),
+        (vec![JoinStrategy::Indexed], vec![(1, 1), (1, 3), (2, 3)])
+    );
+}
+
+#[test]
+fn join_selection_respects_composite_keys_and_lazy_exclusions() {
+    use FactValue::{Bool, Int};
+    let mut db = FactDatabase::new();
+    db.insert_tuples_bulk(
+        "group",
+        vec![
+            vec![Int(1), Int(1), Bool(true)],
+            vec![Int(1), Int(2), Bool(false)],
+            vec![Int(1), Int(3), Bool(true)],
+            vec![Int(2), Int(1), Bool(true)],
+        ],
+    );
+    db.insert_tuples_bulk(
+        "record",
+        vec![
+            vec![Int(1)],
+            vec![Int(1), Int(1), Int(10), Int(0)],
+            vec![Int(1), Int(2), Int(11), Int(0)],
+            vec![Int(1), Int(3), Int(12), Int(0)],
+            vec![Int(1), Int(3), Int(13), Int(0)],
+            vec![Int(2), Int(1), Int(14), Int(0)],
+        ],
+    );
+    db.insert_tuples_bulk("skip", vec![vec![Int(1), Int(1), Int(10)]]);
+    db.insert_tuples_bulk("blocked", vec![vec![Int(1), Int(3), Int(12)]]);
+    let law = parse_laws(
+        r#"@law test/composite
+@severity warning
+omitted(X, Y, Z) :- blocked(X, Y, Z).
+violation("items", Z, Y, "row") :-
+    record(X, Y, Z, _), group(X, Y, true), !skip(X, Y, Z), !omitted(X, Y, Z)."#,
+    )
+    .unwrap();
+    for plan in [JoinStrategy::SortedMerge, JoinStrategy::Indexed] {
+        let mut cache = EvalCache::new();
+        let found = evaluate_law_with_cache(&law[0], &db, &mut cache).unwrap();
+        assert_eq!(cache.join_plans, [plan]);
+        assert_eq!(
+            found.iter().map(|v| (v.line, v.column)).collect::<Vec<_>>(),
+            [(13, 3), (14, 1)]
+        );
+        db.insert_tuples_bulk(
+            "record",
+            (3..=100)
+                .map(|k| vec![Int(k), Int(1), Int(1), Int(0)])
+                .collect(),
+        );
+    }
+}
+
+#[test]
 fn evaluates_transitive_reachability_and_negation() {
     let laws = parse_laws(
         r#"

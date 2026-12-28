@@ -90,6 +90,8 @@ pub struct EvalCache {
     regex_cache: HashMap<String, CompiledRegex>,
     ancestor_cache: HashMap<(String, String), bool>,
     ancestor_root: Option<PathBuf>,
+    #[cfg(test)]
+    join_plans: Vec<JoinStrategy>,
 }
 
 impl EvalCache {
@@ -439,6 +441,14 @@ type DerivedRelation = FastHashSet<Vec<FactValue>>;
 type RelationMap = BTreeMap<String, DerivedRelation>;
 type SlotEnv = Vec<Option<FactValue>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinStrategy {
+    SortedMerge,
+    Indexed,
+    #[cfg(test)]
+    General,
+}
+
 #[derive(Default)]
 struct LazyNegCache {
     evaluated_col0: FastHashSet<FactValue>,
@@ -611,7 +621,7 @@ fn ensure_lazy_neg_for_single_env(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CompiledTerm {
     Var(usize),
     Wildcard,
@@ -935,6 +945,157 @@ fn filter_depends_only_on_slot(
     }
 }
 
+fn prefer_indexed(keys: usize, rows: usize) -> bool {
+    keys.saturating_mul(16) < rows
+}
+
+struct PrefixJoin<'db> {
+    keys: &'db FactRelation,
+    rows: &'db FactRelation,
+    excluded: Option<&'db FactRelation>,
+    qualifier: FactValue,
+    key_len: usize,
+    row_len: usize,
+    slots: Vec<usize>,
+}
+
+impl<'db> PrefixJoin<'db> {
+    // K is a prefix of V. A(K, constant) is a membership test, not a
+    // many-to-many join. Only the trailing columns of B(V, ...) may be ignored.
+    fn plan(
+        keys: &CompiledAtom<'_>,
+        rows: &CompiledAtom<'_>,
+        filters: &[CompiledFilter<'_>],
+        ctx: &EvalCtx<'db, '_, '_>,
+    ) -> Option<Self> {
+        let (CompiledTerm::Ground(qualifier), prefix) = keys.terms.split_last()? else {
+            return None;
+        };
+        if prefix.is_empty() || !rows.terms.starts_with(prefix) {
+            return None;
+        }
+        let mut slots = Vec::new();
+        for term in &rows.terms {
+            match *term {
+                CompiledTerm::Var(slot) if !slots.contains(&slot) => slots.push(slot),
+                CompiledTerm::Wildcard => break,
+                _ => return None,
+            }
+        }
+        if slots.len() <= prefix.len()
+            || !rows.terms[slots.len()..]
+                .iter()
+                .all(|t| *t == CompiledTerm::Wildcard)
+        {
+            return None;
+        }
+
+        let base = |name: &str| {
+            if ctx.derived.contains_key(name) || ctx.lazy_clauses.contains_key(name) {
+                return None;
+            }
+            ctx.base_db.relation(name)
+        };
+        // Preserve filter readiness and order. Only fuse the first exact
+        // exclusion. Later exclusions can still require lazy materialization.
+        let mut excluded = None;
+        for (i, filter) in filters.iter().enumerate() {
+            let CompiledFilter::Neg(atom) = filter else {
+                return None;
+            };
+            if atom.terms != rows.terms[..slots.len()] {
+                return None;
+            }
+            if i == 0 {
+                excluded = Some(base(atom.predicate)?);
+            }
+        }
+        Some(Self {
+            keys: base(keys.predicate)?,
+            rows: base(rows.predicate)?,
+            excluded,
+            qualifier: *qualifier,
+            key_len: prefix.len(),
+            row_len: rows.terms.len(),
+            slots,
+        })
+    }
+
+    fn select(&self) -> (JoinStrategy, impl Iterator<Item = &'db [FactValue]> + '_) {
+        let mut prefixes = self.keys.iter().filter_map(|key| {
+            let (qualifier, prefix) = key.split_last()?;
+            (prefix.len() == self.key_len && *qualifier == self.qualifier).then_some(prefix)
+        });
+        // A rare qualifier can make a large relation selective. Keep only enough
+        // matching prefixes to decide, then continue the same iterator without a rescan.
+        let mut buffered = Vec::new();
+        let mut strategy = JoinStrategy::Indexed;
+        if !prefer_indexed(self.keys.len(), self.rows.len()) {
+            for prefix in prefixes.by_ref() {
+                buffered.push(prefix);
+                if !prefer_indexed(buffered.len(), self.rows.len()) {
+                    strategy = JoinStrategy::SortedMerge;
+                    break;
+                }
+            }
+        }
+        (strategy, buffered.into_iter().chain(prefixes))
+    }
+
+    fn execute(
+        &self,
+        strategy: JoinStrategy,
+        prefixes: impl Iterator<Item = &'db [FactValue]>,
+        num_vars: usize,
+    ) -> Vec<SlotEnv> {
+        let mut output = Vec::new();
+        let mut rows = self.rows.iter().peekable();
+        let mut excluded = self
+            .excluded
+            .into_iter()
+            .flat_map(FactRelation::iter)
+            .peekable();
+        let mut indexed_key = None;
+        for prefix in prefixes {
+            if strategy == JoinStrategy::Indexed && indexed_key != Some(prefix[0]) {
+                rows = self.rows.range_by_col0(prefix[0]).peekable();
+                indexed_key = Some(prefix[0]);
+            }
+            // Finalized facts are sorted by the full tuple. Each cursor only
+            // moves forward, including across keys with the same first column.
+            while let Some(&row) = rows.peek() {
+                if row.len() != self.row_len || &row[..self.key_len] < prefix {
+                    rows.next();
+                    continue;
+                }
+                if &row[..self.key_len] != prefix {
+                    break;
+                }
+                rows.next();
+                let values = &row[..self.slots.len()];
+                if strategy == JoinStrategy::Indexed {
+                    if self.excluded.is_some_and(|rel| rel.contains(values)) {
+                        continue;
+                    }
+                } else {
+                    while excluded.peek().is_some_and(|r| *r < values) {
+                        excluded.next();
+                    }
+                    if excluded.peek() == Some(&values) {
+                        continue;
+                    }
+                }
+                let mut env = vec![None; num_vars];
+                for (&slot, &value) in self.slots.iter().zip(values) {
+                    env[slot] = Some(value);
+                }
+                output.push(env);
+            }
+        }
+        output
+    }
+}
+
 fn eval_clause(
     clause: &Clause,
     delta_override: Option<(usize, &RelationMap)>,
@@ -1117,6 +1278,7 @@ fn eval_clause(
         return Ok(Vec::new());
     }
 
+    let unseeded_pair = pos_atoms.len() == 2 && seed_col0.is_none() && delta_override.is_none();
     let mut remaining_atoms = pos_atoms;
     while !remaining_atoms.is_empty() {
         let any_bound = bound_vars.iter().any(|&b| b);
@@ -1129,6 +1291,35 @@ fn eval_clause(
             delta_override,
             ctx,
         );
+        if unseeded_pair && remaining_atoms.len() == 2 && !any_bound {
+            if let Some(join) = PrefixJoin::plan(
+                &remaining_atoms[best_pos].1,
+                &remaining_atoms[1 - best_pos].1,
+                &filters,
+                ctx,
+            ) {
+                let (strategy, prefixes) = join.select();
+                #[cfg(test)]
+                ctx.cache.join_plans.push(strategy);
+                envs = join.execute(strategy, prefixes, num_vars);
+                for &slot in &join.slots {
+                    bound_vars[slot] = true;
+                }
+                if join.excluded.is_some() {
+                    filter_applied[0] = true;
+                }
+                apply_ready_filters(
+                    &mut envs,
+                    &mut bound_vars,
+                    &filters,
+                    &mut filter_applied,
+                    ctx,
+                )?;
+                break;
+            }
+            #[cfg(test)]
+            ctx.cache.join_plans.push(JoinStrategy::General);
+        }
         let (lit_idx, atom) = remaining_atoms.swap_remove(best_pos);
         let (base_source, derived_source): (Option<&FactRelation>, Option<&DerivedRelation>) =
             match delta_override {
@@ -1519,9 +1710,8 @@ fn eval_clause(
                         }
                         distinct_col0.sort_unstable();
                         distinct_col0.dedup();
-                        if single_col0_join
-                            && distinct_col0.len().saturating_mul(16) < base_rows.len()
-                        {
+                        let indexed = prefer_indexed(distinct_col0.len(), base_rows.len());
+                        if single_col0_join && indexed {
                             // Hoist `env_index` lookup (and single-env copy) outside the inner
                             // col-0 range scan because every tuple in the slice shares `col0_val`.
                             let lead_col = inline_runner.lead_step_slot().and_then(|lead_slot| {
@@ -1615,7 +1805,7 @@ fn eval_clause(
                                     })?;
                                 }
                             }
-                        } else if distinct_col0.len().saturating_mul(16) < base_rows.len() {
+                        } else if indexed {
                             for col0_val in distinct_col0 {
                                 for tuple in base_rows.range_by_col0(col0_val) {
                                     if tuple.len() != arity
