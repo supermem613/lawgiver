@@ -98,6 +98,92 @@ fn skipped_test() {
 }
 
 #[test]
+fn rust_attr_owner_links_only_the_attached_item() {
+    let ext = RustExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: r#"#![allow(dead_code)]
+#[cfg(test)]
+  #[path = "../tests.rs"]
+mod tests; #[path = "../prod.rs"] mod prod;
+mod nested {
+  #![allow(unused)]
+  #[inline]
+  pub fn run() {}
+}
+"#,
+        content_hash: "h",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let owners: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == "rust_attr_owner")
+        .collect();
+    let expected = [
+        (2, 1, 2, 1),
+        (3, 3, 2, 1),
+        (4, 12, 4, 12),
+        (6, 3, 5, 1),
+        (7, 3, 8, 7),
+    ]
+    .map(|(line, col, owner_line, owner_col)| {
+        RawFact::new(
+            "rust_attr_owner",
+            vec![
+                RawValue::str(input.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::int(owner_line),
+                RawValue::int(owner_col),
+            ],
+        )
+    });
+    assert_eq!(owners, expected.iter().collect::<Vec<_>>());
+    assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
+fn rust_mod_stem_tracks_only_enclosing_inline_modules() {
+    let ext = RustExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: r#"mod outer {
+    #[path = "alternate"] mod renamed {
+        #[path = "../real.rs"] mod r#type;
+    }
+    mod other;
+}
+mod sibling;"#,
+        content_hash: "h",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let stems: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == "rust_mod_stem")
+        .collect();
+    let expected = [
+        (3, 9, "outer/alternate/type"),
+        (5, 5, "outer/other"),
+        (7, 1, "sibling"),
+    ]
+    .map(|(line, col, stem)| {
+        RawFact::new(
+            "rust_mod_stem",
+            vec![
+                RawValue::str(input.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::str(stem),
+            ],
+        )
+    });
+    assert_eq!(stems, expected.iter().collect::<Vec<_>>());
+    assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
 fn extracts_rust_mod_method_chains_and_visibility() {
     let ext = RustExtractor::new();
     let src = r#"

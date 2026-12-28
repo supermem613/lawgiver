@@ -12,10 +12,10 @@ use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE,
     REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
     REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
-    REL_METHOD_CALL, REL_RUST_CALL_ARG, REL_RUST_CONST, REL_RUST_DEF, REL_RUST_GLOB_EXPORT,
-    REL_RUST_MACRO_CALL, REL_RUST_METHOD_CHAIN, REL_RUST_MOD, REL_RUST_PATH_REF,
-    REL_RUST_STRUCT_DEF, REL_RUST_UNIT_RETURN, REL_RUST_UNSAFE, REL_STRING_LIT, REL_SUPPRESSION,
-    REL_TEST_FN,
+    REL_METHOD_CALL, REL_RUST_ATTR_OWNER, REL_RUST_CALL_ARG, REL_RUST_CONST, REL_RUST_DEF,
+    REL_RUST_GLOB_EXPORT, REL_RUST_MACRO_CALL, REL_RUST_METHOD_CHAIN, REL_RUST_MOD,
+    REL_RUST_MOD_STEM, REL_RUST_PATH_REF, REL_RUST_STRUCT_DEF, REL_RUST_UNIT_RETURN,
+    REL_RUST_UNSAFE, REL_STRING_LIT, REL_SUPPRESSION, REL_TEST_FN,
 };
 use lawgiver_core::CoreError;
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -63,6 +63,8 @@ impl RustExtractor {
                 REL_RUST_CONST.into(),
                 REL_RUST_DEF.into(),
                 REL_RUST_MOD.into(),
+                REL_RUST_MOD_STEM.into(),
+                REL_RUST_ATTR_OWNER.into(),
                 REL_RUST_CALL_ARG.into(),
                 REL_RUST_METHOD_CHAIN.into(),
                 REL_RUST_PATH_REF.into(),
@@ -83,7 +85,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "15"
+        "16"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -140,6 +142,9 @@ impl Extractor for RustExtractor {
         let mut visitor = RustVisitor {
             rel_path: input.rel_path,
             sites: crate::source::CallSites::new(facts),
+            needs_attr_owner: facts.wants_any(&[REL_RUST_ATTR_OWNER]),
+            needs_attr_details: facts.wants_any(&[REL_ATTR, REL_SUPPRESSION, REL_IGNORED_TEST]),
+            inline_mod_dir: facts.wants_any(&[REL_RUST_MOD_STEM]).then(String::new),
             needs_test_context: facts.wants_any(&[
                 REL_CALL,
                 REL_METHOD_CALL,
@@ -166,9 +171,7 @@ impl Extractor for RustExtractor {
             inline_mod_depth: 0,
         };
 
-        for attr in &syntax.attrs {
-            visitor.record_attr(attr, None);
-        }
+        visitor.record_attrs(&syntax.attrs, None, None);
         let _file_cfg = visitor.push_cfg_guards(&syntax.attrs);
         visitor.visit_file(&syntax);
         // The graph keys an edge by file and spec, not by use site. One production
@@ -196,6 +199,8 @@ struct ImportContexts {
 struct RustVisitor<'a, 'n> {
     rel_path: &'a str,
     facts: &'a mut FactSink<'n>,
+    needs_attr_owner: bool,
+    needs_attr_details: bool,
     needs_test_context: bool,
     context: cfg::Context,
     imports: Option<ImportContexts>,
@@ -209,6 +214,7 @@ struct RustVisitor<'a, 'n> {
     borrowed_depth: usize,
     in_fn_param: bool,
     inline_mod_depth: usize,
+    inline_mod_dir: Option<String>,
 }
 
 impl<'a, 'n> RustVisitor<'a, 'n> {
@@ -217,12 +223,41 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         (start.line as i64, (start.column + 1) as i64)
     }
 
-    fn record_attr(&mut self, attr: &syn::Attribute, fn_name: Option<&str>) {
-        let needed = [REL_ATTR, REL_SUPPRESSION, REL_IGNORED_TEST];
-        if !needed.into_iter().any(|rel| self.facts.wants(rel)) {
+    fn record_attrs(
+        &mut self,
+        attrs: &[syn::Attribute],
+        owner: Option<Span>,
+        fn_name: Option<&str>,
+    ) {
+        if attrs.is_empty() || !(self.needs_attr_owner || self.needs_attr_details) {
             return;
         }
-        let (line, col) = Self::line_col(attr.pound_token.span);
+        let owner = owner.filter(|_| self.needs_attr_owner).map(Self::line_col);
+        for attr in attrs {
+            let (line, col) = Self::line_col(attr.pound_token.span);
+            if let Some((owner_line, owner_col)) = owner {
+                self.facts.push(REL_RUST_ATTR_OWNER, || {
+                    vec![
+                        RawValue::str(self.rel_path),
+                        RawValue::int(line),
+                        RawValue::int(col),
+                        RawValue::int(owner_line),
+                        RawValue::int(owner_col),
+                    ]
+                });
+            }
+            if self.needs_attr_details {
+                self.record_attr_details(attr, (line, col), fn_name);
+            }
+        }
+    }
+
+    fn record_attr_details(
+        &mut self,
+        attr: &syn::Attribute,
+        (line, col): (i64, i64),
+        fn_name: Option<&str>,
+    ) {
         let name = path_to_string(attr.path());
         let raw = quote_attr_tokens(attr);
         self.facts.push(REL_ATTR, || {
@@ -647,9 +682,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         }
         let is_exported = matches!(definition, Some((syn::Visibility::Public(_), _)));
 
-        for attr in attrs {
-            self.record_attr(attr, Some(&name));
-        }
+        self.record_attrs(attrs, Some(span), Some(&name));
 
         self.facts.push(REL_DEF, || {
             vec![
@@ -769,9 +802,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         let start = item_start(&node.attrs, Some(&node.vis), &[], node.use_token.span);
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_pub = matches!(node.vis, syn::Visibility::Public(_));
         self.collect_use_tree(&node.tree, &mut Vec::new(), is_pub, start);
@@ -786,9 +817,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             &[node.unsafety.map(|t| t.span)],
             node.mod_token.span,
         );
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_inline = node.content.is_some();
         self.context.explicit_test |= node.ident == "tests";
@@ -803,6 +832,29 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::bool(self.context.in_test()),
             ]
         });
+        let mut saved_len = 0;
+        if let Some(dir) = &mut self.inline_mod_dir {
+            let ident = node.ident.to_string();
+            let name = ident.strip_prefix("r#").unwrap_or(&ident);
+            if is_inline {
+                saved_len = dir.len();
+                if let Some(path) = node.attrs.iter().find(|attr| attr.path().is_ident("path")) {
+                    dir.push_str(&quote_attr_tokens(path));
+                } else {
+                    dir.push_str(name);
+                }
+                dir.push('/');
+            } else {
+                self.facts.push(REL_RUST_MOD_STEM, || {
+                    vec![
+                        RawValue::str(self.rel_path),
+                        RawValue::int(line),
+                        RawValue::int(col),
+                        RawValue::str(format!("{dir}{name}")),
+                    ]
+                });
+            }
+        }
         let saved_aliases = is_inline.then(|| self.use_aliases.clone());
         if is_inline {
             self.inline_mod_depth += 1;
@@ -810,6 +862,9 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         visit::visit_item_mod(self, node);
         if is_inline {
             self.inline_mod_depth -= 1;
+            if let Some(dir) = &mut self.inline_mod_dir {
+                dir.truncate(saved_len);
+            }
         }
         if let Some(aliases) = saved_aliases {
             self.use_aliases = aliases;
@@ -833,9 +888,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
         let start = item_start(&node.attrs, Some(&node.vis), &[], node.struct_token.span);
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
@@ -857,9 +910,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
 
     fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
         let start = item_start(&node.attrs, Some(&node.vis), &[], node.enum_token.span);
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
         self.push_rust_def(start, &name, "enum", &node.vis);
@@ -872,9 +923,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
 
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
         let start = item_start(&node.attrs, Some(&node.vis), &[], node.type_token.span);
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
         self.push_rust_def(start, &name, "type", &node.vis);
@@ -887,9 +936,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
 
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
         let start = item_start(&node.attrs, Some(&node.vis), &[], node.const_token.span);
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
@@ -913,9 +960,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
 
     fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
         let start = item_start(&node.attrs, Some(&node.vis), &[], node.static_token.span);
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
@@ -944,9 +989,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             &[node.defaultness.map(|t| t.span)],
             node.const_token.span,
         );
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         self.facts.push(REL_RUST_CONST, || {
@@ -973,9 +1016,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             ],
             node.impl_token.span,
         );
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         if node.unsafety.is_some() {
             let (line, col) = Self::line_col(start);
@@ -1002,9 +1043,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             ],
             node.trait_token.span,
         );
-        for attr in &node.attrs {
-            self.record_attr(attr, None);
-        }
+        self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
         if node.unsafety.is_some() {

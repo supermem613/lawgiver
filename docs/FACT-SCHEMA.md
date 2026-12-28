@@ -177,6 +177,8 @@ Language-specific extractors emit prefixed relations when a law needs syntax or 
 | `rust_const(File, Line, Col, Name, Type, InTest)` | `code` | `rust` | `str, int, int, str, str, bool` | Rust `const` or `static` declaration with normalized type string |
 | `rust_def(File, Line, Col, Name, Kind, Visibility, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Rust item definition (`fn`, `method`, `struct`, `enum`, `trait`, `type`, `const`, `static`) with visibility and test-context flag |
 | `rust_mod(File, Line, Col, Name, IsInline, InTest)` | `code` | `rust` | `str, int, int, str, bool, bool` | Rust `mod` item declaration (inline or external file) with test-context flag |
+| `rust_mod_stem(File, Line, Col, Stem)` | `code` | `rust` | `str, int, int, str` | External module name with its enclosing inline module directories, before its own `#[path]` override |
+| `rust_attr_owner(File, AttrLine, AttrCol, OwnerLine, OwnerCol)` | `code` | `rust` | `str, int, int, int, int` | Links a Rust `attr` site to the item that owns it. Crate attributes have no item owner. |
 | `rust_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `rust` | `str, int, int, str, int, str, str, bool` | Positional argument to a Rust function or method call with resolved callee, 0-based index, kind, and unquoted literal text |
 | `rust_method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
 | `rust_path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `code` | `rust` | `str, int, int, str, str, bool, str` | Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard |
@@ -184,6 +186,21 @@ Language-specific extractors emit prefixed relations when a law needs syntax or 
 | `ts_global_access(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Direct member of `window` or `globalThis`, including literal identifier keys in brackets |
 | `ts_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `ts` | `str, int, int, str, int, str, str, bool` | Single-pass syntactic argument passed to a TypeScript/JavaScript function or method call (`string`, `int`, `bool`, `ident`, `path`, `expr`) |
 | `process_spawn(File, Line, Col, Module, Api)` | `code` | `ts` | `str, int, int, str, str` | Statically resolved Node child_process call fact for `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync`, or `fork` |
+
+## Rust attribute ownership
+
+Join both coordinates on each side. For example, this finds only paths on external test modules and reports the attribute location:
+
+```datalog
+test_module_path(File, Line, Col, Path) :-
+    attr(File, Line, Col, "path", Path),
+    rust_attr_owner(File, Line, Col, ModLine, ModCol),
+    rust_mod(File, ModLine, ModCol, _, false, true).
+```
+
+The owner position matches the existing declaration fact. For modules it starts at the first outer attribute if present. For functions it starts at the signature. An inner attribute belongs to its enclosing item, not the next declaration. The relation covers item attributes emitted by `attr`, without expanding macros or `cfg_attr`. Laws that do not request it incur no ownership rows.
+
+`rust_mod_stem` uses the same declaration position as `rust_mod`. In `mod outer { #[path = "real.rs"] mod inner; }`, the stem is `outer/inner`. Resolve `real.rs` against that stem to get `outer/real.rs`. An enclosing inline module's `#[path]` replaces its directory name. Raw identifiers omit `r#` in the stem. The stem does not include the containing file's directory or infer a crate root. See `rust/mod-file-must-exist` in `examples/rust-guards.dl` for the `lib.rs` case.
 
 ## JavaScript and TypeScript member names
 

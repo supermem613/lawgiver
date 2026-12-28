@@ -117,6 +117,55 @@ mod phantom;
 """
 
 [[case]]
+name = "checks the path on each module even when names or lines match"
+law = "rust/mod-file-must-exist"
+expect_sites = [
+    { file = "src/lib.rs", line = 3, column = 1, symbol = "missing" },
+    { file = "src/lib.rs", line = 4, column = 1, symbol = "other" },
+    { file = "src/lib.rs", line = 5, column = 1, symbol = "custom" },
+]
+[case.files]
+"src/real.rs" = "pub fn run() {}\n"
+"src/missing.rs" = ""
+"src/lib.rs" = '''
+#[cfg(unix)]
+#[path = "real.rs"] mod custom;
+#[path = "absent.rs"] mod missing;
+mod other; #[path = "real.rs"] mod alias;
+#[cfg(windows)] #[path = "windows.rs"] mod custom;
+'''
+
+[[case]]
+name = "resolves explicit and default paths in the enclosing inline modules"
+law = "rust/mod-file-must-exist"
+expect_sites = [
+    { file = "src/lib.rs", line = 3, column = 5, symbol = "wrong" },
+    { file = "src/lib.rs", line = 5, column = 5, symbol = "missing" },
+]
+[case.files]
+"src/outer/real.rs" = ""
+"src/wrong.rs" = ""
+"src/outer/child/mod.rs" = ""
+"src/missing.rs" = ""
+"src/outer/alternate/type.rs" = ""
+"src/outer/shared.rs" = ""
+"src/sibling.rs" = ""
+"src/lib.rs" = '''
+mod outer {
+    #[path = "real.rs"] mod inner;
+    #[path = "wrong.rs"] mod wrong;
+    mod child;
+    mod missing;
+    #[path = "alternate"]
+    mod renamed {
+        mod r#type;
+        #[path = "../shared.rs"] mod shared;
+    }
+}
+mod sibling;
+'''
+
+[[case]]
 name = "flags --no-verify smuggled inside macro invocations on exact lines"
 law = "rust/no-hardcoded-bypass-in-macros"
 file = "src/cli.rs"

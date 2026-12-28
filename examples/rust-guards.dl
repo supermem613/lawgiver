@@ -36,25 +36,40 @@ violation(File, Line, Col, FullChain) :-
 @law rust/mod-file-must-exist
 @severity error
 @message "External mod declaration in lib.rs does not have a matching module file."
-@fix "Create <dir>/<name>.rs or <dir>/<name>/mod.rs, or remove the stale mod declaration."
+@fix "Check the #[path] target or the default <name>.rs and <name>/mod.rs locations."
 @lang rust
 
-mod_file_exists(File, Name) :-
-    rust_mod(File, _, _, Name, false, false),
-    concat(Name, ".rs", DirectRel),
+mod_path(File, Line, Col, Rel) :-
+    attr(File, AttrLine, AttrCol, "path", Rel),
+    rust_attr_owner(File, AttrLine, AttrCol, Line, Col).
+
+mod_file_exists(File, Line, Col) :-
+    mod_path(File, Line, Col, Rel),
+    rust_mod_stem(File, Line, Col, Stem),
+    resolve_path(Stem, Rel, Scoped),
+    resolve_path(File, Scoped, Path),
+    repo_file(Path).
+
+default_mod(File, Line, Col, Stem) :-
+    rust_mod_stem(File, Line, Col, Stem),
+    !mod_path(File, Line, Col, _).
+
+mod_file_exists(File, Line, Col) :-
+    default_mod(File, Line, Col, Stem),
+    concat(Stem, ".rs", DirectRel),
     resolve_path(File, DirectRel, DirectPath),
     repo_file(DirectPath).
 
-mod_file_exists(File, Name) :-
-    rust_mod(File, _, _, Name, false, false),
-    concat(Name, "/mod.rs", NestedRel),
+mod_file_exists(File, Line, Col) :-
+    default_mod(File, Line, Col, Stem),
+    concat(Stem, "/mod.rs", NestedRel),
     resolve_path(File, NestedRel, NestedPath),
     repo_file(NestedPath).
 
 violation(File, Line, Col, Name) :-
     matches(File, "(^|/)lib\\.rs$"),
     rust_mod(File, Line, Col, Name, false, false),
-    !mod_file_exists(File, Name).
+    !mod_file_exists(File, Line, Col).
 
 @law rust/no-hardcoded-bypass-in-macros
 @severity error

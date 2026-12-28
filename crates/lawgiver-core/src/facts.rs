@@ -78,6 +78,8 @@ pub const REL_RUST_STRUCT_DEF: &str = "rust_struct_def";
 pub const REL_RUST_CONST: &str = "rust_const";
 pub const REL_RUST_DEF: &str = "rust_def";
 pub const REL_RUST_MOD: &str = "rust_mod";
+pub const REL_RUST_MOD_STEM: &str = "rust_mod_stem";
+pub const REL_RUST_ATTR_OWNER: &str = "rust_attr_owner";
 pub const REL_RUST_CALL_ARG: &str = "rust_call_arg";
 pub const REL_RUST_METHOD_CHAIN: &str = "rust_method_chain";
 pub const REL_RUST_PATH_REF: &str = "rust_path_ref";
@@ -1206,6 +1208,35 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("InTest", ColumnType::Bool),
         ],
         description: "Rust `mod` item declaration (`mod foo;` vs inline `mod foo { ... }`) with test-context flag",
+    },
+    RelationSpec {
+        name: REL_RUST_MOD_STEM,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Stem", ColumnType::Str),
+        ],
+        description: "External Rust module name prefixed by enclosing inline module directories, before its own #[path] override",
+    },
+    RelationSpec {
+        name: REL_RUST_ATTR_OWNER,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("AttrLine", ColumnType::Int),
+            col("AttrCol", ColumnType::Int),
+            col("OwnerLine", ColumnType::Int),
+            col("OwnerCol", ColumnType::Int),
+        ],
+        description: "Links a Rust `attr` site to its item's declaration site, excluding crate attributes",
     },
     RelationSpec {
         name: REL_RUST_CALL_ARG,

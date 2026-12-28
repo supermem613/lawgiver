@@ -1,6 +1,6 @@
 # Rust Guide
 
-Lawgiver inspects Rust source files with the built-in `rust-syn` extractor, which parses `.rs` files directly with `syn` into typed Datalog relations. Rust has full coverage across all 18 cross-language code relations plus 10 Rust-specific relations.
+Lawgiver inspects Rust source files with the built-in `rust-syn` extractor, which parses `.rs` files directly with `syn` into typed Datalog relations. Run `lawgiver schema -r` for the current relation list.
 
 ## Extractor Summary
 
@@ -11,7 +11,7 @@ Lawgiver inspects Rust source files with the built-in `rust-syn` extractor, whic
 | `@lang` tag | `rust` |
 | Extensions | `.rs` |
 | Cross-language coverage | 18 of 18 (`missingIn`: none) |
-| Language-specific relations | `rust_unsafe`, `rust_glob_export`, `rust_unit_return`, `rust_macro_call`, `rust_struct_def`, `rust_const`, `rust_def`, `rust_mod`, `rust_call_arg`, `rust_method_chain` |
+| Language-specific relations | [Rust-specific relations](#rust-specific-relations) |
 
 ## Supported Capabilities
 
@@ -40,8 +40,11 @@ Every standard code relation is populated for `.rs` files:
 | `rust_const(File, Line, Col, Name, Type, InTest)` | `str, int, int, str, str, bool` | Audits constant declarations and type shapes (used in Lawgiver's own `.lawgiver/laws/lawgiver.dl` to keep extractors free of hardcoded policy wordlists) |
 | `rust_def(File, Line, Col, Name, Kind, Visibility, InTest)` | `str, int, int, str, str, str, bool` | Audits item definitions (`fn`, `method`, `struct`, `enum`, `trait`, `type`, `const`, `static`) with visibility (`pub`, `pub(crate)`, `private`) and `InTest` flag |
 | `rust_mod(File, Line, Col, Name, IsInline, InTest)` | `str, int, int, str, bool, bool` | Audits inline and external `mod` declarations (joins with `concat` and `repo_file` to verify module layout) |
+| `rust_mod_stem(File, Line, Col, Stem)` | `str, int, int, str` | Gives the external module name with its enclosing inline module directories |
+| `rust_attr_owner(File, AttrLine, AttrCol, OwnerLine, OwnerCol)` | `str, int, int, int, int` | Joins an attribute to its [owning declaration](../FACT-SCHEMA.md#rust-attribute-ownership) by file, line and column |
 | `rust_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `str, int, int, str, int, str, str, bool` | Inspects positional call arguments with resolved callees and unquoted string literals (for example blocking `Command::new("git")` outside one owner) |
 | `rust_method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `str, int, int, str, str, str, bool` | Inspects fluent method chains linked to their resolved root call and full chain (for example `std::process::Command::new.arg.output`) |
+| `rust_path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `str, int, int, str, str, bool, str` | Gives the alias-expanded path, use context, borrow state and enclosing `cfg` guards |
 
 `rust-syn` also walks macro token streams (`format!`, `println!`, `vec!`, etc.) to emit `string_lit` facts for string literals inside macro invocations.
 
