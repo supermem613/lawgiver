@@ -38,7 +38,7 @@ impl Extractor for CExtractor {
     }
 
     fn version(&self) -> &str {
-        "5"
+        "6"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -112,7 +112,7 @@ impl Extractor for CppExtractor {
     }
 
     fn version(&self) -> &str {
-        "5"
+        "6"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -188,6 +188,7 @@ fn extract_c_like(
         return Ok(());
     }
     let mut ctx = WalkCtx {
+        sites: crate::source::CallSites::new(facts),
         rel_path: input.rel_path,
         source: input.source,
         facts,
@@ -201,6 +202,12 @@ fn extract_c_like(
 
 fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
     match node.kind() {
+        "lambda_expression" => {
+            let previous = ctx.sites.owner.take();
+            walk_children(node, ctx, walk_c_like);
+            ctx.sites.owner = previous;
+            return;
+        }
         "preproc_include" => {
             if let Some(path_node) = node.child_by_field_name("path") {
                 let raw = ctx.text(path_node).trim();
@@ -304,10 +311,12 @@ fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                     }
                     let prev_in_test = ctx.in_test;
                     let prev_fn = ctx.current_fn.replace(test_name);
+                    let prev_owner = ctx.sites.owner.replace(super::pos(node));
                     ctx.in_test = true;
                     walk_children(node, ctx, walk_c_like);
                     ctx.in_test = prev_in_test;
                     ctx.current_fn = prev_fn;
+                    ctx.sites.owner = prev_owner;
                     return;
                 }
 
@@ -329,12 +338,14 @@ fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                 }
                 let prev_in_test = ctx.in_test;
                 let prev_fn = ctx.current_fn.replace(name);
+                let prev_owner = ctx.sites.owner.replace(super::pos(node));
                 if is_test {
                     ctx.in_test = true;
                 }
                 walk_children(node, ctx, walk_c_like);
                 ctx.in_test = prev_in_test;
                 ctx.current_fn = prev_fn;
+                ctx.sites.owner = prev_owner;
                 return;
             }
         }

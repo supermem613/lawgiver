@@ -834,13 +834,13 @@ impl ExtractorRegistry {
         } else {
             plan.needs(REL_GIT_BASE_DATA_VALUE)
         };
-        let extract_base_data = |db: &mut FactDatabase| {
+        let extract_base_data = |db: &mut FactDatabase, collected: &CollectedGitDiff| {
             if !need_base_data {
                 return Ok(());
             }
             self.extract_git_base_data_for_plan(
                 repo_root,
-                options.git_base_ref.as_deref(),
+                collected.merge_base.as_deref(),
                 &plan,
                 db,
             )
@@ -1069,6 +1069,7 @@ impl ExtractorRegistry {
                         res
                     } {
                         let collected = CollectedGitDiff {
+                            merge_base: None,
                             name_status_nul: None,
                             porcelain_nul: Some((cached_git.porcelain_nul.clone(), false)),
                             unified_diff: need_git_changed_line
@@ -1099,7 +1100,7 @@ impl ExtractorRegistry {
                                     detail: None,
                                 });
                             }
-                            extract_base_data(&mut db)?;
+                            extract_base_data(&mut db, &collected)?;
                             return Ok(ExtractOutput {
                                 db,
                                 files_scanned,
@@ -1128,10 +1129,7 @@ impl ExtractorRegistry {
                             });
                             let decoded =
                                 decode_workspace_snapshot_body(snap, collect_timings, &mut timings);
-                            let git_res = match git_handle.join() {
-                                Ok(res) => res,
-                                Err(_) => Ok(CollectedGitDiff::default()),
-                            };
+                            let git_res = git_worker_result(git_handle.join());
                             (decoded, git_res)
                         });
                         let collected = git_res?;
@@ -1180,7 +1178,7 @@ impl ExtractorRegistry {
                                 }
                             }
                             apply_collected_git_diff(&options.changed_files, &collected, &mut db);
-                            extract_base_data(&mut db)?;
+                            extract_base_data(&mut db, &collected)?;
                             let validation =
                                 snapshot_key
                                     .as_ref()
@@ -1254,10 +1252,11 @@ impl ExtractorRegistry {
             };
 
             if let Some((mut db, files_scanned, files_skipped, languages_seen)) = loaded_snap {
-                if let Some(collected) = pending_git_diff.map(join_git_diff).transpose()? {
+                if let Some(handle) = pending_git_diff {
+                    let collected = git_worker_result(handle.join())?;
                     apply_collected_git_diff(&options.changed_files, &collected, &mut db);
+                    extract_base_data(&mut db, &collected)?;
                 }
-                extract_base_data(&mut db)?;
                 return Ok(ExtractOutput {
                     db,
                     files_scanned,
@@ -1392,7 +1391,9 @@ impl ExtractorRegistry {
         let languages_seen: Vec<String> = lang_set.into_iter().collect();
 
         // Join git only here: sorting and the import graph above do not need its facts.
-        let collected_git_diff = pending_git_diff.map(join_git_diff).transpose()?;
+        let collected_git_diff = pending_git_diff
+            .map(|handle| git_worker_result(handle.join()))
+            .transpose()?;
 
         // Save the clean workspace snapshot BEFORE adding live git-diff / git-base-data facts,
         // attaching a stat- and `.git/index`-validated `CachedGitStatus` when available.
@@ -1455,8 +1456,8 @@ impl ExtractorRegistry {
 
         if let Some(ref collected) = collected_git_diff {
             apply_collected_git_diff(&options.changed_files, collected, &mut db);
+            extract_base_data(&mut db, collected)?;
         }
-        extract_base_data(&mut db)?;
 
         Ok(ExtractOutput {
             db,
@@ -1604,10 +1605,7 @@ impl ExtractorRegistry {
                 extract_changed_dur = t.elapsed();
             }
 
-            let git_res = git_handle.map(|h| match h.join() {
-                Ok(res) => res,
-                Err(_) => Ok(CollectedGitDiff::default()),
-            });
+            let git_res = git_handle.map(|h| git_worker_result(h.join()));
 
             ((decoded, changed_res), git_res)
         });
@@ -1626,6 +1624,7 @@ impl ExtractorRegistry {
 
         let collected_git_diff = if let Some(ref patched) = patched_git_status {
             Some(CollectedGitDiff {
+                merge_base: None,
                 name_status_nul: None,
                 porcelain_nul: Some((patched.porcelain_nul.clone(), false)),
                 unified_diff: need_git_changed_line.then(|| patched.unified_diff.clone()),
@@ -1870,14 +1869,14 @@ impl ExtractorRegistry {
 
         if let Some(ref collected) = collected_git_diff {
             apply_collected_git_diff(&options.changed_files, collected, &mut db);
-        }
-        if need_base_data {
-            self.extract_git_base_data_for_plan(
-                repo_root,
-                options.git_base_ref.as_deref(),
-                plan,
-                &mut db,
-            )?;
+            if need_base_data {
+                self.extract_git_base_data_for_plan(
+                    repo_root,
+                    collected.merge_base.as_deref(),
+                    plan,
+                    &mut db,
+                )?;
+            }
         }
 
         let per_file_misses = misses.load(Ordering::Relaxed);
@@ -2234,13 +2233,21 @@ impl ExtractorRegistry {
         git_base_ref: Option<&str>,
         db: &mut FactDatabase,
     ) -> Result<(), CoreError> {
-        self.extract_git_base_data_for_plan(repo_root, git_base_ref, &ExtractionPlan::new(None), db)
+        let merge_base = git_base_ref
+            .map(|base| resolve_git_merge_base(repo_root, base.trim()))
+            .transpose()?;
+        self.extract_git_base_data_for_plan(
+            repo_root,
+            merge_base.as_deref(),
+            &ExtractionPlan::new(None),
+            db,
+        )
     }
 
     fn extract_git_base_data_for_plan(
         &self,
         repo_root: &Path,
-        git_base_ref: Option<&str>,
+        merge_base: Option<&str>,
         plan: &ExtractionPlan<'_>,
         db: &mut FactDatabase,
     ) -> Result<(), CoreError> {
@@ -2270,29 +2277,14 @@ impl ExtractorRegistry {
             })
             .unwrap_or_default();
 
-        if changed_data_files.is_empty() && git_base_ref.is_none() {
+        if changed_data_files.is_empty() {
             return Ok(());
         }
 
-        let base_commit = if let Some(raw_base) = git_base_ref {
-            resolve_git_merge_base(repo_root, raw_base.trim())?
-        } else {
-            let ok = std::process::Command::new("git")
-                .args([
-                    "--no-optional-locks",
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    "HEAD",
-                ])
-                .current_dir(repo_root)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !ok {
-                return Ok(());
-            }
-            "HEAD".to_owned()
+        let base_commit = match merge_base {
+            Some(commit) => commit,
+            None if git_has_head(repo_root)? => "HEAD",
+            None => return Ok(()),
         };
 
         for rel_path in changed_data_files {
@@ -2300,23 +2292,41 @@ impl ExtractorRegistry {
                 continue;
             };
             let spec = format!("{base_commit}:{rel_path}");
-            let Ok(output) = std::process::Command::new("git")
-                .args([
+            let bytes = match run_worktree_git(
+                repo_root,
+                &format!("git show {spec}"),
+                &[
                     "--no-optional-locks",
                     "-c",
                     "core.quotepath=false",
                     "show",
                     &spec,
-                ])
-                .current_dir(repo_root)
-                .output()
-            else {
-                continue;
+                ],
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    // Renames and caller-supplied paths may not exist at the base.
+                    // An existing path with an unreadable blob is an error instead.
+                    let entry = run_worktree_git(
+                        repo_root,
+                        "git ls-tree",
+                        &[
+                            "--literal-pathspecs",
+                            "ls-tree",
+                            "--full-tree",
+                            "-z",
+                            base_commit,
+                            "--",
+                            &rel_path,
+                        ],
+                    )?;
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    return Err(err);
+                }
             };
-            if !output.status.success() {
-                continue;
-            }
-            let Ok(source) = String::from_utf8(output.stdout) else {
+            let Ok(source) = String::from_utf8(bytes) else {
                 continue;
             };
             let content_hash = hash_bytes(source.as_bytes());
@@ -2985,48 +2995,107 @@ fn build_dir_prune_globset(patterns: &[String]) -> Result<GlobSet, CoreError> {
     })
 }
 
-/// Extract `git_changed_file(File, Status)` and `git_changed_line(File, Line)` from the local git
-/// working tree. Only invoked when at least one active law demands one of those relations.
+/// Best-effort local Git facts. Use [`extract_git_diff_facts_with_options`] for enforcement.
 pub fn extract_git_diff_facts(repo_root: &Path, db: &mut FactDatabase) {
     let _ = extract_git_diff_facts_with_options(repo_root, None, &[], db);
 }
 
-/// Extract `git_changed_file(File, Status)` and `git_changed_line(File, Line)` from an optional
-/// base git ref (strictly resolved via `git merge-base <base> HEAD` and diffed against the
-/// scanned working tree), local working-tree changes, and any caller-supplied changed file paths
-/// (`path` or `STATUS:path`).
-///
-/// Fails closed with `CoreError::Extract` when an explicit `git_base_ref` is blank, cannot be
-/// resolved, or shares no merge-base with `HEAD`, preventing PR drift-lock laws from passing
-/// silently on shallow checkouts, unrelated histories, or typos.
 #[derive(Default)]
 struct CollectedGitDiff {
+    // Base data must come from the same commit as the diff, even if the ref moves.
+    merge_base: Option<String>,
     name_status_nul: Option<Vec<u8>>,
     porcelain_nul: Option<(Vec<u8>, bool)>,
     unified_diff: Option<Vec<u8>>,
 }
 
-fn join_git_diff(
-    handle: std::thread::JoinHandle<Result<CollectedGitDiff, CoreError>>,
-) -> Result<CollectedGitDiff, CoreError> {
-    handle
-        .join()
-        .unwrap_or_else(|_| Ok(CollectedGitDiff::default()))
+fn git_worker_result<T>(result: std::thread::Result<Result<T, CoreError>>) -> Result<T, CoreError> {
+    result.map_err(|_| CoreError::Extract {
+        path: String::new(),
+        message: "Git change collection worker panicked".into(),
+    })?
 }
 
-fn git_porcelain_status(repo_root: &Path) -> Option<Vec<u8>> {
+fn run_worktree_git(repo_root: &Path, action: &str, args: &[&str]) -> Result<Vec<u8>, CoreError> {
+    let failed = |reason: String| CoreError::Extract {
+        path: repo_root.display().to_string(),
+        message: format!("{action} failed: {reason}"),
+    };
     let output = std::process::Command::new("git")
-        .args([
+        .args(args)
+        .current_dir(repo_root)
+        .output()
+        .map_err(|err| failed(err.to_string()))?;
+    if !output.status.success() {
+        return Err(failed(format!(
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn git_porcelain_status(repo_root: &Path) -> Result<Vec<u8>, CoreError> {
+    run_worktree_git(
+        repo_root,
+        "git status",
+        &[
             "--no-optional-locks",
             "status",
             "--porcelain",
             "-uall",
             "-z",
+        ],
+    )
+}
+
+fn git_has_head(repo_root: &Path) -> Result<bool, CoreError> {
+    let output = std::process::Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "HEAD",
         ])
         .current_dir(repo_root)
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+        .output();
+    let reason = match output {
+        Ok(out) if out.status.success() => return Ok(true),
+        Ok(out) if out.status.code() == Some(1) || outside_git_worktree(repo_root) => {
+            return Ok(false)
+        }
+        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        Err(_) if outside_git_worktree(repo_root) => return Ok(false),
+        Err(err) => err.to_string(),
+    };
+    Err(CoreError::Extract {
+        path: repo_root.display().to_string(),
+        message: format!("git rev-parse HEAD failed: {reason}"),
+    })
+}
+
+// Git uses exit 128 for both a missing repository and a corrupt index. Only check
+// for a worktree on failure, including linked worktrees and scans of subdirectories.
+fn outside_git_worktree(repo_root: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+        return false;
+    }
+    let Ok(root) = repo_root.canonicalize() else {
+        return false;
+    };
+    let ceilings = std::env::var_os("GIT_CEILING_DIRECTORIES").unwrap_or_default();
+    let ceilings: Vec<_> = std::env::split_paths(&ceilings)
+        .filter(|p| p.is_absolute())
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+    // Git always checks the starting directory, but never ascends into a ceiling.
+    root.ancestors()
+        .take_while(|dir| *dir == root || !ceilings.iter().any(|p| p == dir))
+        .all(|dir| {
+            matches!(fs::symlink_metadata(dir.join(".git")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
 }
 
 fn collect_git_diff_raw(
@@ -3055,6 +3124,7 @@ fn collect_git_diff_raw(
                 "--name-status",
                 "-z",
                 &merge_base,
+                "--",
             ],
             base_ref,
         )?;
@@ -3062,53 +3132,50 @@ fn collect_git_diff_raw(
         out.name_status_nul = Some(name_status_bytes);
 
         if need_changed_lines && has_diff {
-            let diff_patch_bytes = run_git_checked(
-                repo_root,
-                &[
-                    "--no-optional-locks",
-                    "-c",
-                    "core.quotepath=false",
-                    "diff",
-                    "--no-ext-diff",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "-U0",
-                    &merge_base,
-                ],
-                base_ref,
-            )?;
-            out.unified_diff = Some(diff_patch_bytes);
+            out.unified_diff = Some(git_changed_lines(repo_root, &merge_base)?);
         }
 
-        out.porcelain_nul = untracked.join().ok().flatten().map(|stdout| (stdout, true));
-    } else if let Some(stdout) = git_porcelain_status(repo_root) {
+        out.merge_base = Some(merge_base);
+        out.porcelain_nul = Some((git_worker_result(untracked.join())?, true));
+    } else {
+        let stdout = match git_porcelain_status(repo_root) {
+            Ok(stdout) => stdout,
+            Err(_) if outside_git_worktree(repo_root) => return Ok(out),
+            Err(err) => return Err(err),
+        };
         let has_status = !stdout.is_empty();
         out.porcelain_nul = Some((stdout, false));
 
         if need_changed_lines && has_status {
-            if let Ok(diff_out) = std::process::Command::new("git")
-                .args([
-                    "--no-optional-locks",
-                    "-c",
-                    "core.quotepath=false",
-                    "diff",
-                    "--no-ext-diff",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "-U0",
-                    "HEAD",
-                ])
-                .current_dir(repo_root)
-                .output()
-            {
-                if diff_out.status.success() {
-                    out.unified_diff = Some(diff_out.stdout);
-                }
-            }
+            out.unified_diff = match git_changed_lines(repo_root, "HEAD") {
+                Ok(bytes) => Some(bytes),
+                // A repository with no commits has no HEAD to diff against.
+                Err(_) if !git_has_head(repo_root)? => None,
+                Err(err) => return Err(err),
+            };
         }
     }
 
     Ok(out)
+}
+
+fn git_changed_lines(repo_root: &Path, commit: &str) -> Result<Vec<u8>, CoreError> {
+    run_worktree_git(
+        repo_root,
+        "git diff",
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U0",
+            commit,
+            "--",
+        ],
+    )
 }
 
 fn apply_collected_git_diff(
@@ -3136,6 +3203,11 @@ fn apply_collected_git_diff(
     }
 }
 
+/// Extract changed files and lines relative to a merge base or the local working tree.
+/// Caller-supplied paths (`path` or `STATUS:path`) supplement Git's changes.
+///
+/// Returns `CoreError::Extract` if worktree status fails or an explicit base is blank,
+/// cannot be resolved, or shares no merge base with `HEAD`.
 pub fn extract_git_diff_facts_with_options(
     repo_root: &Path,
     git_base_ref: Option<&str>,

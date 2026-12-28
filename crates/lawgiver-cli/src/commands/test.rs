@@ -1243,6 +1243,69 @@ violation(F, L, C, N) :- call(F, L, C, N), N = "bad".
     }
 
     #[test]
+    fn score_case_distinguishes_sites_on_the_same_line() {
+        let case: TestCaseSpec = toml::from_str(
+            r#"
+expect_lines = [1]
+expect_count = 2
+expect_sites = [
+    { file = "b.rs", line = 1, column = 4, symbol = "run" },
+    { file = "a.rs", line = 1, column = 4, symbol = "run" },
+]
+"#,
+        )
+        .unwrap();
+        let site = |file: &str, column, symbol: &str| RawViolation {
+            file: file.into(),
+            line: 1,
+            column,
+            symbol: symbol.into(),
+            custom_message: None,
+        };
+        let law = dummy_law();
+        for wrong in [
+            site("c.rs", 4, "run"),
+            site("b.rs", 8, "run"),
+            site("b.rs", 4, "other"),
+            site("a.rs", 4, "run"),
+        ] {
+            let (m, reason) = score_case(&case, &law, &[site("a.rs", 4, "run"), wrong]).unwrap();
+            assert_eq!((m.tp, m.fp, m.fn_count), (1, 1, 1));
+            assert!(!m.metric_ok);
+            assert!(reason.unwrap().contains("b.rs"));
+        }
+        let actual = [site("a.rs", 4, "run"), site("b.rs", 4, "run")];
+        let (m, reason) = score_case(&case, &law, &actual).unwrap();
+        assert_eq!((m.tp, m.fp, m.fn_count), (2, 0, 0));
+        assert!(m.metric_ok && reason.is_none());
+    }
+
+    #[test]
+    fn score_case_keeps_supplemental_failures_out_of_site_metrics() {
+        let mut case: TestCaseSpec = toml::from_str(
+            r#"
+expect_sites = [{ file = "a.rs", line = 1, column = 4, symbol = "run" }]
+expect_decision = "allow"
+"#,
+        )
+        .unwrap();
+        let actual = [RawViolation {
+            file: "a.rs".into(),
+            line: 1,
+            column: 4,
+            symbol: "run".into(),
+            custom_message: None,
+        }];
+        for count in [None, Some(1)] {
+            case.expect_count = count;
+            let (m, reason) = score_case(&case, &dummy_law(), &actual).unwrap();
+            assert!(!m.extra_ok && m.metric_ok);
+            assert!(reason.unwrap().contains("expected decision"));
+            assert_eq!((m.tp, m.fp, m.fn_count), (1, 0, 0));
+        }
+    }
+
+    #[test]
     fn score_case_computes_exact_line_tp_fp_fn() {
         let law = dummy_law();
         let case = TestCaseSpec {
@@ -1262,6 +1325,7 @@ violation(F, L, C, N) :- call(F, L, C, N), N = "bad".
             changed_lines: BTreeMap::new(),
             expect: None,
             expect_lines: Some(vec![2, 5, 9]),
+            expect_sites: None,
             expect_count: None,
             expect_contains: Some("bad".into()),
             expect_decision: None,

@@ -8,12 +8,13 @@ use std::collections::HashMap;
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawValue, RelationDomain, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_COMMENT,
-    REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
-    REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL,
-    REL_RUST_CALL_ARG, REL_RUST_CONST, REL_RUST_DEF, REL_RUST_GLOB_EXPORT, REL_RUST_MACRO_CALL,
-    REL_RUST_METHOD_CHAIN, REL_RUST_MOD, REL_RUST_PATH_REF, REL_RUST_STRUCT_DEF,
-    REL_RUST_UNIT_RETURN, REL_RUST_UNSAFE, REL_STRING_LIT, REL_SUPPRESSION, REL_TEST_FN,
+    RawValue, RelationDomain, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE,
+    REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
+    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
+    REL_METHOD_CALL, REL_RUST_CALL_ARG, REL_RUST_CONST, REL_RUST_DEF, REL_RUST_GLOB_EXPORT,
+    REL_RUST_MACRO_CALL, REL_RUST_METHOD_CHAIN, REL_RUST_MOD, REL_RUST_PATH_REF,
+    REL_RUST_STRUCT_DEF, REL_RUST_UNIT_RETURN, REL_RUST_UNSAFE, REL_STRING_LIT, REL_SUPPRESSION,
+    REL_TEST_FN,
 };
 use lawgiver_core::CoreError;
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -38,6 +39,7 @@ impl RustExtractor {
                 REL_CALL.into(),
                 REL_METHOD_CALL.into(),
                 REL_CALL_EDGE.into(),
+                REL_CALL_SITE.into(),
                 REL_IMPORT.into(),
                 REL_IMPORT_SYMBOL.into(),
                 REL_IMPORT_TYPE.into(),
@@ -80,7 +82,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "13"
+        "14"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -136,11 +138,13 @@ impl Extractor for RustExtractor {
         let in_test_path = is_test_path(input.rel_path) || has_cfg_test(&syntax.attrs);
         let mut visitor = RustVisitor {
             rel_path: input.rel_path,
+            sites: crate::source::CallSites::new(facts),
             facts,
             in_test: in_test_path,
             current_fn: None,
             loop_depth: 0,
             callback_loop_depth: 0,
+            iterator_callback: false,
             use_aliases: HashMap::new(),
             cfg_guards: Vec::new(),
             borrowed_depth: 0,
@@ -163,8 +167,10 @@ struct RustVisitor<'a, 'n> {
     facts: &'a mut FactSink<'n>,
     in_test: bool,
     current_fn: Option<String>,
+    sites: crate::source::CallSites,
     loop_depth: i64,
     callback_loop_depth: i64,
+    iterator_callback: bool,
     use_aliases: HashMap<String, String>,
     cfg_guards: Vec<String>,
     borrowed_depth: usize,
@@ -590,7 +596,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         span: Span,
         is_exported: bool,
         body_lines: i64,
-    ) -> (bool, Option<String>) {
+    ) -> (bool, Option<String>, Option<crate::source::Pos>) {
         let name = sig.ident.to_string();
         let (line, col) = Self::line_col(span);
         let is_test_fn = has_test_attr(attrs);
@@ -674,7 +680,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         if is_test_fn || has_cfg_test(attrs) {
             self.in_test = true;
         }
-        (prev_in_test, prev_fn)
+        (prev_in_test, prev_fn, self.sites.owner.replace((line, col)))
     }
 }
 
@@ -966,7 +972,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             &node.vis,
             fn_in_test,
         );
-        let (prev_in_test, prev_fn) = self.record_fn_signature(
+        let (prev_in_test, prev_fn, prev_owner) = self.record_fn_signature(
             &node.sig,
             &node.attrs,
             node.sig.span(),
@@ -976,6 +982,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         self.visit_block(&node.block);
         self.in_test = prev_in_test;
         self.current_fn = prev_fn;
+        self.sites.owner = prev_owner;
         self.cfg_guards.truncate(saved_cfg);
     }
 
@@ -991,7 +998,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             &node.vis,
             fn_in_test,
         );
-        let (prev_in_test, prev_fn) = self.record_fn_signature(
+        let (prev_in_test, prev_fn, prev_owner) = self.record_fn_signature(
             &node.sig,
             &node.attrs,
             node.sig.span(),
@@ -1001,6 +1008,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         self.visit_block(&node.block);
         self.in_test = prev_in_test;
         self.current_fn = prev_fn;
+        self.sites.owner = prev_owner;
         self.cfg_guards.truncate(saved_cfg);
     }
 
@@ -1011,13 +1019,14 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             .as_ref()
             .map(|b| Self::span_lines(b.brace_token.span.join()))
             .unwrap_or(1);
-        let (prev_in_test, prev_fn) =
+        let (prev_in_test, prev_fn, prev_owner) =
             self.record_fn_signature(&node.sig, &node.attrs, node.sig.span(), false, body_lines);
         if let Some(block) = &node.default {
             self.visit_block(block);
         }
         self.in_test = prev_in_test;
         self.current_fn = prev_fn;
+        self.sites.owner = prev_owner;
         self.cfg_guards.truncate(saved_cfg);
     }
 
@@ -1191,10 +1200,21 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         visit::visit_expr_unsafe(self, node);
     }
 
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let previous = self.sites.owner;
+        // Only the direct iterator argument inherits the owner, not a closure it creates.
+        if !std::mem::take(&mut self.iterator_callback) || node.asyncness.is_some() {
+            self.sites.owner = None;
+        }
+        visit::visit_expr_closure(self, node);
+        self.sites.owner = previous;
+    }
+
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        let any_needed = [REL_CALL, REL_CALL_EDGE, REL_LOOP_CALL, REL_RUST_CALL_ARG]
-            .into_iter()
-            .any(|rel| self.facts.wants(rel));
+        let any_needed = self.sites.enabled
+            || [REL_CALL, REL_CALL_EDGE, REL_LOOP_CALL, REL_RUST_CALL_ARG]
+                .into_iter()
+                .any(|rel| self.facts.wants(rel));
         if let (true, syn::Expr::Path(expr_path)) = (any_needed, node.func.as_ref()) {
             let start = item_start(&node.attrs, None, &[], expr_start(&node.func));
             let callee = self.resolve_path(&expr_path.path);
@@ -1208,6 +1228,17 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                     RawValue::bool(self.in_test),
                 ]
             });
+            if self.sites.enabled {
+                let adjusted;
+                let target = if self.inline_mod_depth != 0 && callee.starts_with("super::") {
+                    adjusted = adjust_inline_mod_super(&callee, self.inline_mod_depth);
+                    &adjusted
+                } else {
+                    &callee
+                };
+                self.sites
+                    .push(self.facts, self.rel_path, (line, col), target);
+            }
             if let Some(caller) = &self.current_fn {
                 self.facts.push(REL_CALL_EDGE, || {
                     vec![RawValue::str(caller), RawValue::str(&callee)]
@@ -1264,6 +1295,8 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             });
         }
         self.emit_call_args(method_line, method_col, &method, node.args.iter());
+        self.sites
+            .push(self.facts, self.rel_path, (line, col), &method);
         if let Some(caller) = &self.current_fn {
             self.facts.push(REL_CALL_EDGE, || {
                 vec![RawValue::str(caller), RawValue::str(&method)]
@@ -1293,6 +1326,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             for arg in &node.args {
                 if is_rust_closure_expr(arg) {
                     self.callback_loop_depth += 1;
+                    self.iterator_callback = true;
                     self.visit_expr(arg);
                     self.callback_loop_depth -= 1;
                 } else {

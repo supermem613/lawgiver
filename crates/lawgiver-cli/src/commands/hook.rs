@@ -10,7 +10,7 @@ use lawgiver_core::facts::{
 };
 use lawgiver_core::finding::{Finding, HookDecision, Severity};
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
-use lawgiver_extract::extract_git_diff_facts;
+use lawgiver_extract::extract_git_diff_facts_with_options;
 use lawgiver_extract::hook::{extract_hook_calls, ExtractedHookCall};
 use lawgiver_laws::config::default_user_dir;
 use lawgiver_laws::dedup::deduplicate_findings;
@@ -773,7 +773,8 @@ fn apply_session_lifecycle(
             }
         }
         if need_git_diff && call.event_name == "Stop" {
-            extract_git_diff_facts(cwd, &mut call.db);
+            extract_git_diff_facts_with_options(cwd, None, &[], &mut call.db)
+                .map_err(|err| err.to_string())?;
         }
     }
     Ok(())

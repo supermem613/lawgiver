@@ -123,6 +123,80 @@ fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&st
 }
 
 #[test]
+fn call_sites_use_the_enclosing_definition_only_when_requested() {
+    let samples: [(&dyn Extractor, &str, &str, i64); 6] = [
+        (&RustExtractor::new(), "a.rs", "fn run() {\n  work();\n}", 1),
+        (
+            &TsExtractor::new(),
+            "a.ts",
+            "function run() {\n  work();\n}\nwork();",
+            10,
+        ),
+        (
+            &CExtractor::new(),
+            "a.c",
+            "void run(void) {\n  work();\n}",
+            1,
+        ),
+        (
+            &CppExtractor::new(),
+            "a.cpp",
+            "void run() {\n  work();\n}",
+            1,
+        ),
+        (
+            &CSharpExtractor::new(),
+            "a.cs",
+            "class A { void run() {\n  work();\n} }",
+            16,
+        ),
+        (
+            &ScalaExtractor::new(),
+            "a.scala",
+            "object A { def run() = {\n  work();\n} }",
+            16,
+        ),
+    ];
+    for (ext, rel_path, source, owner_col) in samples {
+        let input = ExtractInput {
+            rel_path,
+            abs_path: Path::new(rel_path),
+            source,
+            content_hash: "test",
+        };
+        let extract = |relation: &str| {
+            let needed = |name: &str| name == relation;
+            let mut sink = FactSink::new(&needed);
+            ext.extract(&input, &mut sink).unwrap();
+            sink.into_facts()
+        };
+        assert_eq!(
+            extract("call_site"),
+            [RawFact::new(
+                "call_site",
+                vec![
+                    RawValue::str(rel_path),
+                    RawValue::int(2),
+                    RawValue::int(3),
+                    RawValue::str("work"),
+                    RawValue::int(1),
+                    RawValue::int(owner_col),
+                ]
+            )],
+            "{rel_path}"
+        );
+        assert_eq!(
+            extract("call_edge"),
+            [RawFact::new(
+                "call_edge",
+                vec![RawValue::str("run"), RawValue::str("work")]
+            )],
+            "{rel_path}"
+        );
+    }
+}
+
+#[test]
 fn builtin_extractors_match_declared_emits_and_relation_catalog() {
     let rust_sample = r#"
 // a normal comment
@@ -439,6 +513,7 @@ fn capability_matrix_covers_every_catalog_relation_and_surfaces_gaps() {
         "export",
         "import_symbol",
         "fn_meta",
+        "call_site",
         "loop_stmt",
         "loop_call",
     ] {
@@ -1752,6 +1827,7 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
         relations: BTreeSet::from([
             "file".into(),
             "call".into(),
+            "call_site".into(),
             "import".into(),
             "import_resolved".into(),
             "import_cycle".into(),
@@ -1797,6 +1873,7 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
     assert_eq!(patched1.languages_seen, cold1.languages_seen);
     assert_eq!(db_signature(&patched1.db), db_signature(&cold1.db));
     assert_eq!(patched1.cache_stats.misses, 1);
+    assert_eq!(patched1.db.relation("call_site").unwrap().len(), 2);
 
     // 2. Import edit creating a cycle (a <-> b) -> SCC recomputed and matches cold.
     write_with_mtime(

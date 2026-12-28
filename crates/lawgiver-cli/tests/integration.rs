@@ -3506,6 +3506,148 @@ violation(F, L, "found second marker") :-
 }
 
 #[test]
+fn enforce_git_base_resolves_once_for_changes_and_old_values() {
+    let repo = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "-q"]);
+    let law = root.join(".lawgiver/laws/base.dl");
+    fs::create_dir_all(law.parent().unwrap()).unwrap();
+    fs::write(
+        &law,
+        r#"@law changed-rule
+@severity error
+@message "Changed rule"
+violation(F, L, 1, Old) :-
+    git_changed_file(F, "M"),
+    git_changed_line(F, L),
+    data_value(F, "rule", "new"),
+    git_base_data_value(F, "rule", Old).
+"#,
+    )
+    .unwrap();
+    let data = root.join("rules.json");
+    fs::write(&data, "{\"rule\":\"old\"}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    fs::write(&data, "{\"rule\":\"intermediate\"}\n").unwrap();
+    git(&["commit", "-qam", "change on branch"]);
+    fs::write(&data, "{\"rule\":\"new\"}\n").unwrap();
+    // Put the fixture before the snapshot's one-second timestamp cutoff.
+    for path in [law, data] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+
+    for (pass, hits) in [("full", 0), ("snapshot", 1)] {
+        let trace = cache.path().join(format!("{pass}.jsonl"));
+        let output = Command::new(bin())
+            .current_dir(root)
+            .args(["enforce", "-U", "-z", "-r", "HEAD~1", "-d"])
+            .arg(cache.path())
+            .env("GIT_TRACE2_EVENT", &trace)
+            .output()
+            .unwrap();
+        let report = parse_json(std::str::from_utf8(&output.stdout).unwrap());
+        let resolutions = fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .map(parse_json)
+            .filter(|e| e["event"] == "cmd_name" && e["name"] == "merge-base")
+            .count();
+        assert_eq!(resolutions, 1, "{pass}");
+        assert_eq!(output.status.code(), Some(1), "{report}");
+        assert_eq!(report["perf"]["counts"]["cacheHits"], hits, "{pass}");
+        let findings = report["data"]["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["file"], "rules.json");
+        assert_eq!(findings[0]["line"], 1);
+        assert_eq!(findings[0]["symbol"], "old");
+    }
+}
+
+#[test]
+fn git_status_failure_is_not_a_clean_scan_or_an_allowed_stop() {
+    let repo = tempfile::tempdir().unwrap();
+    let inputs = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let laws = root.join(".lawgiver/laws");
+    fs::create_dir_all(&laws).unwrap();
+    fs::write(
+        laws.join("dirty.dl"),
+        "@law dirty\n@severity error\n@message \"Dirty\"\nviolation(F, 1, 1, S) :- git_changed_file(F, S).\n",
+    )
+    .unwrap();
+    let (code, out, _) = run_cli(&[
+        "-C",
+        root.to_str().unwrap(),
+        "enforce",
+        "-U",
+        "-N",
+        "-G",
+        "M:manual.txt",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(
+        parse_json(&out)["data"]["findings"][0]["file"],
+        "manual.txt"
+    );
+
+    assert!(Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let stop = inputs.path().join("stop.json");
+    fs::write(&stop, r#"{"hook_event_name":"Stop"}"#).unwrap();
+    fs::write(root.join(".git/index"), "invalid").unwrap();
+    for args in [
+        &["enforce", "-U", "-N"][..],
+        &["hook", "-U", "-f", "json", "-i", stop.to_str().unwrap()],
+    ] {
+        let output = Command::new(bin())
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        let result = parse_json(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(output.status.code(), Some(2), "{result}");
+        assert!(result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("git status"));
+    }
+
+    let nested = root.join("nested");
+    let nested_laws = nested.join(".lawgiver/laws");
+    fs::create_dir_all(&nested_laws).unwrap();
+    fs::copy(laws.join("dirty.dl"), nested_laws.join("dirty.dl")).unwrap();
+    let output = Command::new(bin())
+        .current_dir(&nested)
+        .args(["enforce", "-U", "-N", "-G", "M:manual.txt"])
+        .env("GIT_CEILING_DIRECTORIES", root)
+        .output()
+        .unwrap();
+    let report = parse_json(std::str::from_utf8(&output.stdout).unwrap());
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(report["data"]["findings"][0]["file"], "manual.txt");
+}
+
+#[test]
 fn findings_result_cache_validates_and_invalidates_git_diff_state() {
     fn find_phase<'a>(json: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
         json["perf"]["phases"]
@@ -3596,10 +3738,42 @@ violation(F, 1, "dirty") :-
         Some("hit")
     );
 
+    // The cached result describes the default index and object store.
+    let alternate = cache_tmp.path().join("index");
+    fs::write(&alternate, "invalid").unwrap();
+    for key in ["GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"] {
+        let failed = Command::new(bin())
+            .args(["-C", &root_s, "enforce", "-U", "-d", &cache_s])
+            .env(key, &alternate)
+            .output()
+            .unwrap();
+        let error = parse_json(std::str::from_utf8(&failed.stdout).unwrap());
+        assert_eq!(failed.status.code(), Some(2), "{key}: {error}");
+        assert_eq!(error["error"]["code"], "extract_error");
+    }
+
     // Dirtying tracked file invalidates immediately and reports git_diff_file violation.
     fs::write(root.join("tracked.txt"), "dirty\n").expect("modify tracked.txt");
     let j3 = enforce(1);
     assert_eq!(j3["data"]["findings"].as_array().map(|a| a.len()), Some(1));
+
+    // A shared clone can lose its objects without changing HEAD or the index.
+    let objects = root.join(".git/objects");
+    let borrowed = cache_tmp.path().join("borrowed");
+    fs::rename(&objects, &borrowed).unwrap();
+    let missing = enforce(2);
+    assert_eq!(missing["error"]["code"], "extract_error");
+    fs::create_dir_all(objects.join("info")).unwrap();
+    fs::write(
+        objects.join("info/alternates"),
+        borrowed.to_str().unwrap().replace('\\', "/"),
+    )
+    .unwrap();
+    let shared = enforce(1);
+    assert_eq!(shared["data"]["findings"][0]["file"], "tracked.txt");
+    fs::rename(borrowed, cache_tmp.path().join("offline")).unwrap();
+    let offline = enforce(2);
+    assert_eq!(offline["error"]["code"], "extract_error");
 }
 
 #[test]

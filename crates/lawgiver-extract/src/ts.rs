@@ -1,22 +1,22 @@
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_COMMENT, REL_DEF,
-    REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
-    REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL,
-    REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION, REL_TS_CALL_ARG, REL_TS_GLOBAL_ACCESS,
-    REL_TS_JSX_ATTR,
+    RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE,
+    REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
+    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
+    REL_METHOD_CALL, REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION, REL_TS_CALL_ARG,
+    REL_TS_GLOBAL_ACCESS, REL_TS_JSX_ATTR,
 };
 use lawgiver_core::CoreError;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, AwaitExpression, BindingPatternKind, CallExpression, Declaration, DoWhileStatement,
-    ExportAllDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
-    ExportNamedDeclaration, Expression, ForInStatement, ForOfStatement, ForStatement, Function,
-    ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
-    JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement, MemberExpression,
-    MethodDefinition, NewExpression, PropertyDefinition, Statement, StringLiteral, UnaryOperator,
-    VariableDeclarator, WhileStatement,
+    Argument, ArrowFunctionExpression, AwaitExpression, BindingPatternKind, CallExpression,
+    Declaration, DoWhileStatement, ExportAllDeclaration, ExportDefaultDeclaration,
+    ExportDefaultDeclarationKind, ExportNamedDeclaration, Expression, ForInStatement,
+    ForOfStatement, ForStatement, Function, ImportDeclaration, ImportDeclarationSpecifier,
+    ImportExpression, ImportOrExportKind, JSXAttributeItem, JSXAttributeValue, JSXElementName,
+    JSXOpeningElement, MemberExpression, MethodDefinition, NewExpression, PropertyDefinition,
+    Statement, StringLiteral, UnaryOperator, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -48,6 +48,7 @@ impl TsExtractor {
                 REL_CALL.into(),
                 REL_METHOD_CALL.into(),
                 REL_CALL_EDGE.into(),
+                REL_CALL_SITE.into(),
                 REL_IMPORT.into(),
                 REL_IMPORT_TYPE.into(),
                 REL_IMPORT_SYMBOL.into(),
@@ -81,7 +82,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "11"
+        "12"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -140,16 +141,18 @@ impl Extractor for TsExtractor {
             BTreeMap::new()
         };
 
-        let needs_calls = [
-            REL_CALL,
-            REL_METHOD_CALL,
-            REL_CALL_EDGE,
-            REL_LOOP_CALL,
-            REL_TS_CALL_ARG,
-            REL_IGNORED_TEST,
-        ]
-        .into_iter()
-        .any(|relation| facts.wants(relation));
+        let sites = crate::source::CallSites::new(facts);
+        let needs_calls = sites.enabled
+            || [
+                REL_CALL,
+                REL_METHOD_CALL,
+                REL_CALL_EDGE,
+                REL_LOOP_CALL,
+                REL_TS_CALL_ARG,
+                REL_IGNORED_TEST,
+            ]
+            .into_iter()
+            .any(|relation| facts.wants(relation));
         let needs_members = facts.wants(REL_TS_GLOBAL_ACCESS) || facts.wants(REL_IGNORED_TEST);
         let mut visitor = TsVisitor {
             rel_path: input.rel_path,
@@ -158,6 +161,8 @@ impl Extractor for TsExtractor {
             facts,
             in_test: is_ts_test_path(input.rel_path),
             current_fn: None,
+            sites,
+            bound_site: None,
             loop_depth: 0,
             callback_loop_depth: 0,
             in_export: false,
@@ -187,6 +192,8 @@ struct TsVisitor<'a, 'n> {
     facts: &'a mut FactSink<'n>,
     in_test: bool,
     current_fn: Option<String>,
+    sites: crate::source::CallSites,
+    bound_site: Option<(u32, crate::source::Pos)>,
     loop_depth: i64,
     callback_loop_depth: i64,
     in_export: bool,
@@ -214,6 +221,50 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
         let (s_line, _) = self.offset_line_col(start);
         let (e_line, _) = self.offset_line_col(end);
         (e_line - s_line + 1).max(1)
+    }
+
+    fn member_function(
+        &mut self,
+        key: &oxc_ast::ast::PropertyKey<'_>,
+        span: oxc_span::Span,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        is_async: bool,
+    ) {
+        let Some(name) = key.static_name() else {
+            return;
+        };
+        let (line, col) = self.offset_line_col(key.span().start);
+        self.facts.push(REL_DEF, || {
+            vec![
+                RawValue::str(self.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::str(name.as_ref()),
+            ]
+        });
+        if self.facts.wants(REL_FN_META) {
+            let lines = self.span_lines(span.start, span.end);
+            self.facts.push(REL_FN_META, || {
+                vec![
+                    RawValue::str(self.rel_path),
+                    RawValue::int(line),
+                    RawValue::int(col),
+                    RawValue::str(name.as_ref()),
+                    RawValue::bool(is_async),
+                    RawValue::bool(false),
+                    RawValue::int((params.items.len() + usize::from(params.rest.is_some())) as i64),
+                    RawValue::int(lines),
+                ]
+            });
+        }
+        self.bound_site = Some((span.start, (line, col)));
+    }
+
+    // Bind only the initializer itself, not anonymous callbacks nested inside it.
+    fn bound_owner(&self, start: u32) -> Option<crate::source::Pos> {
+        self.bound_site
+            .filter(|(offset, _)| *offset == start)
+            .map(|(_, at)| at)
     }
 
     fn push_process_spawn(&mut self, offset: u32) {
@@ -586,6 +637,8 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_function(&mut self, node: &Function<'b>, flags: oxc_syntax::scope::ScopeFlags) {
         let prev = self.current_fn.clone();
+        let prev_owner = self.sites.owner;
+        self.sites.owner = self.bound_owner(node.span.start);
         let prev_export = self.in_export;
         if let Some(id) = &node.id {
             let (line, col) = self.offset_line_col(id.span.start);
@@ -614,16 +667,26 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                 ]
             });
             self.current_fn = Some(name);
+            self.sites.owner = Some((line, col));
         }
         // Nested functions inside an exported function are not themselves exported.
         self.in_export = false;
         walk::walk_function(self, node, flags);
         self.in_export = prev_export;
         self.current_fn = prev;
+        self.sites.owner = prev_owner;
+    }
+
+    fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'b>) {
+        let previous = self.sites.owner;
+        self.sites.owner = self.bound_owner(node.span.start);
+        walk::walk_arrow_function_expression(self, node);
+        self.sites.owner = previous;
     }
 
     fn visit_variable_declarator(&mut self, node: &VariableDeclarator<'b>) {
         let prev = self.current_fn.clone();
+        let prev_bound = self.bound_site;
         let prev_export = self.in_export;
         if let BindingPatternKind::BindingIdentifier(id) = &node.id.kind {
             if let Some(init) = &node.init {
@@ -656,6 +719,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                             ]
                         });
                         self.current_fn = Some(name);
+                        self.bound_site = Some((arrow.span.start, (line, col)));
                     }
                     Expression::FunctionExpression(func) => {
                         let (line, col) = self.offset_line_col(id.span.start);
@@ -685,6 +749,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                             ]
                         });
                         self.current_fn = Some(name);
+                        self.bound_site = Some((func.span.start, (line, col)));
                     }
                     _ => {}
                 }
@@ -692,6 +757,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         }
         self.in_export = false;
         walk::walk_variable_declarator(self, node);
+        self.bound_site = prev_bound;
         self.in_export = prev_export;
         self.current_fn = prev;
     }
@@ -780,6 +846,8 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                         RawValue::bool(self.in_test),
                     ]
                 });
+                self.sites
+                    .push(self.facts, self.rel_path, (line, col), name);
                 if let Some(caller) = &self.current_fn {
                     self.facts.push(REL_CALL_EDGE, || {
                         vec![RawValue::str(caller), RawValue::str(name)]
@@ -821,6 +889,8 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                         RawValue::bool(self.in_test),
                     ]
                 });
+                self.sites
+                    .push(self.facts, self.rel_path, (line, col), &full);
                 if let Some(caller) = &self.current_fn {
                     self.facts.push(REL_CALL_EDGE, || {
                         vec![RawValue::str(caller), RawValue::str(&full)]
@@ -842,10 +912,15 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                 self.visit_ts_type_parameter_instantiation(type_params);
             }
             for arg in &node.arguments {
-                if arg.as_expression().is_some_and(is_ts_callback_expr) {
+                if let Some((start, is_async)) = arg.as_expression().and_then(ts_callback) {
+                    let previous = self.bound_site;
+                    if !is_async {
+                        self.bound_site = self.sites.owner.map(|at| (start, at));
+                    }
                     self.callback_loop_depth += 1;
                     self.visit_argument(arg);
                     self.callback_loop_depth -= 1;
+                    self.bound_site = previous;
                 } else {
                     self.visit_argument(arg);
                 }
@@ -856,41 +931,28 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     }
 
     fn visit_method_definition(&mut self, node: &MethodDefinition<'b>) {
-        if let Some(name) = node.key.static_name() {
-            let name_str = name.as_ref();
-            if name_str != "constructor" {
-                let (line, col) = self.offset_line_col(node.key.span().start);
-                self.facts.push(REL_DEF, || {
-                    vec![
-                        RawValue::str(self.rel_path),
-                        RawValue::int(line),
-                        RawValue::int(col),
-                        RawValue::str(name_str),
-                    ]
-                });
-            }
+        let previous = self.bound_site;
+        if node.key.static_name().as_deref() != Some("constructor") {
+            let func = &node.value;
+            self.member_function(&node.key, func.span, &func.params, func.r#async);
         }
         walk::walk_method_definition(self, node);
+        self.bound_site = previous;
     }
 
     fn visit_property_definition(&mut self, node: &PropertyDefinition<'b>) {
-        if matches!(
-            node.value,
-            Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
-        ) {
-            if let Some(name) = node.key.static_name() {
-                let (line, col) = self.offset_line_col(node.key.span().start);
-                self.facts.push(REL_DEF, || {
-                    vec![
-                        RawValue::str(self.rel_path),
-                        RawValue::int(line),
-                        RawValue::int(col),
-                        RawValue::str(name.as_ref()),
-                    ]
-                });
+        let previous = self.bound_site;
+        match &node.value {
+            Some(Expression::ArrowFunctionExpression(arrow)) => {
+                self.member_function(&node.key, arrow.span, &arrow.params, arrow.r#async);
             }
+            Some(Expression::FunctionExpression(func)) => {
+                self.member_function(&node.key, func.span, &func.params, func.r#async);
+            }
+            _ => {}
         }
         walk::walk_property_definition(self, node);
+        self.bound_site = previous;
     }
 
     fn visit_member_expression(&mut self, node: &MemberExpression<'b>) {
@@ -1046,11 +1108,12 @@ fn is_ts_iterator_method(method: &str) -> bool {
     )
 }
 
-fn is_ts_callback_expr(expr: &Expression<'_>) -> bool {
+fn ts_callback(expr: &Expression<'_>) -> Option<(u32, bool)> {
     match expr {
-        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
-        Expression::ParenthesizedExpression(paren) => is_ts_callback_expr(&paren.expression),
-        _ => false,
+        Expression::ArrowFunctionExpression(f) => Some((f.span.start, f.r#async)),
+        Expression::FunctionExpression(f) => Some((f.span.start, f.r#async)),
+        Expression::ParenthesizedExpression(paren) => ts_callback(&paren.expression),
+        _ => None,
     }
 }
 

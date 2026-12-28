@@ -18,8 +18,8 @@ pub use scala::ScalaExtractor;
 
 use lawgiver_core::extractor::FactSink;
 use lawgiver_core::facts::{
-    RawValue, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_COMMENT, REL_DEF,
-    REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
+    RawValue, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE, REL_COMMENT,
+    REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
     REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL, REL_STRING_LIT, REL_SUPPRESSION,
     REL_TEST_FN,
 };
@@ -34,6 +34,7 @@ pub(super) fn cross_language_code_emits(with_await: bool) -> Vec<String> {
         REL_CALL.into(),
         REL_METHOD_CALL.into(),
         REL_CALL_EDGE.into(),
+        REL_CALL_SITE.into(),
         REL_IMPORT.into(),
         REL_IMPORT_SYMBOL.into(),
         REL_EXPORT.into(),
@@ -59,6 +60,7 @@ pub(super) struct WalkCtx<'a, 'n> {
     pub(super) facts: &'a mut FactSink<'n>,
     pub(super) in_test: bool,
     pub(super) current_fn: Option<String>,
+    sites: crate::source::CallSites,
     pub(super) loop_depth: i64,
 }
 
@@ -155,6 +157,8 @@ impl<'a, 'n> WalkCtx<'a, 'n> {
                 RawValue::bool(self.in_test),
             ]
         });
+        self.sites
+            .push(self.facts, self.rel_path, (line, col), callee);
         if let Some(caller) = &self.current_fn {
             self.facts.push(REL_CALL_EDGE, || {
                 vec![RawValue::str(caller), RawValue::str(callee)]
@@ -195,6 +199,8 @@ impl<'a, 'n> WalkCtx<'a, 'n> {
                 RawValue::bool(self.in_test),
             ]
         });
+        self.sites
+            .push(self.facts, self.rel_path, (line, col), method);
         if let Some(caller) = &self.current_fn {
             self.facts.push(REL_CALL_EDGE, || {
                 vec![RawValue::str(caller), RawValue::str(method)]

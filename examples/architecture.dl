@@ -59,15 +59,35 @@ violation(File, Line, Col, Target) :-
 @fix "Route writes through the single canonical owner module."
 @lang rust
 
-reaches_writer(Caller, Target) :-
-    call_edge(Caller, Target),
+local_def(File, Name) :- def(File, _, _, Name), file(File, "rust").
+qualified_local(File, Name, Path) :- local_def(File, Name), concat("self::", Name, Path).
+multiple_files(Name) :- local_def(F, Name), local_def(G, Name), F != G.
+multiple_defs(F, Name) :- def(F, L, _, Name), def(F, M, _, Name), L != M.
+multiple_defs(F, Name) :- def(F, L, C, Name), def(F, L, D, Name), C != D.
+
+reaches_writer(File, Line, Col) :-
+    call_site(File, _, _, Target, Line, Col),
     matches(Target, "(^|::)(write_config|save_config|write_state|save_state)$").
-reaches_writer(Caller, Target) :-
-    reaches_writer(Mid, Target),
-    call_edge(Caller, Mid).
+writer_helper(File, Name) :-
+    reaches_writer(File, Line, Col),
+    def(File, Line, Col, Name),
+    !multiple_defs(File, Name).
+reaches_writer(File, Line, Col) :-
+    writer_helper(File, Name),
+    call_site(File, _, _, Name, Line, Col).
+reaches_writer(File, Line, Col) :-
+    writer_helper(File, Name),
+    qualified_local(File, Name, Path),
+    call_site(File, _, _, Path, Line, Col).
+reaches_writer(File, Line, Col) :-
+    writer_helper(Other, Name),
+    local_def(Other, Name),
+    !multiple_files(Name),
+    call_site(File, _, _, Name, Line, Col),
+    !local_def(File, Name).
 
 violation(File, Line, Col, Name) :-
-    reaches_writer(Name, _),
+    reaches_writer(File, Line, Col),
     def(File, Line, Col, Name),
     !contains(File, "config"),
     !contains(File, "state").

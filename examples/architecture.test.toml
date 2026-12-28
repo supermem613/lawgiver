@@ -97,6 +97,10 @@ fn helper() { write_config(); }
 pub fn handler() { helper(); }
 """
 expect_lines = [2, 3]
+expect_sites = [
+    { file = "src/api.rs", line = 2, column = 1, symbol = "helper" },
+    { file = "src/api.rs", line = 3, column = 5, symbol = "handler" },
+]
 
 [[case]]
 name = "allows state write inside approved config owner"
@@ -232,3 +236,58 @@ expect = "pass"
 [case.files]
 "src/format.rs" = "pub const FORMAT_VERSION: u32 = 3;"
 "src/reader.rs" = "use crate::format::FORMAT_VERSION;"
+
+[[case]]
+name = "only the writing helper and its local caller reach the writer"
+law = "arch/single-owner-state-write"
+expect_sites = [
+    { file = "src/b.rs", line = 1, column = 1, symbol = "helper" },
+    { file = "src/b.rs", line = 2, column = 1, symbol = "run" },
+]
+[case.files]
+"src/a.rs" = "fn helper() {}\nfn run() { helper(); }"
+"src/b.rs" = "fn helper() { write_state(); }\nfn run() { helper(); }"
+"src/c.rs" = "fn other() { helper(); }"
+
+[[case]]
+name = "a unique cross-file helper keeps the calling definition site"
+law = "arch/single-owner-state-write"
+expect_sites = [{ file = "src/api.rs", line = 1, column = 1, symbol = "run" }]
+[case.files]
+"src/config.rs" = "pub fn persist() { save_config(); }"
+"src/api.rs" = "fn run() { persist(); }"
+"src/other.rs" = "fn run() {}"
+
+[[case]]
+name = "an inline module can call an unambiguous parent helper through an import"
+law = "arch/single-owner-state-write"
+file = "src/api.rs"
+code = """
+fn persist() { save_config(); }
+mod client {
+    use super::persist;
+    fn run() { persist(); }
+}
+"""
+expect_sites = [
+    { file = "src/api.rs", line = 1, column = 1, symbol = "persist" },
+    { file = "src/api.rs", line = 4, column = 5, symbol = "run" },
+]
+
+[[case]]
+name = "a method name alone cannot identify the receiver of a writer call"
+law = "arch/single-owner-state-write"
+file = "src/api.rs"
+code = """
+impl A { fn run(&self) {} } impl B { fn run(&self) { self.write_state(); } }
+fn other(a: &A) { a.run(); }
+"""
+expect_sites = [{ file = "src/api.rs", line = 1, column = 38, symbol = "run" }]
+
+[[case]]
+name = "a parent outside the file is not a local writer with the same name"
+law = "arch/single-owner-state-write"
+expect_sites = [{ file = "src/api.rs", line = 1, column = 1, symbol = "persist" }]
+[case.files]
+"src/lib.rs" = "mod api;\nfn persist() {}"
+"src/api.rs" = "fn persist() { write_state(); }\nfn run() { super::persist(); }"

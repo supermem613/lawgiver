@@ -37,9 +37,9 @@ violation(File, Line, Col, Callee) :-
 @lang any
 
 violation(File, Line, Col, Target) :-
-    fn_meta(File, Line, Col, Name, true, _, _, _),
+    fn_meta(File, Line, Col, _, true, _, _, _),
     !matches(File, "(\\.(test|spec|stories)\\.|(^|/)(tests?|__tests__|fixtures|__fixtures__|__mocks__|stories)/)"),
-    call_edge(Name, Target),
+    call_site(File, _, _, Target, Line, Col),
     matches(Target, "(^|::|\\.)(readFileSync|writeFileSync|appendFileSync|statSync|lstatSync|readdirSync|existsSync|mkdirSync|rmSync|unlinkSync|renameSync|copyFileSync|execSync|execFileSync|spawnSync|sleep|read_to_string)$").
 
 @law perf/no-deep-loop-nesting

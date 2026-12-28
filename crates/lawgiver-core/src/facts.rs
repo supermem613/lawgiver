@@ -11,6 +11,7 @@ pub const REL_DEF: &str = "def";
 pub const REL_CALL: &str = "call";
 pub const REL_METHOD_CALL: &str = "method_call";
 pub const REL_CALL_EDGE: &str = "call_edge";
+pub const REL_CALL_SITE: &str = "call_site";
 pub const REL_IMPORT: &str = "import";
 pub const REL_IMPORT_TYPE: &str = "import_type";
 pub const REL_IMPORT_SYMBOL: &str = "import_symbol";
@@ -438,6 +439,22 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Callee", ColumnType::Str),
         ],
         description: "Intra-procedural call graph edge for reachability queries",
+    },
+    RelationSpec {
+        name: REL_CALL_SITE,
+        domain: RelationDomain::Code,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Callee", ColumnType::Str),
+            col("OwnerLine", ColumnType::Int),
+            col("OwnerCol", ColumnType::Int),
+        ],
+        description: "Call expression and its enclosing definition site in the same file. Callee is not a resolved definition.",
     },
     RelationSpec {
         name: REL_IMPORT,

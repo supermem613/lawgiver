@@ -71,10 +71,11 @@ Supported `[[case]]` input shapes:
 - `files = { ... }` / `[case.files]` or `[case.fixtures]`: multi-file virtual workspace for cross-file import-cycle, dead-code, or manifest laws. Place all scalar `[[case]]` fields before `[case.files]` or `[case.fixtures]` sub-table headers.
 - `hook = '''{...}'''` (with optional `markers = [".vcs-wrapper/meta.json"]`): hook event JSON payload evaluated with an isolated temporary marker directory for `ancestor_has(...)`.
 
-Supported `[[case]]` assertions (declare at least one of the first four):
+Supported `[[case]]` assertions (declare at least one of the first five):
 
 - `expect = "fail" | "pass"`: checks for at least one violation or zero violations.
-- `expect_lines = [3, 7]`: checks exact 1-based violation lines and computes line-level TP, FP, and FN counts.
+- `expect_lines = [3, 7]`: checks the set of 1-based line numbers across all files.
+- `expect_sites = [{ file = "src/api.rs", line = 3, column = 5, symbol = "handler" }]`: checks every finding against all four fields. Order does not matter. Duplicate occurrences count separately. Use `[]` for no findings. When present, sites determine TP, FP, and FN counts. Line and count assertions still apply.
 - `expect_count = 2`: checks exact violation count.
 - `expect_decision = "deny" | "allow"`: verifies hook blocking behavior (`deny` for `error`-severity violations, `allow` otherwise).
 - `expect_contains = "substr"`: requires at least one violation message or symbol to contain `"substr"`.

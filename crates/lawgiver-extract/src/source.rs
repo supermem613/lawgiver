@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use lawgiver_core::extractor::FactSink;
 use lawgiver_core::facts::RawValue::{self, Bool, Int};
 
-use lawgiver_core::facts::SOURCE_RELATIONS;
+use lawgiver_core::facts::{REL_CALL_SITE, SOURCE_RELATIONS};
 
 pub(crate) fn with_relations(mut emits: Vec<String>) -> Vec<String> {
     emits.extend(SOURCE_RELATIONS.iter().map(|&r| r.to_owned()));
@@ -12,6 +12,37 @@ pub(crate) fn with_relations(mut emits: Vec<String>) -> Vec<String> {
 }
 
 pub(crate) type Pos = (i64, i64);
+
+pub(crate) struct CallSites {
+    pub enabled: bool,
+    pub owner: Option<Pos>,
+}
+
+impl CallSites {
+    pub fn new(facts: &FactSink<'_>) -> Self {
+        Self {
+            enabled: facts.wants_any(&[REL_CALL_SITE]),
+            owner: None,
+        }
+    }
+
+    pub fn push(&self, facts: &mut FactSink<'_>, file: &str, (line, col): Pos, callee: &str) {
+        if self.enabled {
+            if let Some((owner_line, owner_col)) = self.owner {
+                facts.push(REL_CALL_SITE, || {
+                    vec![
+                        RawValue::str(file),
+                        Int(line),
+                        Int(col),
+                        RawValue::str(callee),
+                        Int(owner_line),
+                        Int(owner_col),
+                    ]
+                });
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Unit {

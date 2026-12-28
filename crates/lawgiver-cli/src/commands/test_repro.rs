@@ -73,6 +73,7 @@ pub(crate) struct TestCaseSpec {
     pub(crate) changed_lines: BTreeMap<String, Vec<i64>>,
     pub(crate) expect: Option<String>,
     pub(crate) expect_lines: Option<Vec<usize>>,
+    pub(crate) expect_sites: Option<Vec<TestActualSite>>,
     pub(crate) expect_count: Option<usize>,
     pub(crate) expect_contains: Option<String>,
     pub(crate) expect_decision: Option<String>,
@@ -94,14 +95,14 @@ pub(crate) struct TestCaseFailure {
     pub(crate) outcome: Option<String>,
 }
 
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TestActualSite {
     pub(crate) file: String,
     pub(crate) line: i64,
     pub(crate) column: i64,
     pub(crate) symbol: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub(crate) custom_message: Option<String>,
 }
 
@@ -763,11 +764,12 @@ pub(crate) fn score_case(
 ) -> Result<(CaseMetrics, Option<String>), String> {
     if case.expect.is_none()
         && case.expect_lines.is_none()
+        && case.expect_sites.is_none()
         && case.expect_count.is_none()
         && case.expect_decision.is_none()
     {
         return Err(
-            "case must declare at least one expectation (`expect`, `expect_lines`, `expect_count`, or `expect_decision`)"
+            "case must declare at least one expectation (`expect`, `expect_lines`, `expect_sites`, `expect_count`, or `expect_decision`)"
                 .into(),
         );
     }
@@ -779,6 +781,7 @@ pub(crate) fn score_case(
     };
     let mut reasons: Vec<String> = Vec::new();
     let actual_count = violations.len();
+    let has_location_or_count = case.expect_lines.is_some() || case.expect_count.is_some();
 
     if let Some(expected_vec) = &case.expect_lines {
         let expected: BTreeSet<usize> = expected_vec.iter().copied().collect();
@@ -811,7 +814,12 @@ pub(crate) fn score_case(
             metrics.metric_ok = false;
             reasons.push(format!("expected {n} violations, got {actual_count}"));
         }
-    } else if let Some(decision) = &case.expect_decision {
+    }
+    if let Some(decision) = case
+        .expect_decision
+        .as_ref()
+        .filter(|_| !has_location_or_count || case.expect_sites.is_some())
+    {
         let effective = if actual_count == 0 || program.severity == Severity::Shadow {
             lawgiver_core::finding::HookDecision::Allow
         } else {
@@ -853,7 +861,7 @@ pub(crate) fn score_case(
                 ));
             }
         }
-    } else if let Some(exp) = &case.expect {
+    } else if let Some(exp) = case.expect.as_ref().filter(|_| !has_location_or_count) {
         match exp.as_str() {
             "fail" => {
                 if actual_count > 0 {
@@ -884,7 +892,7 @@ pub(crate) fn score_case(
         }
     }
 
-    if case.expect_lines.is_some() || case.expect_count.is_some() {
+    if has_location_or_count || (case.expect_sites.is_some() && case.expect_decision.is_some()) {
         if let Some(exp) = &case.expect {
             match exp.as_str() {
                 "fail" if actual_count == 0 => {
@@ -904,6 +912,44 @@ pub(crate) fn score_case(
                     ));
                 }
             }
+        }
+    }
+
+    if let Some(expected) = &case.expect_sites {
+        // Site counts drive benchmark thresholds. Other assertions must still pass.
+        metrics.extra_ok = metrics.metric_ok;
+        metrics.metric_ok = true;
+        // Count each occurrence once, independent of the solver's output order.
+        let mut missing = BTreeMap::new();
+        for site in expected {
+            let key = (
+                site.file.as_str(),
+                site.line,
+                site.column,
+                site.symbol.as_str(),
+            );
+            *missing.entry(key).or_insert(0usize) += 1;
+        }
+        let mut matched = 0;
+        for v in violations {
+            let key = (v.file.as_str(), v.line, v.column, v.symbol.as_str());
+            if let Some(count) = missing.get_mut(&key) {
+                if *count > 0 {
+                    *count -= 1;
+                    matched += 1;
+                }
+            }
+        }
+        metrics.tp = matched;
+        metrics.fp = actual_count - matched;
+        metrics.fn_count = expected.len() - matched;
+        if metrics.fp != 0 || metrics.fn_count != 0 {
+            metrics.metric_ok = false;
+            missing.retain(|_, count| *count > 0);
+            reasons.push(format!(
+                "expected sites: missing {missing:?}, {} unexpected",
+                metrics.fp
+            ));
         }
     }
 

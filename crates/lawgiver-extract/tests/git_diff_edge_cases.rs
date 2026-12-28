@@ -76,6 +76,57 @@ fn git_diff_extraction_handles_base_ref_and_explicit_changed_files() {
 }
 
 #[test]
+fn git_changes_report_unreadable_objects_instead_of_missing_facts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    run_git(root, &["init", "-q"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+    run_git(root, &["config", "user.name", "Test"]);
+    let data = root.join("rules.json");
+    std::fs::write(&data, "{\"rule\":\"old\"}\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["-c", "gc.auto=0", "commit", "-qm", "base"]);
+    std::fs::write(&data, "{\"rule\":\"changed\"}\n").unwrap();
+
+    // Keep the path in HEAD and the index but make its old content unavailable.
+    let blob = Command::new("git")
+        .args(["rev-parse", "HEAD:rules.json"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(blob.status.success());
+    let oid = std::str::from_utf8(&blob.stdout).unwrap().trim();
+    let object = root.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+    std::fs::rename(object, root.join("withheld")).unwrap();
+
+    let subdir = root.join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let registry = ExtractorRegistry::with_builtins();
+    let extract = |relation: &str| {
+        let options = ExtractOptions {
+            law_demands: Some(vec![LawDemand {
+                relations: [relation.to_owned()].into(),
+                ..LawDemand::default()
+            }]),
+            ..ExtractOptions::default()
+        };
+        registry
+            .extract_paths(&subdir, &[], None, &options)
+            .err()
+            .map(|e| e.to_string())
+    };
+    let lines = extract(REL_GIT_CHANGED_LINE);
+    let base = extract(lawgiver_core::facts::REL_GIT_BASE_DATA_VALUE);
+    assert!(
+        lines.as_ref().is_some_and(|e| e.contains("git diff"))
+            && base
+                .as_ref()
+                .is_some_and(|e| e.contains("git show") && e.contains("rules.json")),
+        "lines: {lines:?}, base: {base:?}"
+    );
+}
+
+#[test]
 fn invalid_blank_and_unmerged_base_refs_fail_closed() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
@@ -259,6 +310,7 @@ fn git_diff_hunk_containing_header_like_content_does_not_misattribute_subsequent
 
     let updated = "l1\n++ b/hijacked.rs\nl2\nl3\n\nl5\nl6\nl7\ninserted_tail\nl8\n";
     std::fs::write(root.join("real.txt"), updated).expect("write updated");
+    std::fs::write(root.join("HEAD"), "a filename, not a revision").unwrap();
 
     let mut db = FactDatabase::default();
     extract_git_diff_facts_with_options(root, None, &[], &mut db).expect("extract git diff");

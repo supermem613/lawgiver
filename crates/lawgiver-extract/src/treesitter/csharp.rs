@@ -34,7 +34,7 @@ impl Extractor for CSharpExtractor {
     }
 
     fn version(&self) -> &str {
-        "5"
+        "6"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -71,6 +71,7 @@ impl Extractor for CSharpExtractor {
             return Ok(());
         }
         let mut ctx = WalkCtx {
+            sites: crate::source::CallSites::new(facts),
             rel_path: input.rel_path,
             source: input.source,
             facts,
@@ -87,6 +88,12 @@ impl Extractor for CSharpExtractor {
 
 fn walk_csharp(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
     match node.kind() {
+        "lambda_expression" | "anonymous_method_expression" => {
+            let previous = ctx.sites.owner.take();
+            walk_children(node, ctx, walk_csharp);
+            ctx.sites.owner = previous;
+            return;
+        }
         "using_directive" => {
             let raw = ctx.text(node).trim();
             let spec = raw
@@ -210,12 +217,14 @@ fn walk_csharp(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                     }
                     let prev_in_test = ctx.in_test;
                     let prev_fn = ctx.current_fn.replace(name);
+                    let prev_owner = ctx.sites.owner.replace(super::pos(name_node));
                     if is_test {
                         ctx.in_test = true;
                     }
                     walk_children(node, ctx, walk_csharp);
                     ctx.in_test = prev_in_test;
                     ctx.current_fn = prev_fn;
+                    ctx.sites.owner = prev_owner;
                     return;
                 }
             }

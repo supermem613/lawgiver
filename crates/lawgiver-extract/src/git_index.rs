@@ -15,9 +15,26 @@ use crate::{external::OwnedProcess, stat_from_metadata, WalkOutput};
 const MAX_UNIGNORED_EXTRA_FILES: usize = 1024;
 const MAX_UNIGNORED_EXTRA_DIRS: usize = 256;
 
+// The manifest tracks the worktree's own .git metadata, not paths supplied to Git.
+fn has_git_path_override() -> bool {
+    [
+        "GIT_INDEX_FILE",
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+}
+
 /// Resolves `(git_dir, common_dir)` for a repository root, supporting both standard `.git/`
 /// directories and linked worktrees whose `.git` file contains `gitdir: <path>`.
 pub(crate) fn resolve_git_dirs(repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    if has_git_path_override() {
+        return None;
+    }
     let dot_git = repo_root.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;
     let git_dir = if meta.is_dir() {
@@ -53,6 +70,11 @@ pub(crate) fn resolve_git_dirs(repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
         git_dir.clone()
     };
 
+    // A shared clone can lose its backing store without a change to its own metadata.
+    let objects = common_dir.join("objects");
+    if !objects.is_dir() || objects.join("info/alternates").try_exists().ok()? {
+        return None;
+    }
     Some((git_dir, common_dir))
 }
 
@@ -665,7 +687,9 @@ pub(crate) fn validate_cached_git_status(
     need_changed_lines: bool,
     safe_mtime_cutoff_secs: u64,
 ) -> bool {
-    if need_changed_lines && !cached.includes_unified_diff {
+    if (need_changed_lines && !cached.includes_unified_diff)
+        || resolve_git_dirs(repo_root).is_none()
+    {
         return false;
     }
     if walk.skipped_dirs.as_slice() != cached.skipped_dirs.as_slice()

@@ -128,6 +128,7 @@ export async function asyncRead(p: string) {
 }
 """
 expect_lines = [2]
+expect_sites = [{ file = "src/svc.ts", line = 2, column = 23, symbol = "readFileSync" }]
 
 [[case]]
 name = "allows async function calling non-blocking readFile"
@@ -217,3 +218,62 @@ law = "perf/no-clone-in-nested-loop"
 file = "src/hot.rs"
 code = "pub fn f(s: &str) { for _ in 0..2 { for _ in 0..2 { let _ = s.len(); } } }\n"
 expect = "pass"
+
+[[case]]
+name = "a sync namesake cannot supply the async caller's target"
+law = "perf/no-blocking-in-async"
+expect_sites = [{ file = "src/live.ts", line = 1, column = 16, symbol = "fs.readFileSync" }]
+[case.files]
+"src/live.ts" = "async function run() { fs.readFileSync('x'); }"
+"src/sync.ts" = "function run() { sleep(); }"
+"src/other.ts" = "async function run() { await readFile('x'); }"
+
+[[case]]
+name = "same-line methods and function properties have distinct owners"
+law = "perf/no-blocking-in-async"
+file = "src/jobs.ts"
+code = """
+class A { async run() { sleep(); } } class B { async run() {} }
+class C { run = async () => { execSync('x'); }; }
+class D { run = async function() { statSync('x'); }; }
+"""
+expect_sites = [
+    { file = "src/jobs.ts", line = 1, column = 17, symbol = "sleep" },
+    { file = "src/jobs.ts", line = 2, column = 11, symbol = "execSync" },
+    { file = "src/jobs.ts", line = 3, column = 11, symbol = "statSync" },
+]
+
+[[case]]
+name = "nested synchronous functions and callbacks do not block the outer async owner"
+law = "perf/no-blocking-in-async"
+file = "src/jobs.js"
+code = """
+const run = async () => {
+  function inner() { sleep(); }
+  later(() => execSync('x'));
+  later(function () { statSync('x'); });
+  readFileSync('x');
+};
+"""
+expect_sites = [{ file = "src/jobs.js", line = 1, column = 7, symbol = "readFileSync" }]
+
+[[case]]
+name = "C# async methods with the same name do not share blocking calls"
+law = "perf/no-blocking-in-async"
+file = "src/Jobs.cs"
+code = """
+class A { async Task Run() { io.sleep(); } }
+class B { async Task Run() {} }
+"""
+expect_sites = [{ file = "src/Jobs.cs", line = 1, column = 22, symbol = "sleep" }]
+
+[[case]]
+name = "iterator callbacks retain their owner but nested deferred closures do not"
+law = "perf/no-blocking-in-async"
+expect_sites = [
+    { file = "src/jobs.rs", line = 1, column = 1, symbol = "std::thread::sleep" },
+    { file = "src/jobs.ts", line = 1, column = 16, symbol = "fs.readFileSync" },
+]
+[case.files]
+"src/jobs.rs" = "async fn run() { jobs.iter().for_each(|t| { std::thread::sleep(*t); later(|| read_to_string()); }); }"
+"src/jobs.ts" = "async function run() { jobs.forEach(t => { fs.readFileSync(t); later(() => execSync(t)); }); }"

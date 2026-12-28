@@ -34,7 +34,7 @@ impl Extractor for ScalaExtractor {
     }
 
     fn version(&self) -> &str {
-        "5"
+        "6"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -71,6 +71,7 @@ impl Extractor for ScalaExtractor {
             return Ok(());
         }
         let mut ctx = WalkCtx {
+            sites: crate::source::CallSites::new(facts),
             rel_path: input.rel_path,
             source: input.source,
             facts,
@@ -87,6 +88,12 @@ impl Extractor for ScalaExtractor {
 
 fn walk_scala(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
     match node.kind() {
+        "lambda_expression" => {
+            let previous = ctx.sites.owner.take();
+            walk_children(node, ctx, walk_scala);
+            ctx.sites.owner = previous;
+            return;
+        }
         "import_declaration" => {
             let raw = ctx.text(node).trim();
             let spec = raw.strip_prefix("import").unwrap_or(raw).trim();
@@ -162,12 +169,14 @@ fn walk_scala(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                     }
                     let prev_in_test = ctx.in_test;
                     let prev_fn = ctx.current_fn.replace(name);
+                    let prev_owner = ctx.sites.owner.replace(super::pos(name_node));
                     if is_test {
                         ctx.in_test = true;
                     }
                     walk_children(node, ctx, walk_scala);
                     ctx.in_test = prev_in_test;
                     ctx.current_fn = prev_fn;
+                    ctx.sites.owner = prev_owner;
                     return;
                 }
             }
