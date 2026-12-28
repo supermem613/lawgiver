@@ -25,16 +25,11 @@ violation(File, Line, 1, Name) :-
 @fix "Delete the long name. If the file builds arguments for another program, move them to their own file."
 @lang rust
 
-in_test_module(File, Line) :-
-    string_lit(File, Line, _, _),
-    rust_mod(File, ModLine, _, _, true, true),
-    ModLine < Line.
-
 production_switch(File, Line, Col, Text) :-
     string_lit(File, Line, Col, Text),
+    test_context(File, Line, Col, false),
     starts_with(File, "src/"),
-    matches(Text, "^-{1,2}[A-Za-z0-9_]"),
-    !in_test_module(File, Line).
+    matches(Text, "^-{1,2}[A-Za-z0-9_]").
 
 parses_switches(File) :-
     production_switch(File, _, _, Text),
@@ -67,16 +62,11 @@ violation(File, Line, 1, Name) :-
 @fix "Choose another letter, or call the performance module."
 @lang rust
 
-in_test_module(File, Line) :-
-    string_lit(File, Line, _, _),
-    rust_mod(File, ModLine, _, _, true, true),
-    ModLine < Line.
-
 violation(File, Line, Col, "-z") :-
     string_lit(File, Line, Col, "-z"),
+    test_context(File, Line, Col, false),
     starts_with(File, "src/"),
-    File != "src/perf.rs",
-    !in_test_module(File, Line).
+    File != "src/perf.rs".
 
 @law cli/switch-one-meaning
 @severity error

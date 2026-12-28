@@ -55,6 +55,27 @@ mod tests {
 expect_lines = [4, 5]
 
 [[case]]
+name = "checks production switches after an inline test module"
+law = "cli/no-long-switch-in-parser"
+file = "src/parse.rs"
+code = '''
+#[cfg(test)] mod cases { fn sample() { parse("--test"); } }
+fn parse(s: &str) -> bool { matches!(s, "-a" | "--all") }
+#[test] fn rejects() { parse("--bad"); }
+'''
+expect_sites = [{ file = "src/parse.rs", line = 2, column = 48, symbol = "--all" }]
+
+[[case]]
+name = "a switch in a test does not make a file a parser"
+law = "cli/no-long-switch-in-parser"
+file = "src/build.rs"
+code = '''
+#[test] fn sample() { run("-a"); }
+fn build() { run("--locked"); }
+'''
+expect = "pass"
+
+[[case]]
 name = "allows long arguments for another program"
 law = "cli/no-long-switch-in-parser"
 file = "src/update.rs"
@@ -109,6 +130,17 @@ mod tests {
 }
 """
 expect_lines = [2]
+
+[[case]]
+name = "checks reserved switches after test scope ends"
+law = "cli/reserved-switch-owner"
+file = "src/parse.rs"
+code = '''
+#[cfg(test)] mod cases { fn sample() { use_flag("-z"); } }
+fn run() { use_flag("-z"); }
+#[test] fn sample() { use_flag("-z"); }
+'''
+expect_sites = [{ file = "src/parse.rs", line = 2, column = 21, symbol = "-z" }]
 
 [[case]]
 name = "allows the owner to read the performance switch"

@@ -1,4 +1,4 @@
-use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSites as Sites};
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE,
     REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
@@ -82,7 +82,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "13"
+        "14"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -142,7 +142,9 @@ impl Extractor for TsExtractor {
         };
 
         let sites = crate::source::CallSites::new(facts);
+        let contexts = crate::source::TestContexts::new(input.rel_path, facts);
         let needs_calls = sites.enabled
+            || contexts.wants(Sites::CALLS.union(Sites::METHODS))
             || [
                 REL_CALL,
                 REL_METHOD_CALL,
@@ -162,6 +164,7 @@ impl Extractor for TsExtractor {
             in_test: is_ts_test_path(input.rel_path),
             current_fn: None,
             sites,
+            contexts,
             bound_site: None,
             loop_depth: 0,
             callback_loop_depth: 0,
@@ -193,6 +196,7 @@ struct TsVisitor<'a, 'n> {
     in_test: bool,
     current_fn: Option<String>,
     sites: crate::source::CallSites,
+    contexts: crate::source::TestContexts<'a>,
     bound_site: Option<(u32, crate::source::Pos)>,
     loop_depth: i64,
     callback_loop_depth: i64,
@@ -223,6 +227,19 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
         (e_line - s_line + 1).max(1)
     }
 
+    fn push_def(&mut self, (line, col): crate::source::Pos, name: &str) {
+        self.contexts
+            .push(self.facts, Sites::DEFINITIONS, (line, col), self.in_test);
+        self.facts.push(REL_DEF, || {
+            vec![
+                RawValue::str(self.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::str(name),
+            ]
+        });
+    }
+
     fn member_function(
         &mut self,
         key: &oxc_ast::ast::PropertyKey<'_>,
@@ -234,14 +251,7 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
             return;
         };
         let (line, col) = self.offset_line_col(key.span().start);
-        self.facts.push(REL_DEF, || {
-            vec![
-                RawValue::str(self.rel_path),
-                RawValue::int(line),
-                RawValue::int(col),
-                RawValue::str(name.as_ref()),
-            ]
-        });
+        self.push_def((line, col), name.as_ref());
         if self.facts.wants(REL_FN_META) {
             let lines = self.span_lines(span.start, span.end);
             self.facts.push(REL_FN_META, || {
@@ -685,14 +695,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
             let param_count =
                 (node.params.items.len() + usize::from(node.params.rest.is_some())) as i64;
             let body_lines = self.span_lines(node.span.start, node.span.end);
-            self.facts.push(REL_DEF, || {
-                vec![
-                    RawValue::str(self.rel_path),
-                    RawValue::int(line),
-                    RawValue::int(col),
-                    RawValue::str(&name),
-                ]
-            });
+            self.push_def((line, col), &name);
             self.facts.push(REL_FN_META, || {
                 vec![
                     RawValue::str(self.rel_path),
@@ -737,14 +740,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                             + usize::from(arrow.params.rest.is_some()))
                             as i64;
                         let body_lines = self.span_lines(arrow.span.start, arrow.span.end);
-                        self.facts.push(REL_DEF, || {
-                            vec![
-                                RawValue::str(self.rel_path),
-                                RawValue::int(line),
-                                RawValue::int(col),
-                                RawValue::str(&name),
-                            ]
-                        });
+                        self.push_def((line, col), &name);
                         self.facts.push(REL_FN_META, || {
                             vec![
                                 RawValue::str(self.rel_path),
@@ -767,14 +763,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                             + usize::from(func.params.rest.is_some()))
                             as i64;
                         let body_lines = self.span_lines(func.span.start, func.span.end);
-                        self.facts.push(REL_DEF, || {
-                            vec![
-                                RawValue::str(self.rel_path),
-                                RawValue::int(line),
-                                RawValue::int(col),
-                                RawValue::str(&name),
-                            ]
-                        });
+                        self.push_def((line, col), &name);
                         self.facts.push(REL_FN_META, || {
                             vec![
                                 RawValue::str(self.rel_path),
@@ -855,6 +844,8 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         if let Expression::Identifier(id) = &node.callee {
             let (line, col) = self.offset_line_col(node.span.start);
             let callee = format!("new {}", id.name.as_str());
+            self.contexts
+                .push(self.facts, Sites::CALLS, (line, col), self.in_test);
             self.facts.push_call(&callee, || {
                 vec![
                     RawValue::str(self.rel_path),
@@ -877,6 +868,8 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
             _ if !self.needs_calls => {}
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
+                self.contexts
+                    .push(self.facts, Sites::CALLS, (line, col), self.in_test);
                 self.facts.push_call(name, || {
                     vec![
                         RawValue::str(self.rel_path),
@@ -912,6 +905,12 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                 };
                 is_iterator_call = is_ts_iterator_method(method);
                 let mut full = expr_chain(object);
+                self.contexts.push(
+                    self.facts,
+                    Sites::CALLS.union(Sites::METHODS),
+                    (line, col),
+                    self.in_test,
+                );
                 self.facts.push(REL_METHOD_CALL, || {
                     vec![
                         RawValue::str(self.rel_path),
@@ -1039,10 +1038,12 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     }
 
     fn visit_string_literal(&mut self, node: &StringLiteral<'b>) {
-        if !self.facts.wants(REL_STRING_LIT) {
+        if !self.contexts.wants(Sites::STRINGS) && !self.facts.wants(REL_STRING_LIT) {
             return;
         }
         let (line, col) = self.offset_line_col(node.span.start);
+        self.contexts
+            .push(self.facts, Sites::STRINGS, (line, col), self.in_test);
         self.facts.push(REL_STRING_LIT, || {
             vec![
                 RawValue::str(self.rel_path),

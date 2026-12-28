@@ -171,6 +171,105 @@ fn ts_static_members_preserve_dotted_call_facts_under_demand() {
 }
 
 #[test]
+fn test_context_matches_definition_call_and_literal_sites_on_demand() {
+    let samples: [(&dyn Extractor, &str, &str, i64); 6] = [
+        (
+            &RustExtractor::new(),
+            "a.rs",
+            "#[test]\nfn check() {\n  log(\"x\");\n}",
+            1,
+        ),
+        (
+            &TsExtractor::new(),
+            "a.test.ts",
+            "\nfunction check() {\n  log(\"x\");\n}",
+            10,
+        ),
+        (
+            &CExtractor::new(),
+            "a.c",
+            "\nvoid test_run(void) {\n  log(\"x\");\n}",
+            1,
+        ),
+        (
+            &CppExtractor::new(),
+            "a.cpp",
+            "\nvoid test_run() {\n  log(\"x\");\n}",
+            1,
+        ),
+        (
+            &CSharpExtractor::new(),
+            "a.cs",
+            "class A {\n[Fact] void Check() {\n  log(\"x\");\n} }",
+            13,
+        ),
+        (
+            &ScalaExtractor::new(),
+            "tests/a.scala",
+            "object A {\ndef check() = {\n  log(\"x\")\n} }",
+            5,
+        ),
+    ];
+    for (ext, rel_path, source, col) in samples {
+        let input = ExtractInput {
+            rel_path,
+            abs_path: Path::new(rel_path),
+            source,
+            content_hash: "test",
+        };
+        let facts = ext.extract_all(&input).unwrap();
+        let mut contexts: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == "test_context")
+            .map(|f| match f.args.as_slice() {
+                [RawValue::Str(file), RawValue::Int(line), RawValue::Int(col), RawValue::Bool(test)]
+                    if file == rel_path =>
+                {
+                    (*line, *col, *test)
+                }
+                args => panic!("unexpected context {args:?}"),
+            })
+            .collect();
+        contexts.sort_unstable();
+        let mut expected = vec![(2, col, true), (3, 3, true), (3, 7, true)];
+        match rel_path {
+            "a.cs" => expected.insert(0, (1, 7, false)),
+            "tests/a.scala" => expected.insert(0, (1, 8, true)),
+            _ => {}
+        }
+        assert_eq!(contexts, expected, "{rel_path}");
+        assert_needed_facts_match_full_extraction(ext, &input, &facts);
+    }
+}
+
+#[test]
+fn test_context_restores_production_scope_and_deduplicates_shared_sites() {
+    let ext = RustExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/contest.rs",
+        abs_path: Path::new("src/contest.rs"),
+        source: r#"#[cfg(test)] mod cases { fn f() { log!("same"); } }
+#[cfg(not(test))] fn f() { "same".trim().len(); }"#,
+        content_hash: "test",
+    };
+    let mut sink = FactSink::new(&|rel| rel == "test_context");
+    ext.extract(&input, &mut sink).unwrap();
+    let facts = sink.into_facts();
+    for (idx, line) in input.source.lines().enumerate() {
+        let col = line.find('"').unwrap() + 1;
+        let at_literal: Vec<_> = facts
+            .iter()
+            .filter(|f| {
+                f.args[1] == RawValue::int((idx + 1) as i64)
+                    && f.args[2] == RawValue::int(col as i64)
+            })
+            .map(|f| &f.args[3])
+            .collect();
+        assert_eq!(at_literal, [&RawValue::bool(idx == 0)]);
+    }
+}
+
+#[test]
 fn call_sites_use_the_enclosing_definition_only_when_requested() {
     let samples: [(&dyn Extractor, &str, &str, i64); 6] = [
         (&RustExtractor::new(), "a.rs", "fn run() {\n  work();\n}", 1),
@@ -1413,6 +1512,58 @@ fn demand_skips_unrequested_work_on_cache_misses_and_hits() {
 }
 
 #[test]
+fn test_context_cache_distinguishes_site_demands_for_files_and_workspaces() {
+    use lawgiver_core::extractor::TestContextSites as Sites;
+
+    let registry = ExtractorRegistry::with_builtins();
+    let repo = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = lawgiver_core::cache::FlatCache::for_repo(dir.path(), repo.path());
+    let target = repo.path().join("a.rs");
+    std::fs::write(&target, "fn run() {\n  emit(\"x\");\n  obj.step();\n}").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let run = |paths: &[std::path::PathBuf], sites| {
+        let opts = ExtractOptions {
+            law_demands: Some(vec![LawDemand {
+                relations: ["test_context".to_owned()].into(),
+                test_context_sites: sites,
+                ..LawDemand::default()
+            }]),
+            ..ExtractOptions::default()
+        };
+        let out = registry
+            .extract_paths(repo.path(), paths, Some(&cache), &opts)
+            .unwrap();
+        let positions = out
+            .db
+            .relation("test_context")
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[1].display(&out.db.interner),
+                    row[2].display(&out.db.interner),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        (positions, out.cache_stats.hits)
+    };
+    for paths in [std::slice::from_ref(&target), &[]] {
+        let (calls, _) = run(paths, Sites::CALLS);
+        assert_eq!(calls, [("2".into(), "3".into())].into());
+        let (methods, _) = run(paths, Sites::METHODS);
+        assert_eq!(methods, [("3".into(), "3".into())].into());
+        assert_eq!(run(paths, Sites::ALL).0.len(), 4);
+        assert_eq!(run(paths, Sites::CALLS), (calls, 1));
+    }
+}
+
+#[test]
 fn planned_cache_isolates_callee_filters_and_respects_language() {
     let registry = ExtractorRegistry::with_builtins();
     let repo = tempfile::tempdir().unwrap();
@@ -1495,13 +1646,13 @@ fn relation_path_filters_prune_unmatched_files_and_relations() {
                 lang: Some("json".into()),
                 relations: BTreeSet::from(["data_scalar".into(), "file".into()]),
                 relation_filters: BTreeMap::from([("data_scalar".into(), json_filter)]),
-                callee_filter: None,
+                ..LawDemand::default()
             },
             LawDemand {
                 lang: Some("ts".into()),
                 relations: BTreeSet::from(["call".into(), "string_lit".into()]),
                 relation_filters: BTreeMap::from([("string_lit".into(), ts_src_filter)]),
-                callee_filter: None,
+                ..LawDemand::default()
             },
         ]),
         ..ExtractOptions::default()
@@ -1834,7 +1985,6 @@ fn db_signature(db: &lawgiver_core::facts::FactDatabase) -> BTreeMap<String, Vec
 
 #[test]
 fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete() {
-    use std::collections::{BTreeMap, BTreeSet};
     use std::time::{Duration, SystemTime};
     let ts_ns = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1887,8 +2037,7 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
             "source_successor".into(),
             "source_binding".into(),
         ]),
-        relation_filters: BTreeMap::new(),
-        callee_filter: None,
+        ..LawDemand::default()
     }];
     let cached_opts = ExtractOptions {
         use_cache: true,
@@ -1967,7 +2116,6 @@ fn incremental_snapshot_patch_matches_cold_extract_across_edit_import_add_delete
 
 #[test]
 fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
-    use std::collections::{BTreeMap, BTreeSet};
     use std::process::Command;
     use std::time::{Duration, SystemTime};
 
@@ -2031,8 +2179,7 @@ fn incremental_git_status_patch_tracks_dirty_and_revert_without_drift() {
     let demands = vec![LawDemand {
         lang: None,
         relations: BTreeSet::from(["file".into(), "git_changed_file".into()]),
-        relation_filters: BTreeMap::new(),
-        callee_filter: None,
+        ..LawDemand::default()
     }];
 
     let cached_opts = ExtractOptions {

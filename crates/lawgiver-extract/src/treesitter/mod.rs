@@ -16,7 +16,7 @@ pub use csharp::CSharpExtractor;
 #[cfg(feature = "scala")]
 pub use scala::ScalaExtractor;
 
-use lawgiver_core::extractor::FactSink;
+use lawgiver_core::extractor::{FactSink, TestContextSites as Sites};
 use lawgiver_core::facts::{
     RawValue, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE, REL_COMMENT,
     REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL,
@@ -61,6 +61,7 @@ pub(super) struct WalkCtx<'a, 'n> {
     pub(super) in_test: bool,
     pub(super) current_fn: Option<String>,
     sites: crate::source::CallSites,
+    contexts: crate::source::TestContexts<'a>,
     pub(super) loop_depth: i64,
 }
 
@@ -71,6 +72,8 @@ impl<'a, 'n> WalkCtx<'a, 'n> {
 
     pub(super) fn push_def(&mut self, node: Node<'_>, name: &str) {
         let (line, col) = pos(node);
+        self.contexts
+            .push(self.facts, Sites::DEFINITIONS, (line, col), self.in_test);
         self.facts.push(REL_DEF, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -148,6 +151,8 @@ impl<'a, 'n> WalkCtx<'a, 'n> {
 
     pub(super) fn push_call(&mut self, node: Node<'_>, callee: &str) {
         let (line, col) = pos(node);
+        self.contexts
+            .push(self.facts, Sites::CALLS, (line, col), self.in_test);
         self.facts.push_call(callee, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -180,6 +185,12 @@ impl<'a, 'n> WalkCtx<'a, 'n> {
 
     pub(super) fn push_method_call(&mut self, node: Node<'_>, method: &str, receiver: &str) {
         let (line, col) = pos(node);
+        self.contexts.push(
+            self.facts,
+            Sites::CALLS.union(Sites::METHODS),
+            (line, col),
+            self.in_test,
+        );
         self.facts.push(REL_METHOD_CALL, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -270,6 +281,8 @@ impl<'a, 'n> WalkCtx<'a, 'n> {
 
     pub(super) fn push_string_lit(&mut self, node: Node<'_>, value: &str) {
         let (line, col) = pos(node);
+        self.contexts
+            .push(self.facts, Sites::STRINGS, (line, col), self.in_test);
         self.facts.push(REL_STRING_LIT, || {
             vec![
                 RawValue::str(self.rel_path),

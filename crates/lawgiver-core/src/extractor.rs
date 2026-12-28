@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use crate::facts::{RawFact, RawValue, RelationDomain, REL_CALL};
+use crate::facts::{
+    RawFact, RawValue, RelationDomain, REL_CALL, REL_DEF, REL_METHOD_CALL, REL_STRING_LIT,
+};
 use crate::CoreError;
 
 pub struct ExtractInput<'a> {
@@ -41,6 +43,50 @@ pub trait Extractor: Send + Sync {
 /// Decides from the relation and its row whether the caller can use a fact.
 pub type RowFilter<'a> = dyn Fn(&str, &[RawValue]) -> bool + 'a;
 
+/// Source positions that a law can join to `test_context`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TestContextSites(u8);
+
+impl TestContextSites {
+    pub const NONE: Self = Self(0);
+    pub const DEFINITIONS: Self = Self(1);
+    pub const CALLS: Self = Self(2);
+    pub const METHODS: Self = Self(4);
+    pub const STRINGS: Self = Self(8);
+    pub const ALL: Self = Self::DEFINITIONS
+        .union(Self::CALLS)
+        .union(Self::METHODS)
+        .union(Self::STRINGS);
+
+    pub fn for_relation(name: &str) -> Option<Self> {
+        match name {
+            REL_DEF => Some(Self::DEFINITIONS),
+            REL_CALL => Some(Self::CALLS),
+            REL_METHOD_CALL => Some(Self::METHODS),
+            REL_STRING_LIT => Some(Self::STRINGS),
+            _ => None,
+        }
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for TestContextSites {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// Collects the facts of one file and keeps only the relations that the caller needs.
 ///
 /// `push` builds a row only when its relation is needed, so extractors need no demand checks of
@@ -50,6 +96,7 @@ pub struct FactSink<'n> {
     needed: Option<&'n dyn Fn(&str) -> bool>,
     keep_row: Option<&'n RowFilter<'n>>,
     keep_callee: Option<&'n dyn Fn(&str) -> bool>,
+    test_context_sites: TestContextSites,
     // `needed` can test path globs for every law, so ask it once per relation.
     decided: Vec<(String, bool)>,
     facts: Vec<RawFact>,
@@ -61,6 +108,7 @@ impl<'n> FactSink<'n> {
             needed: Some(needed),
             keep_row: None,
             keep_callee: None,
+            test_context_sites: TestContextSites::ALL,
             decided: Vec::new(),
             facts: Vec::new(),
         }
@@ -72,6 +120,7 @@ impl<'n> FactSink<'n> {
             needed: None,
             keep_row: None,
             keep_callee: None,
+            test_context_sites: TestContextSites::ALL,
             decided: Vec::new(),
             facts: Vec::new(),
         }
@@ -86,6 +135,19 @@ impl<'n> FactSink<'n> {
     pub fn with_callee_filter(mut self, keep: &'n dyn Fn(&str) -> bool) -> Self {
         self.keep_callee = Some(keep);
         self
+    }
+
+    pub fn with_test_context_sites(mut self, sites: TestContextSites) -> Self {
+        self.test_context_sites = sites;
+        self
+    }
+
+    pub fn test_context_sites(&self) -> TestContextSites {
+        if self.wants_any(&[crate::facts::REL_TEST_CONTEXT]) {
+            self.test_context_sites
+        } else {
+            TestContextSites::NONE
+        }
     }
 
     pub fn wants(&mut self, relation: &str) -> bool {

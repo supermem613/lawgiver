@@ -179,6 +179,31 @@ pub fn build_cmd() -> Vec<&'static str> {
 expect_lines = [2, 4]
 
 [[case]]
+name = "checks ordinary and macro literals in production paths containing test"
+law = "rust/no-hardcoded-bypass-in-macros"
+file = "src/contest.rs"
+code = '''
+fn run() { arg("--no-verify"); }
+#[cfg(test)] mod fixtures { fn build() { args!("--no-verify"); } }
+fn build() { args!(nested!("--no-verify")); }
+'''
+expect_sites = [
+    { file = "src/contest.rs", line = 1, column = 16, symbol = "--no-verify" },
+    { file = "src/contest.rs", line = 3, column = 28, symbol = "--no-verify" },
+]
+
+[[case]]
+name = "ignores test literals but checks the next production function"
+law = "rust/no-hardcoded-bypass-in-macros"
+file = "src/cli.rs"
+code = '''
+#[test] fn check() { arg("--no-verify"); }
+#[cfg(test)] fn sample() { args!("--no-verify"); }
+#[cfg(not(test))] fn build() { args!("--no-verify"); }
+'''
+expect_sites = [{ file = "src/cli.rs", line = 3, column = 38, symbol = "--no-verify" }]
+
+[[case]]
 name = "allows normal macro invocations without forbidden flag"
 law = "rust/no-hardcoded-bypass-in-macros"
 file = "src/cli.rs"

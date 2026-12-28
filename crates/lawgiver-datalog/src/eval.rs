@@ -996,20 +996,39 @@ impl<'db> PrefixJoin<'db> {
             }
             ctx.base_db.relation(name)
         };
-        // Preserve filter readiness and order. Only fuse the first exact
-        // exclusion. Later exclusions can still require lazy materialization.
-        let mut excluded = None;
-        for (i, filter) in filters.iter().enumerate() {
-            let CompiledFilter::Neg(atom) = filter else {
-                return None;
-            };
-            if atom.terms != rows.terms[..slots.len()] {
-                return None;
+        // Fixed patterns are validated before planning. Dynamic patterns and filesystem
+        // probes must not be deferred past a join that could discard their inputs.
+        let excluded = match filters.first() {
+            Some(CompiledFilter::Neg(first)) => {
+                for filter in filters {
+                    let CompiledFilter::Neg(atom) = filter else {
+                        return None;
+                    };
+                    if atom.terms != rows.terms[..slots.len()] {
+                        return None;
+                    }
+                }
+                // Later exclusions can still require lazy materialization.
+                Some(base(first.predicate)?)
             }
-            if i == 0 {
-                excluded = Some(base(atom.predicate)?);
+            _ => {
+                for filter in filters {
+                    let CompiledFilter::StringPred {
+                        op,
+                        left: CompiledTerm::Var(slot),
+                        right: CompiledTerm::Ground(FactValue::Sym(_)),
+                        ..
+                    } = filter
+                    else {
+                        return None;
+                    };
+                    if *op == StringPredOp::AncestorHas || !slots.contains(slot) {
+                        return None;
+                    }
+                }
+                None
             }
-        }
+        };
         Some(Self {
             keys: base(keys.predicate)?,
             rows: base(rows.predicate)?,

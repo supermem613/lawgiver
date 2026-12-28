@@ -34,7 +34,7 @@ impl Extractor for CSharpExtractor {
     }
 
     fn version(&self) -> &str {
-        "6"
+        "7"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -72,6 +72,7 @@ impl Extractor for CSharpExtractor {
         }
         let mut ctx = WalkCtx {
             sites: crate::source::CallSites::new(facts),
+            contexts: crate::source::TestContexts::new(input.rel_path, facts),
             rel_path: input.rel_path,
             source: input.source,
             facts,
@@ -196,6 +197,9 @@ fn walk_csharp(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                     let is_public = has_csharp_modifier(node, ctx.source, "public");
                     let param_count = count_csharp_params(node);
                     let body_lines = node_lines(node);
+                    let (is_test, is_ignored) = inspect_csharp_method_attrs(node, ctx.source);
+                    let prev_in_test = ctx.in_test;
+                    ctx.in_test |= is_test;
                     ctx.push_def(name_node, &name);
                     ctx.push_fn_meta(
                         name_node,
@@ -208,19 +212,14 @@ fn walk_csharp(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                     if is_public {
                         ctx.push_export(name_node, &name, "fn");
                     }
-                    let (is_test, is_ignored) = inspect_csharp_method_attrs(node, ctx.source);
                     if is_test {
                         ctx.push_test_fn(name_node, &name);
                     }
                     if is_ignored {
                         ctx.push_ignored_test(name_node, &name);
                     }
-                    let prev_in_test = ctx.in_test;
                     let prev_fn = ctx.current_fn.replace(name);
                     let prev_owner = ctx.sites.owner.replace(super::pos(name_node));
-                    if is_test {
-                        ctx.in_test = true;
-                    }
                     walk_children(node, ctx, walk_csharp);
                     ctx.in_test = prev_in_test;
                     ctx.current_fn = prev_fn;

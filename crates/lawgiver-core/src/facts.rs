@@ -23,6 +23,7 @@ pub const REL_AWAIT_IN_LOOP: &str = "await_in_loop";
 pub const REL_ATTR: &str = "attr";
 pub const REL_COMMENT: &str = "comment";
 pub const REL_STRING_LIT: &str = "string_lit";
+pub const REL_TEST_CONTEXT: &str = "test_context";
 pub const REL_TEST_FN: &str = "test_fn";
 pub const REL_SUPPRESSION: &str = "suppression";
 pub const REL_IGNORED_TEST: &str = "ignored_test";
@@ -611,6 +612,20 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         description: "String literal value",
     },
     // Cross-language code relations (normalized convenience mappings)
+    RelationSpec {
+        name: REL_TEST_CONTEXT,
+        domain: RelationDomain::Code,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Normalized,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("InTest", ColumnType::Bool),
+        ],
+        description: "Lexical test context at def, call, method_call and string_lit positions",
+    },
     RelationSpec {
         name: REL_TEST_FN,
         domain: RelationDomain::Code,

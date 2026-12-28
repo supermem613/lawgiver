@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lawgiver_core::cache::{snapshot_stat_matches, FlatCache, SnapshotFileStat};
-use lawgiver_core::facts::{REL_CALL, REL_FILE};
+use lawgiver_core::facts::{REL_CALL, REL_FILE, REL_TEST_CONTEXT};
 use lawgiver_core::finding::{Finding, HookDecision, LawLayer, Severity};
 use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
 use lawgiver_datalog::ast::LawProgram;
@@ -370,6 +370,7 @@ pub fn program_demands(program: &LawProgram) -> Vec<LawDemand> {
     let mut global = LawDemand::default();
     let mut filters = plan.edb_file_filters();
     let mut callees = plan.callee_filter().map(convert);
+    let context_sites = plan.test_context_sites();
     for rel in plan.relations {
         let demand = if plan.cross_file.contains(&rel) {
             &mut global
@@ -381,6 +382,8 @@ pub fn program_demands(program: &LawProgram) -> Vec<LawDemand> {
         }
         if rel == REL_CALL {
             demand.callee_filter = callees.take();
+        } else if rel == REL_TEST_CONTEXT {
+            demand.test_context_sites = context_sites;
         }
         demand.relations.insert(rel);
     }

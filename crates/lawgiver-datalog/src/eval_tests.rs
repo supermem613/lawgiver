@@ -118,6 +118,57 @@ violation("items", Z, Y, "row") :-
 }
 
 #[test]
+fn filtered_site_join_keeps_matching_literals_at_the_exact_position() {
+    use FactValue::{Bool, Int, Sym};
+    let mut db = FactDatabase::new();
+    let src = Sym(db.interner.intern("src/main.rs"));
+    let other = Sym(db.interner.intern("other.rs"));
+    let flag = Sym(db.interner.intern("--flag"));
+    let text = Sym(db.interner.intern("text"));
+    db.insert_tuples_bulk(
+        "test_context",
+        vec![
+            vec![src, Int(1), Int(1), Bool(true)],
+            vec![src, Int(1), Int(2), Bool(false)],
+            vec![other, Int(1), Int(2), Bool(false)],
+        ],
+    );
+    db.insert_tuples_bulk(
+        "string_lit",
+        vec![
+            vec![src, Int(1), Int(1), flag],
+            vec![src, Int(1), Int(2), text],
+            vec![src, Int(1), Int(2), flag],
+            vec![src, Int(2), Int(2), flag],
+            vec![other, Int(1), Int(2), flag],
+        ],
+    );
+    let law = parse_laws(
+        r#"@law test/filtered-sites
+@severity error
+violation(F, L, C, V) :-
+    string_lit(F, L, C, V), test_context(F, L, C, false),
+    starts_with(F, "src/"), matches(V, "^--[a-z]+$")."#,
+    )
+    .unwrap();
+    let mut cache = EvalCache::new();
+    let hits = evaluate_law_with_cache(&law[0], &db, &mut cache).unwrap();
+    assert_eq!(
+        (cache.join_plans, hits),
+        (
+            vec![JoinStrategy::SortedMerge],
+            vec![RawViolation {
+                file: "src/main.rs".into(),
+                line: 1,
+                column: 2,
+                symbol: "--flag".into(),
+                custom_message: None,
+            }]
+        )
+    );
+}
+
+#[test]
 fn evaluates_transitive_reachability_and_negation() {
     let laws = parse_laws(
         r#"

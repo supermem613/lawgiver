@@ -79,8 +79,8 @@ violation(File, Line, Col, Name) :-
 
 violation(File, Line, Col, Val) :-
     string_lit(File, Line, Col, Val),
-    contains(Val, "--no-verify"),
-    !contains(File, "test").
+    test_context(File, Line, Col, false),
+    contains(Val, "--no-verify").
 
 @law rust/windows-api-must-be-cfg-gated
 @severity error

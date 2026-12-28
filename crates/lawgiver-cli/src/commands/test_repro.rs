@@ -528,6 +528,73 @@ pub(crate) fn build_case_db(
 }
 
 #[test]
+fn test_context_plans_only_exact_joins_and_widens_for_standalone_uses() {
+    let registry = ExtractorRegistry::with_builtins();
+    let files = [("src/lib.rs", r#"fn run() { emit("x"); step(); }"#)];
+    let programs = parse_laws(
+        r#"
+@law test/literal
+@severity warning
+@message "string"
+production(F, L, C, S) :- string_lit(F, L, C, S), test_context(F, L, C, false).
+violation(F, L, C, S) :- production(F, L, C, S).
+@law test/definition
+@severity warning
+@message "definition"
+violation(F, L, C, S) :- def(F, L, C, S), !test_context(F, L, C, true).
+@law test/line
+@severity warning
+@message "line"
+violation(F, L, C, S) :- string_lit(F, L, _, S), test_context(F, L, C, false).
+"#,
+    )
+    .unwrap();
+    let full = registry.extract_memory_files(&files).unwrap();
+    let mut demands = Vec::new();
+    for (program, count) in programs.iter().zip([1, 2, 4]) {
+        demands.extend(lawgiver::engine::program_demands(program));
+        let db = registry
+            .extract_memory_files_for_demands(&files, Some(&demands))
+            .unwrap();
+        let sites = |db: &FactDatabase| {
+            evaluate_law(program, db)
+                .unwrap()
+                .into_iter()
+                .map(|v| (v.line, v.column, v.symbol))
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(db.relation("test_context").unwrap().len(), count);
+        assert_eq!(sites(&db), sites(&full));
+    }
+}
+
+#[test]
+fn test_context_does_not_infer_sites_from_a_law_defined_predicate() {
+    let registry = ExtractorRegistry::with_builtins();
+    let files = [("src/lib.rs", "fn run() {}")];
+    let programs = parse_laws(
+        r#"
+@law test/derived
+@severity warning
+@message "derived"
+string_lit(F, L, C, S) :- def(F, L, C, S).
+violation(F, L, C, S) :- string_lit(F, L, C, S), test_context(F, L, C, false).
+"#,
+    )
+    .unwrap();
+    let program = &programs[0];
+    let demands = lawgiver::engine::program_demands(program);
+    let db = registry
+        .extract_memory_files_for_demands(&files, Some(&demands))
+        .unwrap();
+    let sites = evaluate_law(program, &db).unwrap();
+    assert_eq!(
+        sites.iter().map(|v| v.symbol.as_str()).collect::<Vec<_>>(),
+        ["run"]
+    );
+}
+
+#[test]
 fn file_language_guards_do_not_widen_for_exceptions_or_peer_files() {
     let registry = ExtractorRegistry::with_builtins();
     let files = [

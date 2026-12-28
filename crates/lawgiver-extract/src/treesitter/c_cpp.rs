@@ -38,7 +38,7 @@ impl Extractor for CExtractor {
     }
 
     fn version(&self) -> &str {
-        "6"
+        "7"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -112,7 +112,7 @@ impl Extractor for CppExtractor {
     }
 
     fn version(&self) -> &str {
-        "6"
+        "7"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -189,6 +189,7 @@ fn extract_c_like(
     }
     let mut ctx = WalkCtx {
         sites: crate::source::CallSites::new(facts),
+        contexts: crate::source::TestContexts::new(input.rel_path, facts),
         rel_path: input.rel_path,
         source: input.source,
         facts,
@@ -304,15 +305,15 @@ fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                 // with declarator `TEST(...)` or identifier `TEST`.
                 if let Some((test_name, disabled)) = detect_gtest_macro_def(node, &name, ctx.source)
                 {
+                    let prev_in_test = ctx.in_test;
+                    ctx.in_test = true;
                     ctx.push_def(node, &test_name);
                     ctx.push_test_fn(node, &test_name);
                     if disabled {
                         ctx.push_ignored_test(node, &test_name);
                     }
-                    let prev_in_test = ctx.in_test;
                     let prev_fn = ctx.current_fn.replace(test_name);
                     let prev_owner = ctx.sites.owner.replace(super::pos(node));
-                    ctx.in_test = true;
                     walk_children(node, ctx, walk_c_like);
                     ctx.in_test = prev_in_test;
                     ctx.current_fn = prev_fn;
@@ -323,25 +324,23 @@ fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                 let is_exported = !has_c_static_storage(node, ctx.source);
                 let param_count = count_c_params(node, ctx.source);
                 let body_lines = node_lines(node);
+                let short = short_ident(&name);
+                let is_test = short.starts_with("test_") || short.starts_with("DISABLED_");
+                let prev_in_test = ctx.in_test;
+                ctx.in_test |= is_test;
                 ctx.push_def(node, &name);
                 ctx.push_fn_meta(node, &name, false, is_exported, param_count, body_lines);
                 if is_exported {
                     ctx.push_export(node, &name, "fn");
                 }
-                let short = short_ident(&name);
-                let is_test = short.starts_with("test_") || short.starts_with("DISABLED_");
                 if is_test {
                     ctx.push_test_fn(node, &name);
                 }
                 if short.starts_with("DISABLED_") {
                     ctx.push_ignored_test(node, &name);
                 }
-                let prev_in_test = ctx.in_test;
                 let prev_fn = ctx.current_fn.replace(name);
                 let prev_owner = ctx.sites.owner.replace(super::pos(node));
-                if is_test {
-                    ctx.in_test = true;
-                }
                 walk_children(node, ctx, walk_c_like);
                 ctx.in_test = prev_in_test;
                 ctx.current_fn = prev_fn;

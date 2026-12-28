@@ -43,14 +43,14 @@ use lawgiver_core::cache::{
     stat_snapshot_path, CacheStats, CachedGitStatus, FlatCache, SnapshotFileStat,
     WorkspaceSnapshotHeader, WorkspaceSnapshotInput,
 };
-use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSites};
 use lawgiver_core::facts::{
     relation_has_file_col0, ColumnSpec, FactDatabase, FactRelation, FactValue, FileFacts, RawFact,
     RawValue, RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
     ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL, REL_CALL_EDGE, REL_DATA_VALUE,
     REL_DIR_ENTRY_COUNT, REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE,
     REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE,
-    REL_REPO_FILE, REL_SCC, REL_SOURCE_COVERAGE, REL_SOURCE_REFERENCE,
+    REL_REPO_FILE, REL_SCC, REL_SOURCE_COVERAGE, REL_SOURCE_REFERENCE, REL_TEST_CONTEXT,
 };
 use lawgiver_core::graph::{compute_dir_entry_counts, compute_import_graph, PathAliasRule};
 use lawgiver_core::intern::StringInterner;
@@ -284,6 +284,8 @@ pub struct LawDemand {
     pub relation_filters: BTreeMap<String, RelationPathFilter>,
     /// The `Callee` values of `call` that this law can use. `None` means any value.
     pub callee_filter: Option<RelationPathFilter>,
+    /// Defaults to all supported positions for an unrestricted `test_context` lookup.
+    pub test_context_sites: TestContextSites,
 }
 
 impl LawDemand {
@@ -406,6 +408,7 @@ impl<'a> ExtractionPlan<'a> {
             all: self.all || self.wildcards.iter().any(|d| applies(d)),
             relations: Vec::new(),
             callees: None,
+            test_context_sites: TestContextSites::NONE,
         };
         if file.all {
             return file;
@@ -451,6 +454,11 @@ impl<'a> ExtractionPlan<'a> {
                 file.relations.push(rel);
                 if rel == REL_CALL {
                     file.callees = matched.map(|d| d.callee_filter.as_ref()).collect();
+                } else if rel == REL_TEST_CONTEXT {
+                    for demand in matched {
+                        file.test_context_sites =
+                            file.test_context_sites.union(demand.test_context_sites);
+                    }
                 }
             }
         }
@@ -462,6 +470,7 @@ struct FilePlan<'a> {
     all: bool,
     relations: Vec<&'a str>,
     callees: Option<Vec<&'a RelationPathFilter>>,
+    test_context_sites: TestContextSites,
 }
 
 impl FilePlan<'_> {
@@ -485,7 +494,7 @@ impl FilePlan<'_> {
         let mut facts = if self.all {
             FactSink::all()
         } else {
-            FactSink::new(&needed)
+            FactSink::new(&needed).with_test_context_sites(self.test_context_sites)
         };
         let keep;
         if let Some(filters) = &self.callees {
@@ -505,6 +514,9 @@ impl FilePlan<'_> {
         for rel in &self.relations {
             hash.update(&(rel.len() as u64).to_le_bytes());
             hash.update(rel.as_bytes());
+            if *rel == REL_TEST_CONTEXT {
+                hash.update(&[self.test_context_sites.bits()]);
+            }
         }
         if let Some(filters) = &self.callees {
             hash.update(b"\xff");
@@ -2066,6 +2078,7 @@ impl ExtractorRegistry {
                     Vec<&'a str>,
                     Vec<(&'a str, &'a str)>,
                     Option<&'a str>,
+                    TestContextSites,
                 );
                 hasher.update(&[4]);
                 let mut canonical: Vec<CanonicalDemand<'_>> = demands
@@ -2079,13 +2092,19 @@ impl ExtractorRegistry {
                             .map(|(k, v)| (k.as_str(), v.fingerprint.as_str()))
                             .collect();
                         let callees = d.callee_filter.as_ref().map(|f| f.fingerprint.as_str());
-                        (d.lang.as_deref(), rels, filters, callees)
+                        (
+                            d.lang.as_deref(),
+                            rels,
+                            filters,
+                            callees,
+                            d.test_context_sites,
+                        )
                     })
                     .collect();
                 canonical.sort();
                 canonical.dedup();
                 hasher.update(&(canonical.len() as u64).to_le_bytes());
-                for (lang, rels, filters, callees) in canonical {
+                for (lang, rels, filters, callees, sites) in canonical {
                     if let Some(l) = lang {
                         hasher.update(&[1]);
                         hasher.update(l.as_bytes());
@@ -2097,6 +2116,9 @@ impl ExtractorRegistry {
                     for r in rels {
                         hasher.update(r.as_bytes());
                         hasher.update(b"\0");
+                        if r == REL_TEST_CONTEXT {
+                            hasher.update(&[sites.bits()]);
+                        }
                     }
                     hasher.update(&(filters.len() as u64).to_le_bytes());
                     for (rel, fp) in filters {

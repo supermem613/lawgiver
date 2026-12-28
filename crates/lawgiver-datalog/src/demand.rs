@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
+use lawgiver_core::extractor::TestContextSites;
 use lawgiver_core::facts::{
     relation_has_file_col0, ENGINE_RELATIONS, REL_CALL, REL_FILE, REL_IMPORT_CYCLE,
-    REL_IMPORT_RESOLVED,
+    REL_IMPORT_RESOLVED, REL_TEST_CONTEXT,
 };
 use regex::Regex;
 
@@ -549,6 +550,45 @@ impl LawProgram {
 }
 
 impl DemandPlan<'_> {
+    /// Only a positive input at the exact same position can bound a context lookup.
+    pub fn test_context_sites(&self) -> TestContextSites {
+        if !self.relations.contains(REL_TEST_CONTEXT) {
+            return TestContextSites::NONE;
+        }
+        let mut sites = TestContextSites::NONE;
+        for clause in &self.clauses {
+            for lit in &clause.body {
+                let (Literal::Pos(atom) | Literal::Neg(atom)) = lit else {
+                    continue;
+                };
+                if atom.predicate != REL_TEST_CONTEXT {
+                    continue;
+                }
+                let Some(at) = atom.terms.get(..3) else {
+                    return TestContextSites::ALL;
+                };
+                if at.contains(&Term::Wildcard) {
+                    return TestContextSites::ALL;
+                }
+                let joined = clause.body.iter().find_map(|input| match input {
+                    // A law can define its own predicate with a built-in name.
+                    Literal::Pos(other)
+                        if other.terms.get(..3) == Some(at)
+                            && self.relations.contains(&other.predicate) =>
+                    {
+                        TestContextSites::for_relation(&other.predicate)
+                    }
+                    _ => None,
+                });
+                let Some(joined) = joined else {
+                    return TestContextSites::ALL;
+                };
+                sites = sites.union(joined);
+            }
+        }
+        sites
+    }
+
     /// Derives which `Callee` values of `call` this law can use. `None` means any value.
     ///
     /// Only conditions on the variable in the same clause count. A use without one, such as a

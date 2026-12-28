@@ -24,7 +24,7 @@ Every cataloged relation carries a **scope** and a **kind**:
 - `cross_language`: Shared across extractors in the same domain (`def`, `call`, `suppression`, `text_line`, `hook_event`). Any extractor in that domain that omits a `cross_language` relation appears under `missingIn` in `lawgiver schema -r`.
 - `language_specific`: Namespaced to one language or format (`rust_*`, `ts_*`, `json_*`, `yaml_*`, `toml_*`).
 - `primitive`: Direct structural or syntax facts with no policy or framework classification.
-- `normalized`: Derived cross-language convenience relations (`test_fn`, `suppression`, `ignored_test`) mapped from language-specific syntax.
+- `normalized`: Derived cross-language convenience relations (`test_context`, `test_fn`, `suppression`, `ignored_test`) mapped from language-specific syntax.
 
 ## Value Types
 
@@ -114,9 +114,16 @@ can make the group reachable.
 | `attr(File, Line, Col, Name, Args)` | `str, int, int, str, str` | `primitive` | `rust-syn`, `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` | `ts-oxc` | Language attribute, annotation, or decorator |
 | `comment(File, Line, Col, Text)` | `str, int, int, str` | `primitive` | All 6 `code` extractors | None | Line or block comment text |
 | `string_lit(File, Line, Col, Value)` | `str, int, int, str` | `primitive` | All 6 `code` extractors | None | String literal value |
+| `test_context(File, Line, Col, InTest)` | `str, int, int, bool` | `normalized` | All 6 `code` extractors | None | Test scope at the start of a `def`, `call`, `method_call`, or `string_lit` |
 | `test_fn(File, Line, Col, Name)` | `str, int, int, str` | `normalized` | `rust-syn`, `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` | `ts-oxc` | Test function or test case registration |
 | `suppression(File, Line, Col, Text)` | `str, int, int, str` | `normalized` | All 6 `code` extractors | None | Lint suppression (`#[allow(...)]`, `eslint-disable`, `NOLINT`, `#pragma warning disable`, `@nowarn`) |
 | `ignored_test(File, Line, Col, Name)` | `str, int, int, str` | `normalized` | All 6 `code` extractors | None | Skipped or ignored test (`#[ignore]`, `it.skip`, `DISABLED_*`, `[Fact(Skip=...)]`, `ignore(...)`) |
+
+Join `test_context` on all three coordinates. For example, `string_lit(File, Line, Col, Value), test_context(File, Line, Col, false)` selects strings outside recognized test scopes, including strings in Rust macro arguments. A call and its receiver can share a position. They get one context row. A missing row does not mean `false`.
+
+Scans skip this relation unless a law requests it. If every use joins a supported site on the same file, line, and column, the extractors only produce context for the required kinds of sites. A standalone lookup or a partial join can require all four kinds.
+
+`InTest` uses the same rules as `call`. It describes where the code appears, not whether a test runs it. All six extractors recognize test file paths. Rust also recognizes test attributes, test-only `cfg` guards, and `tests` modules. C and C++ recognize test function names and GoogleTest definitions. C# and Scala recognize test annotations. Scala also marks arguments of recognized test registrations. TypeScript and JavaScript use file paths only.
 
 ## Cross-Language Text and Hook Relations
 

@@ -1,17 +1,59 @@
 //! Syntax shared by the optional source relation producers. Positions are one-based.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use lawgiver_core::extractor::FactSink;
+use lawgiver_core::extractor::{FactSink, TestContextSites};
 use lawgiver_core::facts::RawValue::{self, Bool, Int};
 
-use lawgiver_core::facts::{REL_CALL_SITE, SOURCE_RELATIONS};
+use lawgiver_core::facts::{REL_CALL_SITE, REL_TEST_CONTEXT, SOURCE_RELATIONS};
 
 pub(crate) fn with_relations(mut emits: Vec<String>) -> Vec<String> {
+    emits.push(REL_TEST_CONTEXT.into());
     emits.extend(SOURCE_RELATIONS.iter().map(|&r| r.to_owned()));
     emits
 }
 
 pub(crate) type Pos = (i64, i64);
+
+pub(crate) struct TestContexts<'a> {
+    file: &'a str,
+    sites: TestContextSites,
+    seen: Option<HashSet<Pos>>,
+}
+
+impl<'a> TestContexts<'a> {
+    pub fn new(file: &'a str, facts: &FactSink<'_>) -> Self {
+        let sites = facts.test_context_sites();
+        Self {
+            file,
+            sites,
+            seen: (sites != TestContextSites::NONE).then(HashSet::new),
+        }
+    }
+
+    pub fn wants(&self, sites: TestContextSites) -> bool {
+        self.sites.intersects(sites)
+    }
+
+    pub fn push(
+        &mut self,
+        facts: &mut FactSink<'_>,
+        sites: TestContextSites,
+        at: Pos,
+        in_test: bool,
+    ) {
+        // A chained call and its receiver can start at the same token.
+        if self.wants(sites) && self.seen.as_mut().is_some_and(|seen| seen.insert(at)) {
+            facts.push(REL_TEST_CONTEXT, || {
+                vec![
+                    RawValue::str(self.file),
+                    Int(at.0),
+                    Int(at.1),
+                    Bool(in_test),
+                ]
+            });
+        }
+    }
+}
 
 pub(crate) struct CallSites {
     pub enabled: bool,

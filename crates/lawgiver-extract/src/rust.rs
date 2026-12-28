@@ -7,7 +7,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
+use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSites as Sites};
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE,
     REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
@@ -85,7 +85,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "16"
+        "17"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -139,24 +139,27 @@ impl Extractor for RustExtractor {
         }
 
         let test_path = is_test_path(input.rel_path);
+        let contexts = crate::source::TestContexts::new(input.rel_path, facts);
         let mut visitor = RustVisitor {
             rel_path: input.rel_path,
             sites: crate::source::CallSites::new(facts),
             needs_attr_owner: facts.wants_any(&[REL_RUST_ATTR_OWNER]),
             needs_attr_details: facts.wants_any(&[REL_ATTR, REL_SUPPRESSION, REL_IGNORED_TEST]),
             inline_mod_dir: facts.wants_any(&[REL_RUST_MOD_STEM]).then(String::new),
-            needs_test_context: facts.wants_any(&[
-                REL_CALL,
-                REL_METHOD_CALL,
-                REL_LOOP_CALL,
-                REL_IMPORT_TYPE,
-                REL_RUST_MACRO_CALL,
-                REL_RUST_CONST,
-                REL_RUST_DEF,
-                REL_RUST_MOD,
-                REL_RUST_CALL_ARG,
-                REL_RUST_METHOD_CHAIN,
-            ]),
+            needs_test_context: contexts.wants(Sites::ALL)
+                || facts.wants_any(&[
+                    REL_CALL,
+                    REL_METHOD_CALL,
+                    REL_LOOP_CALL,
+                    REL_IMPORT_TYPE,
+                    REL_RUST_MACRO_CALL,
+                    REL_RUST_CONST,
+                    REL_RUST_DEF,
+                    REL_RUST_MOD,
+                    REL_RUST_CALL_ARG,
+                    REL_RUST_METHOD_CHAIN,
+                ]),
+            contexts,
             imports: (!test_path && facts.wants(REL_IMPORT_TYPE)).then(ImportContexts::default),
             facts,
             context: cfg::Context::new(test_path),
@@ -202,6 +205,7 @@ struct RustVisitor<'a, 'n> {
     needs_attr_owner: bool,
     needs_attr_details: bool,
     needs_test_context: bool,
+    contexts: crate::source::TestContexts<'a>,
     context: cfg::Context,
     imports: Option<ImportContexts>,
     current_fn: Option<String>,
@@ -545,6 +549,24 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         }
     }
 
+    fn push_string_lit(&mut self, span: Span, value: &syn::LitStr) {
+        let (line, col) = Self::line_col(span);
+        self.contexts.push(
+            self.facts,
+            Sites::STRINGS,
+            (line, col),
+            self.context.in_test(),
+        );
+        self.facts.push(REL_STRING_LIT, || {
+            vec![
+                RawValue::str(self.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::str(value.value()),
+            ]
+        });
+    }
+
     fn extract_macro_string_lits(&mut self, tokens: TokenStream) {
         for tree in tokens {
             match tree {
@@ -553,15 +575,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
                     let raw = lit.to_string();
                     if raw.starts_with('"') || raw.starts_with("r\"") || raw.starts_with("r#") {
                         if let Ok(parsed) = syn::parse_str::<syn::LitStr>(&raw) {
-                            let (line, col) = Self::line_col(lit.span());
-                            self.facts.push(REL_STRING_LIT, || {
-                                vec![
-                                    RawValue::str(self.rel_path),
-                                    RawValue::int(line),
-                                    RawValue::int(col),
-                                    RawValue::str(parsed.value()),
-                                ]
-                            });
+                            self.push_string_lit(lit.span(), &parsed);
                         }
                     }
                 }
@@ -684,6 +698,12 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
 
         self.record_attrs(attrs, Some(span), Some(&name));
 
+        self.contexts.push(
+            self.facts,
+            Sites::DEFINITIONS,
+            (line, col),
+            self.context.in_test(),
+        );
         self.facts.push(REL_DEF, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -1258,6 +1278,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         let any_needed = self.sites.enabled
+            || self.contexts.wants(Sites::CALLS)
             || [REL_CALL, REL_CALL_EDGE, REL_LOOP_CALL, REL_RUST_CALL_ARG]
                 .into_iter()
                 .any(|rel| self.facts.wants(rel));
@@ -1265,6 +1286,12 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             let start = item_start(&node.attrs, None, &[], expr_start(&node.func));
             let callee = self.resolve_path(&expr_path.path);
             let (line, col) = Self::line_col(start);
+            self.contexts.push(
+                self.facts,
+                Sites::CALLS,
+                (line, col),
+                self.context.in_test(),
+            );
             self.facts.push_call(&callee, || {
                 vec![
                     RawValue::str(self.rel_path),
@@ -1313,6 +1340,12 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let method = node.method.to_string();
         let (line, col) = Self::line_col(start);
         let (method_line, method_col) = Self::line_col(node.method.span());
+        self.contexts.push(
+            self.facts,
+            Sites::METHODS,
+            (line, col),
+            self.context.in_test(),
+        );
         if self.facts.wants(REL_METHOD_CALL) {
             let receiver = receiver_hint(&node.receiver);
             self.facts.push(REL_METHOD_CALL, || {
@@ -1398,25 +1431,16 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 ]
             });
         }
-        if self.facts.wants(REL_STRING_LIT) {
+        if self.contexts.wants(Sites::STRINGS) || self.facts.wants(REL_STRING_LIT) {
             self.extract_macro_string_lits(node.tokens.clone());
         }
         visit::visit_macro(self, node);
     }
 
     fn visit_lit_str(&mut self, node: &'ast syn::LitStr) {
-        if !self.facts.wants(REL_STRING_LIT) {
-            return;
+        if self.contexts.wants(Sites::STRINGS) || self.facts.wants(REL_STRING_LIT) {
+            self.push_string_lit(node.span(), node);
         }
-        let (line, col) = Self::line_col(node.span());
-        self.facts.push(REL_STRING_LIT, || {
-            vec![
-                RawValue::str(self.rel_path),
-                RawValue::int(line),
-                RawValue::int(col),
-                RawValue::str(node.value()),
-            ]
-        });
     }
 }
 
