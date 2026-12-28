@@ -1,10 +1,11 @@
+mod cfg;
 mod comments;
 mod source;
 mod spans;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
@@ -82,7 +83,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "14"
+        "15"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -135,12 +136,25 @@ impl Extractor for RustExtractor {
             return Ok(());
         }
 
-        let in_test_path = is_test_path(input.rel_path) || has_cfg_test(&syntax.attrs);
+        let test_path = is_test_path(input.rel_path);
         let mut visitor = RustVisitor {
             rel_path: input.rel_path,
             sites: crate::source::CallSites::new(facts),
+            needs_test_context: facts.wants_any(&[
+                REL_CALL,
+                REL_METHOD_CALL,
+                REL_LOOP_CALL,
+                REL_IMPORT_TYPE,
+                REL_RUST_MACRO_CALL,
+                REL_RUST_CONST,
+                REL_RUST_DEF,
+                REL_RUST_MOD,
+                REL_RUST_CALL_ARG,
+                REL_RUST_METHOD_CHAIN,
+            ]),
+            imports: (!test_path && facts.wants(REL_IMPORT_TYPE)).then(ImportContexts::default),
             facts,
-            in_test: in_test_path,
+            context: cfg::Context::new(test_path),
             current_fn: None,
             loop_depth: 0,
             callback_loop_depth: 0,
@@ -157,15 +171,34 @@ impl Extractor for RustExtractor {
         }
         let _file_cfg = visitor.push_cfg_guards(&syntax.attrs);
         visitor.visit_file(&syntax);
+        // The graph keys an edge by file and spec, not by use site. One production
+        // use keeps the edge at runtime regardless of declaration order.
+        if let Some(imports) = visitor.imports {
+            for spec in imports.test {
+                if !imports.runtime.contains(&spec) {
+                    visitor.facts.push(REL_IMPORT_TYPE, || {
+                        vec![RawValue::str(input.rel_path), RawValue::str(spec)]
+                    });
+                }
+            }
+        }
 
         Ok(())
     }
 }
 
+#[derive(Default)]
+struct ImportContexts {
+    runtime: HashSet<String>,
+    test: Vec<String>,
+}
+
 struct RustVisitor<'a, 'n> {
     rel_path: &'a str,
     facts: &'a mut FactSink<'n>,
-    in_test: bool,
+    needs_test_context: bool,
+    context: cfg::Context,
+    imports: Option<ImportContexts>,
     current_fn: Option<String>,
     sites: crate::source::CallSites,
     loop_depth: i64,
@@ -241,10 +274,15 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         (raw, false)
     }
 
-    fn push_cfg_guards(&mut self, attrs: &[syn::Attribute]) -> usize {
-        let saved = self.cfg_guards.len();
-        // Only path references report cfg guards.
-        if attrs.is_empty() || !self.facts.wants(REL_RUST_PATH_REF) {
+    fn push_cfg_guards(&mut self, attrs: &[syn::Attribute]) -> (usize, cfg::Context) {
+        let saved = (self.cfg_guards.len(), self.context);
+        if attrs.is_empty() {
+            return saved;
+        }
+        if self.needs_test_context {
+            self.context.restrict(attrs);
+        }
+        if !self.facts.wants(REL_RUST_PATH_REF) {
             return saved;
         }
         for attr in attrs {
@@ -255,6 +293,11 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
             }
         }
         saved
+    }
+
+    fn restore_cfg(&mut self, (len, context): (usize, cfg::Context)) {
+        self.cfg_guards.truncate(len);
+        self.context = context;
     }
 
     fn cfg_guard_string(&self) -> String {
@@ -285,10 +328,12 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         self.facts.push(REL_IMPORT, || {
             vec![RawValue::str(self.rel_path), RawValue::str(&adjusted)]
         });
-        if self.in_test && !is_test_path(self.rel_path) {
-            self.facts.push(REL_IMPORT_TYPE, || {
-                vec![RawValue::str(self.rel_path), RawValue::str(&adjusted)]
-            });
+        if let Some(imports) = &mut self.imports {
+            if self.context.in_test() {
+                imports.test.push(adjusted);
+            } else {
+                imports.runtime.insert(adjusted);
+            }
         }
     }
 
@@ -311,14 +356,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         });
     }
 
-    fn push_rust_def(
-        &mut self,
-        span: Span,
-        name: &str,
-        kind: &str,
-        vis: &syn::Visibility,
-        in_test: bool,
-    ) {
+    fn push_rust_def(&mut self, span: Span, name: &str, kind: &str, vis: &syn::Visibility) {
         let (line, col) = Self::line_col(span);
         self.facts.push(REL_RUST_DEF, || {
             vec![
@@ -328,7 +366,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
                 RawValue::str(name),
                 RawValue::str(kind),
                 RawValue::str(visibility_to_string(vis)),
-                RawValue::bool(in_test),
+                RawValue::bool(self.context.in_test()),
             ]
         });
     }
@@ -454,6 +492,9 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         }
         for (idx, arg) in args.enumerate() {
             let (kind, text) = self.classify_arg(arg);
+            // Argument rows are emitted before the expression visitor enters the argument.
+            let mut context = self.context;
+            context.restrict(expr_attrs(arg).unwrap_or_default());
             self.facts.push(REL_RUST_CALL_ARG, || {
                 vec![
                     RawValue::str(self.rel_path),
@@ -463,7 +504,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
                     RawValue::int(idx as i64),
                     RawValue::str(kind),
                     RawValue::str(text),
-                    RawValue::bool(self.in_test),
+                    RawValue::bool(context.in_test()),
                 ]
             });
         }
@@ -594,12 +635,17 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         sig: &syn::Signature,
         attrs: &[syn::Attribute],
         span: Span,
-        is_exported: bool,
+        definition: Option<(&syn::Visibility, &str)>,
         body_lines: i64,
-    ) -> (bool, Option<String>, Option<crate::source::Pos>) {
+    ) -> (Option<String>, Option<crate::source::Pos>) {
         let name = sig.ident.to_string();
         let (line, col) = Self::line_col(span);
         let is_test_fn = has_test_attr(attrs);
+        self.context.explicit_test |= is_test_fn;
+        if let Some((vis, kind)) = definition {
+            self.push_rust_def(span, &name, kind, vis);
+        }
+        let is_exported = matches!(definition, Some((syn::Visibility::Public(_), _)));
 
         for attr in attrs {
             self.record_attr(attr, Some(&name));
@@ -675,16 +721,52 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         visit::visit_return_type(self, &sig.output);
         self.in_fn_param = prev_in_param;
 
-        let prev_in_test = self.in_test;
         let prev_fn = self.current_fn.replace(name);
-        if is_test_fn || has_cfg_test(attrs) {
-            self.in_test = true;
-        }
-        (prev_in_test, prev_fn, self.sites.owner.replace((line, col)))
+        (prev_fn, self.sites.owner.replace((line, col)))
     }
 }
 
+// These nodes only pass their guards to descendants. Keep entry and exit paired.
+macro_rules! cfg_scopes {
+    ($($visit:ident: $node:ident),+ $(,)?) => {
+        $(
+            fn $visit(&mut self, node: &'ast syn::$node) {
+                let saved = self.push_cfg_guards(&node.attrs);
+                visit::$visit(self, node);
+                self.restore_cfg(saved);
+            }
+        )+
+    };
+}
+
 impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
+    cfg_scopes! {
+        visit_item_foreign_mod: ItemForeignMod,
+        visit_item_macro: ItemMacro,
+        visit_item_trait_alias: ItemTraitAlias,
+        visit_item_union: ItemUnion,
+        visit_foreign_item_fn: ForeignItemFn,
+        visit_foreign_item_macro: ForeignItemMacro,
+        visit_foreign_item_static: ForeignItemStatic,
+        visit_impl_item_macro: ImplItemMacro,
+        visit_impl_item_type: ImplItemType,
+        visit_trait_item_const: TraitItemConst,
+        visit_trait_item_macro: TraitItemMacro,
+        visit_trait_item_type: TraitItemType,
+        visit_const_param: ConstParam,
+        visit_type_param: TypeParam,
+        visit_pat_type: PatType,
+        visit_receiver: Receiver,
+        visit_bare_fn_arg: BareFnArg,
+        visit_stmt_macro: StmtMacro,
+        visit_field_value: FieldValue,
+        visit_field_pat: FieldPat,
+        visit_variant: Variant,
+        visit_field: Field,
+        visit_local: Local,
+        visit_arm: Arm,
+    }
+
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         let start = item_start(&node.attrs, Some(&node.vis), &[], node.use_token.span);
         for attr in &node.attrs {
@@ -694,7 +776,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let is_pub = matches!(node.vis, syn::Visibility::Public(_));
         self.collect_use_tree(&node.tree, &mut Vec::new(), is_pub, start);
         visit::visit_item_use(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
@@ -709,7 +791,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let is_inline = node.content.is_some();
-        let is_test_mod = self.in_test || has_cfg_test(&node.attrs) || node.ident == "tests";
+        self.context.explicit_test |= node.ident == "tests";
         let (line, col) = Self::line_col(start);
         self.facts.push(REL_RUST_MOD, || {
             vec![
@@ -718,14 +800,10 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::int(col),
                 RawValue::str(node.ident.to_string()),
                 RawValue::bool(is_inline),
-                RawValue::bool(is_test_mod),
+                RawValue::bool(self.context.in_test()),
             ]
         });
-        let prev = self.in_test;
         let saved_aliases = is_inline.then(|| self.use_aliases.clone());
-        if is_test_mod {
-            self.in_test = true;
-        }
         if is_inline {
             self.inline_mod_depth += 1;
         }
@@ -736,8 +814,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         if let Some(aliases) = saved_aliases {
             self.use_aliases = aliases;
         }
-        self.in_test = prev;
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
@@ -762,7 +839,6 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
-        let in_test = self.in_test || has_cfg_test(&node.attrs);
         self.facts.push(REL_RUST_STRUCT_DEF, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -771,12 +847,12 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::str(&name),
             ]
         });
-        self.push_rust_def(start, &name, "struct", &node.vis, in_test);
+        self.push_rust_def(start, &name, "struct", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "type");
         }
         visit::visit_item_struct(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
@@ -786,13 +862,12 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
-        let in_test = self.in_test || has_cfg_test(&node.attrs);
-        self.push_rust_def(start, &name, "enum", &node.vis, in_test);
+        self.push_rust_def(start, &name, "enum", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "type");
         }
         visit::visit_item_enum(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
@@ -802,13 +877,12 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
-        let in_test = self.in_test || has_cfg_test(&node.attrs);
-        self.push_rust_def(start, &name, "type", &node.vis, in_test);
+        self.push_rust_def(start, &name, "type", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "type");
         }
         visit::visit_item_type(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
@@ -819,7 +893,6 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
-        let in_test = self.in_test || has_cfg_test(&node.attrs);
         self.facts.push(REL_RUST_CONST, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -827,15 +900,15 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::int(col),
                 RawValue::str(&name),
                 RawValue::str(type_to_string(&node.ty)),
-                RawValue::bool(in_test),
+                RawValue::bool(self.context.in_test()),
             ]
         });
-        self.push_rust_def(start, &name, "const", &node.vis, in_test);
+        self.push_rust_def(start, &name, "const", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "const");
         }
         visit::visit_item_const(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
@@ -846,7 +919,6 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
-        let in_test = self.in_test || has_cfg_test(&node.attrs);
         self.facts.push(REL_RUST_CONST, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -854,15 +926,15 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::int(col),
                 RawValue::str(&name),
                 RawValue::str(type_to_string(&node.ty)),
-                RawValue::bool(in_test),
+                RawValue::bool(self.context.in_test()),
             ]
         });
-        self.push_rust_def(start, &name, "static", &node.vis, in_test);
+        self.push_rust_def(start, &name, "static", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "const");
         }
         visit::visit_item_static(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
@@ -884,11 +956,11 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::int(col),
                 RawValue::str(node.ident.to_string()),
                 RawValue::str(type_to_string(&node.ty)),
-                RawValue::bool(self.in_test || has_cfg_test(&node.attrs)),
+                RawValue::bool(self.context.in_test()),
             ]
         });
         visit::visit_impl_item_const(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
@@ -916,13 +988,8 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 ]
             });
         }
-        let prev = self.in_test;
-        if has_cfg_test(&node.attrs) {
-            self.in_test = true;
-        }
         visit::visit_item_impl(self, node);
-        self.in_test = prev;
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
@@ -940,7 +1007,6 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         }
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
-        let in_test = self.in_test || has_cfg_test(&node.attrs);
         if node.unsafety.is_some() {
             let (line, col) = Self::line_col(start);
             self.facts.push(REL_RUST_UNSAFE, || {
@@ -952,64 +1018,44 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 ]
             });
         }
-        self.push_rust_def(start, &name, "trait", &node.vis, in_test);
+        self.push_rust_def(start, &name, "trait", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "type");
         }
         visit::visit_item_trait(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
-        let is_exported = matches!(node.vis, syn::Visibility::Public(_));
         let body_lines = Self::span_lines(node.block.brace_token.span.join());
-        let fn_in_test = self.in_test || has_test_attr(&node.attrs) || has_cfg_test(&node.attrs);
-        self.push_rust_def(
-            node.sig.span(),
-            &node.sig.ident.to_string(),
-            "fn",
-            &node.vis,
-            fn_in_test,
-        );
-        let (prev_in_test, prev_fn, prev_owner) = self.record_fn_signature(
+        let (prev_fn, prev_owner) = self.record_fn_signature(
             &node.sig,
             &node.attrs,
             node.sig.span(),
-            is_exported,
+            Some((&node.vis, "fn")),
             body_lines,
         );
         self.visit_block(&node.block);
-        self.in_test = prev_in_test;
         self.current_fn = prev_fn;
         self.sites.owner = prev_owner;
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
-        let is_exported = matches!(node.vis, syn::Visibility::Public(_));
         let body_lines = Self::span_lines(node.block.brace_token.span.join());
-        let fn_in_test = self.in_test || has_test_attr(&node.attrs) || has_cfg_test(&node.attrs);
-        self.push_rust_def(
-            node.sig.span(),
-            &node.sig.ident.to_string(),
-            "method",
-            &node.vis,
-            fn_in_test,
-        );
-        let (prev_in_test, prev_fn, prev_owner) = self.record_fn_signature(
+        let (prev_fn, prev_owner) = self.record_fn_signature(
             &node.sig,
             &node.attrs,
             node.sig.span(),
-            is_exported,
+            Some((&node.vis, "method")),
             body_lines,
         );
         self.visit_block(&node.block);
-        self.in_test = prev_in_test;
         self.current_fn = prev_fn;
         self.sites.owner = prev_owner;
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
@@ -1019,15 +1065,14 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             .as_ref()
             .map(|b| Self::span_lines(b.brace_token.span.join()))
             .unwrap_or(1);
-        let (prev_in_test, prev_fn, prev_owner) =
-            self.record_fn_signature(&node.sig, &node.attrs, node.sig.span(), false, body_lines);
+        let (prev_fn, prev_owner) =
+            self.record_fn_signature(&node.sig, &node.attrs, node.sig.span(), None, body_lines);
         if let Some(block) = &node.default {
             self.visit_block(block);
         }
-        self.in_test = prev_in_test;
         self.current_fn = prev_fn;
         self.sites.owner = prev_owner;
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_type_reference(&mut self, node: &'ast syn::TypeReference) {
@@ -1061,47 +1106,9 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     }
 
     fn visit_expr(&mut self, node: &'ast syn::Expr) {
-        let saved_cfg = expr_attrs(node)
-            .map(|attrs| self.push_cfg_guards(attrs))
-            .unwrap_or(self.cfg_guards.len());
+        let saved_cfg = self.push_cfg_guards(expr_attrs(node).unwrap_or_default());
         visit::visit_expr(self, node);
-        self.cfg_guards.truncate(saved_cfg);
-    }
-
-    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
-        let saved_cfg = self.push_cfg_guards(&node.attrs);
-        visit::visit_stmt_macro(self, node);
-        self.cfg_guards.truncate(saved_cfg);
-    }
-
-    fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
-        let saved_cfg = self.push_cfg_guards(&node.attrs);
-        visit::visit_field_value(self, node);
-        self.cfg_guards.truncate(saved_cfg);
-    }
-
-    fn visit_variant(&mut self, node: &'ast syn::Variant) {
-        let saved_cfg = self.push_cfg_guards(&node.attrs);
-        visit::visit_variant(self, node);
-        self.cfg_guards.truncate(saved_cfg);
-    }
-
-    fn visit_field(&mut self, node: &'ast syn::Field) {
-        let saved_cfg = self.push_cfg_guards(&node.attrs);
-        visit::visit_field(self, node);
-        self.cfg_guards.truncate(saved_cfg);
-    }
-
-    fn visit_local(&mut self, node: &'ast syn::Local) {
-        let saved_cfg = self.push_cfg_guards(&node.attrs);
-        visit::visit_local(self, node);
-        self.cfg_guards.truncate(saved_cfg);
-    }
-
-    fn visit_arm(&mut self, node: &'ast syn::Arm) {
-        let saved_cfg = self.push_cfg_guards(&node.attrs);
-        visit::visit_arm(self, node);
-        self.cfg_guards.truncate(saved_cfg);
+        self.restore_cfg(saved_cfg);
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
@@ -1225,7 +1232,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::str(&callee),
-                    RawValue::bool(self.in_test),
+                    RawValue::bool(self.context.in_test()),
                 ]
             });
             if self.sites.enabled {
@@ -1253,7 +1260,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                         RawValue::int(col),
                         RawValue::str(&callee),
                         RawValue::int(effective_loop_depth),
-                        RawValue::bool(self.in_test),
+                        RawValue::bool(self.context.in_test()),
                     ]
                 });
             }
@@ -1276,7 +1283,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                     RawValue::int(col),
                     RawValue::str(&method),
                     RawValue::str(&receiver),
-                    RawValue::bool(self.in_test),
+                    RawValue::bool(self.context.in_test()),
                 ]
             });
         }
@@ -1290,7 +1297,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                     RawValue::str(&root),
                     RawValue::str(&method),
                     RawValue::str(&full_chain),
-                    RawValue::bool(self.in_test),
+                    RawValue::bool(self.context.in_test()),
                 ]
             });
         }
@@ -1311,7 +1318,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                     RawValue::int(col),
                     RawValue::str(&method),
                     RawValue::int(effective_loop_depth),
-                    RawValue::bool(self.in_test),
+                    RawValue::bool(self.context.in_test()),
                 ]
             });
         }
@@ -1348,7 +1355,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::str(name),
-                    RawValue::bool(self.in_test),
+                    RawValue::bool(self.context.in_test()),
                 ]
             });
         }
@@ -1460,15 +1467,6 @@ fn quote_attr_tokens(attr: &syn::Attribute) -> String {
             }
         },
     }
-}
-
-fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
-            return false;
-        }
-        matches!(&attr.meta, syn::Meta::List(list) if list.tokens.to_string().contains("test"))
-    })
 }
 
 fn has_test_attr(attrs: &[syn::Attribute]) -> bool {
@@ -1591,6 +1589,7 @@ fn expr_attrs(expr: &syn::Expr) -> Option<&[syn::Attribute]> {
         syn::Expr::Paren(e) => Some(&e.attrs),
         syn::Expr::Path(e) => Some(&e.attrs),
         syn::Expr::Range(e) => Some(&e.attrs),
+        syn::Expr::RawAddr(e) => Some(&e.attrs),
         syn::Expr::Reference(e) => Some(&e.attrs),
         syn::Expr::Repeat(e) => Some(&e.attrs),
         syn::Expr::Return(e) => Some(&e.attrs),

@@ -43,6 +43,28 @@ describe("suite", () => {
 expect_lines = [2]
 
 [[case]]
+name = "matches focused tests only for exact static calls"
+law = "testing/no-focused-tests"
+file = "src/app.test.js"
+code = '''
+test.only("one", run);
+test["only"]("two", run);
+  it[(`only`)]("three", run);
+describe["\u006fnly"]("four", run);
+test[key]("dynamic", run);
+test["on" + "ly"]("concatenated", run);
+test[`only${suffix}`]("template", run);
+suite["only"]("unrelated", run);
+test["each"].only("chain", run);
+'''
+expect_sites = [
+    { file = "src/app.test.js", line = 1, column = 1, symbol = "test.only" },
+    { file = "src/app.test.js", line = 2, column = 1, symbol = "test.only" },
+    { file = "src/app.test.js", line = 3, column = 3, symbol = "it.only" },
+    { file = "src/app.test.js", line = 4, column = 1, symbol = "describe.only" },
+]
+
+[[case]]
 name = "allows regular describe and it tests"
 law = "testing/no-focused-tests"
 file = "src/app.test.ts"

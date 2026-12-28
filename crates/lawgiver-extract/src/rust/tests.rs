@@ -1,5 +1,6 @@
 use super::*;
-use crate::tests::ExtractAll;
+use crate::tests::{assert_needed_facts_match_full_extraction, ExtractAll};
+use lawgiver_core::facts::RawFact;
 use std::path::Path;
 
 #[test]
@@ -202,6 +203,217 @@ mod tests {
         f.relation == REL_STRING_LIT
             && matches!(f.args.get(3), Some(RawValue::Str(s)) if s == "git push")
     }));
+}
+
+fn contexts<'a>(facts: &'a [RawFact], relation: &str) -> Vec<(&'a str, bool)> {
+    facts
+        .iter()
+        .filter(|f| f.relation == relation)
+        .map(|f| match (&f.args[3], f.args.last()) {
+            (RawValue::Str(name), Some(RawValue::Bool(flag))) => (name.as_str(), *flag),
+            _ => panic!("missing test flag: {f:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn cfg_test_context_is_scoped_to_the_guarded_syntax() {
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: r#"
+#![cfg(not(test_driver))]
+#[cfg(test)] use crate::fixture;
+#[cfg(not(test))] use crate::runtime;
+#[cfg(test)] mod support {}
+#[cfg(all(test, windows,))] trait Helper { fn run() { in_trait!(); } }
+#[cfg(any(test, feature = "contest"))] struct Shared;
+#[cfg(test)] const VALUE: usize = from_const!();
+#[cfg(test)] declare!();
+fn work() {
+    #[cfg(test)] statement!();
+    #[cfg(not(test))] production!();
+    #[cfg(test)] let _ = local!();
+    #[cfg(test)] if true { branch!(); }
+    match 1 { #[cfg(test)] 1 => arm!(), _ => other!() }
+    #[cfg(test)] for _ in 0..1 { helper(1).check(2); }
+    after!();
+}
+"#,
+        content_hash: "cfg",
+    };
+    let ext = RustExtractor::new();
+    let facts = ext.extract_all(&input).expect("extract");
+    assert_eq!(
+        contexts(&facts, REL_RUST_MACRO_CALL),
+        [
+            ("in_trait", true),
+            ("from_const", true),
+            ("declare", true),
+            ("statement", true),
+            ("production", false),
+            ("local", true),
+            ("branch", true),
+            ("arm", true),
+            ("other", false),
+            ("after", false),
+        ]
+    );
+    assert_eq!(
+        contexts(&facts, REL_RUST_DEF),
+        [
+            ("Helper", true),
+            ("Shared", false),
+            ("VALUE", true),
+            ("work", false)
+        ]
+    );
+    assert_eq!(contexts(&facts, REL_CALL), [("helper", true)]);
+    assert_eq!(contexts(&facts, REL_METHOD_CALL), [("check", true)]);
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|f| f.relation == REL_IMPORT_TYPE)
+            .map(|f| &f.args[1])
+            .collect::<Vec<_>>(),
+        [&RawValue::str("crate::fixture")]
+    );
+    assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
+fn cfg_test_import_cannot_hide_a_production_import_of_the_same_target() {
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: r#"
+#[cfg(test)] use crate::a::run;
+#[cfg(not(test))] use crate::a::run;
+use crate::b::work;
+#[cfg(test)] use crate::b::work as test_work;
+#[cfg(test)] use crate::c::fixture;
+"#,
+        content_hash: "cfg",
+    };
+    let ext = RustExtractor::new();
+    let facts = ext.extract_all(&input).expect("extract");
+    let specs = |relation: &str| {
+        facts
+            .iter()
+            .filter(|f| f.relation == relation)
+            .map(|f| match &f.args[1] {
+                RawValue::Str(spec) => spec.as_str(),
+                _ => panic!("expected import: {f:?}"),
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(specs(REL_IMPORT_TYPE), ["crate::c::fixture"].into());
+    assert_eq!(
+        specs(REL_IMPORT),
+        ["crate::a::run", "crate::b::work", "crate::c::fixture"].into()
+    );
+    assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
+fn cfg_scopes_macros_in_declarations_and_parameter_types() {
+    let facts = RustExtractor::new()
+        .extract_all(&ExtractInput {
+            rel_path: "src/lib.rs",
+            abs_path: Path::new("src/lib.rs"),
+            source: r#"
+#[cfg(test)] extern "C" { static FIXTURE: [u8; outer!()]; }
+extern "C" {
+    #[cfg(test)] static SAMPLE: [u8; inner!()];
+    static API: [u8; shared!()];
+}
+#[cfg(test)] union Payload { bytes: [u8; size!()] }
+trait Buffer { #[cfg(test)] const LEN: usize = default_len!(); }
+impl Buffer for Data { #[cfg(test)] type Bytes = [u8; length!()]; }
+fn read(#[cfg(test)] value: [u8; param!()], other: [u8; always!()]) {}
+"#,
+            content_hash: "cfg",
+        })
+        .expect("extract");
+    assert_eq!(
+        contexts(&facts, REL_RUST_MACRO_CALL),
+        [
+            ("outer", true),
+            ("inner", true),
+            ("shared", false),
+            ("size", true),
+            ("default_len", true),
+            ("length", true),
+            ("param", true),
+            ("always", false),
+        ]
+    );
+}
+
+#[test]
+fn cfg_on_an_argument_does_not_exempt_the_call_or_other_arguments() {
+    let facts = RustExtractor::new()
+        .extract_all(&ExtractInput {
+            rel_path: "src/lib.rs",
+            abs_path: Path::new("src/lib.rs"),
+            source: r#"fn work() { send(#[cfg(test)] "fixture", "live"); }"#,
+            content_hash: "cfg",
+        })
+        .expect("extract");
+    let actual: Vec<_> = facts
+        .iter()
+        .filter_map(|f| match f.relation.as_str() {
+            REL_RUST_CALL_ARG => Some((&f.args[6], &f.args[7])),
+            REL_CALL => Some((&f.args[3], &f.args[4])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (&RawValue::str("send"), &RawValue::bool(false)),
+            (&RawValue::str("fixture"), &RawValue::bool(true)),
+            (&RawValue::str("live"), &RawValue::bool(false)),
+        ]
+    );
+}
+
+#[test]
+fn cfg_requires_a_possible_test_build_and_no_production_build() {
+    let facts = RustExtractor::new()
+        .extract_all(&ExtractInput {
+            rel_path: "src/lib.rs",
+            abs_path: Path::new("src/lib.rs"),
+            source: r#"
+#[cfg(test)] #[cfg(not(test))] fn impossible() {}
+#[cfg(test)] #[cfg(unix)] fn unix_test() {}
+#[cfg(any(test, all()))] fn always() {}
+#[cfg(any(test, any()))] fn test_only() {}
+#[cfg(not(not(test,),))] fn double_negative() {}
+#[cfg(test = "value")] fn option() {}
+#[cfg(not(test, unix))] fn malformed() {}
+#[cfg(test)] mod helpers { fn inside() {} }
+mod tests { fn named() {} }
+#[tokio::test] async fn explicit() {}
+"#,
+            content_hash: "cfg",
+        })
+        .expect("extract");
+    assert_eq!(
+        contexts(&facts, REL_RUST_DEF),
+        [
+            ("impossible", false),
+            ("unix_test", true),
+            ("always", false),
+            ("test_only", true),
+            ("double_negative", true),
+            ("option", false),
+            ("malformed", false),
+            ("inside", true),
+            ("named", true),
+            ("explicit", true),
+        ]
+    );
 }
 
 #[test]

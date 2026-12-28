@@ -53,6 +53,24 @@ export function boot() {
 expect_lines = [3, 4]
 
 [[case]]
+name = "matches literal host keys without resolving dynamic keys or other receivers"
+law = "arch/no-host-bridge-globals"
+file = "src/renderer/app.ts"
+code = '''
+window.api;
+  window["api"];
+window?.[`electronAPI`];
+window[key];
+window[`api${suffix}`];
+other["api"];
+'''
+expect_sites = [
+    { file = "src/renderer/app.ts", line = 1, column = 1, symbol = "window.api" },
+    { file = "src/renderer/app.ts", line = 2, column = 3, symbol = "window.api" },
+    { file = "src/renderer/app.ts", line = 3, column = 1, symbol = "window.electronAPI" },
+]
+
+[[case]]
 name = "allows window.api inside bridge and preload modules"
 law = "arch/no-host-bridge-globals"
 file = "src/bridge/client.ts"
@@ -166,6 +184,28 @@ export function App() {
 }
 """
 expect_lines = [6]
+
+[[case]]
+name = "matches known JSX strings without evaluating classes or spreading props"
+law = "arch/no-owned-style-override"
+file = "src/View.tsx"
+code = '''
+const view = <>
+  <Button className="bg-red-500" />
+  <Button className={"bg-red-500"} />
+  <Button className={(`bg-red-500`)} />
+  <Button className={`bg-red-${shade}`} />
+  <Button className={"bg-red-" + shade} />
+  <Button className={classes} />
+  <Button {...{className: "bg-red-500"}} />
+  <Button title={"bg-red-500"} />
+</>;
+'''
+expect_sites = [
+    { file = "src/View.tsx", line = 2, column = 11, symbol = "bg-red-500" },
+    { file = "src/View.tsx", line = 3, column = 11, symbol = "bg-red-500" },
+    { file = "src/View.tsx", line = 4, column = 11, symbol = "bg-red-500" },
+]
 
 [[case]]
 name = "allows Button using semantic variant prop"

@@ -180,10 +180,16 @@ Language-specific extractors emit prefixed relations when a law needs syntax or 
 | `rust_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `rust` | `str, int, int, str, int, str, str, bool` | Positional argument to a Rust function or method call with resolved callee, 0-based index, kind, and unquoted literal text |
 | `rust_method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
 | `rust_path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `code` | `rust` | `str, int, int, str, str, bool, str` | Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard |
-| `ts_jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | JSX element attribute name and value |
-| `ts_global_access(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Access to browser or Node global object (`window.*`, `document.*`, `process.env`) |
+| `ts_jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | Quoted JSX values, braced string literals, and templates without substitutions retain their string value. Other expressions use `<expr>`. Spreads do not produce attribute rows. |
+| `ts_global_access(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Direct member of `window` or `globalThis`, including literal identifier keys in brackets |
 | `ts_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `ts` | `str, int, int, str, int, str, str, bool` | Single-pass syntactic argument passed to a TypeScript/JavaScript function or method call (`string`, `int`, `bool`, `ident`, `path`, `expr`) |
 | `process_spawn(File, Line, Col, Module, Api)` | `code` | `ts` | `str, int, int, str, str` | Statically resolved Node child_process call fact for `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync`, or `fork` |
+
+## JavaScript and TypeScript member names
+
+For calls, receiver paths, and global access, `obj["name"]` and `` obj[`name`] `` have the same dotted name as `obj.name`. The key must be a string literal or a template without substitutions whose decoded value is one JavaScript identifier. Parentheses around the key are allowed. Locations refer to the original source.
+
+Lawgiver does not infer a member name from `obj[key]`, concatenate strings, or split `obj["a.b"]` into two members. A known method on an unknown receiver can still appear as `<expr>.method`. These facts describe syntax, not bindings or runtime targets.
 
 ## Static Process Spawn Fact
 

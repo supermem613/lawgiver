@@ -32,7 +32,7 @@ pub(crate) trait ExtractAll: Extractor {
 impl<T: Extractor + ?Sized> ExtractAll for T {}
 
 /// Checks each relation alone, and all relations except that one.
-fn assert_needed_facts_match_full_extraction(
+pub(crate) fn assert_needed_facts_match_full_extraction(
     ext: &dyn Extractor,
     input: &ExtractInput<'_>,
     full: &[RawFact],
@@ -120,6 +120,54 @@ fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&st
             ext.id()
         );
     }
+}
+
+#[test]
+fn ts_static_members_preserve_dotted_call_facts_under_demand() {
+    let dotted = r#"function run(items) {
+  items.map(item =>
+    consume(item));
+  globalThis.service.send(IPC.SAVE);
+  test.concurrent.skip("later", run);
+}"#;
+    let computed = r#"function run(items) {
+  items[`map`](item =>
+    consume(item));
+  globalThis["service"][`s\u0065nd`](IPC["SAVE"]);
+  test["concurrent"].skip("later", run);
+  items[key]();
+  items["map.send"]();
+  test["concurrent.skip"]();
+}"#;
+    let ext = TsExtractor::new();
+    let input = |source| ExtractInput {
+        rel_path: "src/app.ts",
+        abs_path: Path::new("src/app.ts"),
+        source,
+        content_hash: "test",
+    };
+    let calls = |source| {
+        let facts = ext.extract_all(&input(source)).unwrap();
+        facts
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.relation.as_str(),
+                    "call"
+                        | "method_call"
+                        | "call_edge"
+                        | "call_site"
+                        | "loop_call"
+                        | "ts_call_arg"
+                        | "ts_global_access"
+                        | "ignored_test"
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(calls(computed), calls(dotted));
+    let input = input(computed);
+    assert_needed_facts_match_full_extraction(&ext, &input, &ext.extract_all(&input).unwrap());
 }
 
 #[test]

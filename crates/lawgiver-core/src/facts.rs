@@ -1274,7 +1274,7 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Attr", ColumnType::Str),
             col("Value", ColumnType::Str),
         ],
-        description: "JSX element attribute name and value",
+        description: "JSX attribute with quoted or braced string or static template value. Other expressions use `<expr>`.",
     },
     RelationSpec {
         name: REL_TS_GLOBAL_ACCESS,
@@ -1288,7 +1288,7 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Col", ColumnType::Int),
             col("Access", ColumnType::Str),
         ],
-        description: "Access to browser or Node global object (`window.*`, `document.*`, `process.env`)",
+        description: "Direct member of `window` or `globalThis`, including literal identifier keys in brackets",
     },
     RelationSpec {
         name: REL_TS_CALL_ARG,
@@ -1306,7 +1306,7 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("ArgText", ColumnType::Str),
             col("InTest", ColumnType::Bool),
         ],
-        description: "Single-pass syntactic argument passed to a TypeScript/JavaScript function or method call (`string`, `int`, `bool`, `ident`, `expr`)",
+        description: "Single-pass syntactic argument passed to a TypeScript/JavaScript function or method call (`string`, `int`, `bool`, `ident`, `path`, `expr`)",
     },
     RelationSpec {
         name: REL_PROCESS_SPAWN,

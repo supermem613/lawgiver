@@ -82,7 +82,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "12"
+        "13"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -344,24 +344,64 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
             });
         }
     }
+
+    fn push_member(&mut self, node: &MemberExpression<'_>) {
+        let Some(prop) = member_name(node) else {
+            return;
+        };
+        let (relation, receiver) = match node.object() {
+            Expression::Identifier(id) if matches!(id.name.as_str(), "window" | "globalThis") => (
+                REL_TS_GLOBAL_ACCESS,
+                std::borrow::Cow::Borrowed(id.name.as_str()),
+            ),
+            object
+                if matches!(prop, "skip" | "fixme" | "todo")
+                    && self.facts.wants(REL_IGNORED_TEST) =>
+            {
+                let receiver = expr_chain(object);
+                if !is_test_receiver(&receiver) {
+                    return;
+                }
+                (REL_IGNORED_TEST, std::borrow::Cow::Owned(receiver))
+            }
+            _ => return,
+        };
+        let (line, col) = self.offset_line_col(node.span().start);
+        self.facts.push(relation, || {
+            vec![
+                RawValue::str(self.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::str(format!("{receiver}.{prop}")),
+            ]
+        });
+    }
 }
 
-fn static_string_expr(expr: &Expression<'_>) -> Option<String> {
-    match expr {
-        Expression::StringLiteral(s) => Some(s.value.as_str().to_owned()),
+fn static_string_expr<'a>(expr: &Expression<'a>) -> Option<&'a str> {
+    match expr.without_parentheses() {
+        Expression::StringLiteral(s) => Some(s.value.as_str()),
         Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
             let q = &t.quasis[0].value;
-            Some(
-                q.cooked
-                    .as_ref()
-                    .map(|c| c.as_str())
-                    .unwrap_or_else(|| q.raw.as_str())
-                    .to_owned(),
-            )
+            Some(q.cooked.unwrap_or(q.raw).as_str())
         }
-        Expression::ParenthesizedExpression(p) => static_string_expr(&p.expression),
         _ => None,
     }
+}
+
+fn member_name<'a>(member: &MemberExpression<'a>) -> Option<&'a str> {
+    match member {
+        MemberExpression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
+        // A single key such as "ipcMain.handle" must not become two path segments.
+        MemberExpression::ComputedMemberExpression(m) => static_string_expr(&m.expression)
+            .filter(|name| oxc_syntax::identifier::is_identifier_name(name)),
+        MemberExpression::PrivateFieldExpression(_) => None,
+    }
+}
+
+fn named_member<'e, 'a>(expr: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'a str)> {
+    let member = expr.as_member_expression()?;
+    Some((member.object(), member_name(member)?))
 }
 
 // Measured across real TS/JS desktop and web call sites: path.join(...) and
@@ -436,11 +476,10 @@ fn classify_ts_expr_arg(expr: &Expression<'_>, source: &str) -> (&'static str, S
             ("bool", if b.value { "true" } else { "false" }.to_owned())
         }
         Expression::Identifier(id) => ("ident", id.name.as_str().to_owned()),
-        Expression::StaticMemberExpression(m) => (
-            "path",
-            format!("{}.{}", expr_chain(&m.object), m.property.name.as_str()),
-        ),
-        _ => ("expr", slice_expr_text(expr, source)),
+        _ => match named_member(expr) {
+            Some((object, name)) => ("path", format!("{}.{name}", expr_chain(object))),
+            None => ("expr", slice_expr_text(expr, source)),
+        },
     }
 }
 
@@ -500,7 +539,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_import_expression(&mut self, node: &ImportExpression<'b>) {
         if let Some(spec) = static_string_expr(&node.source) {
-            self.value_imports.insert(spec.clone());
+            self.value_imports.insert(spec.to_owned());
             self.facts.push(REL_IMPORT, || {
                 vec![RawValue::str(self.rel_path), RawValue::str(spec)]
             });
@@ -833,6 +872,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     fn visit_call_expression(&mut self, node: &CallExpression<'b>) {
         let (line, col) = self.offset_line_col(node.span.start);
         self.push_process_spawn(node.span.start);
+        let mut is_iterator_call = false;
         match &node.callee {
             _ if !self.needs_calls => {}
             Expression::Identifier(id) => {
@@ -866,20 +906,24 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                 }
                 self.push_call_args(line, col, name, &node.arguments);
             }
-            Expression::StaticMemberExpression(member) => {
-                let receiver = expr_chain(&member.object);
-                let method = member.property.name.as_str();
-                let full = format!("{receiver}.{method}");
+            callee => {
+                let Some((object, method)) = named_member(callee) else {
+                    return walk::walk_call_expression(self, node);
+                };
+                is_iterator_call = is_ts_iterator_method(method);
+                let mut full = expr_chain(object);
                 self.facts.push(REL_METHOD_CALL, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
                         RawValue::int(col),
                         RawValue::str(method),
-                        RawValue::str(&receiver),
+                        RawValue::str(&full),
                         RawValue::bool(self.in_test),
                     ]
                 });
+                full.push('.');
+                full.push_str(method);
                 self.facts.push_call(&full, || {
                     vec![
                         RawValue::str(self.rel_path),
@@ -899,13 +943,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                 self.push_loop_call(line, col, &full);
                 self.push_call_args(line, col, &full, &node.arguments);
             }
-            _ => {}
         }
-        let is_iterator_call = matches!(
-            &node.callee,
-            Expression::StaticMemberExpression(member)
-                if is_ts_iterator_method(member.property.name.as_str())
-        );
         if is_iterator_call {
             self.visit_expression(&node.callee);
             if let Some(type_params) = &node.type_parameters {
@@ -956,56 +994,16 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     }
 
     fn visit_member_expression(&mut self, node: &MemberExpression<'b>) {
-        match node {
-            _ if !self.needs_members => {}
-            MemberExpression::StaticMemberExpression(member) => {
-                let receiver = expr_chain(&member.object);
-                let prop = member.property.name.as_str();
-                if receiver == "window" || receiver == "globalThis" {
-                    let (line, col) = self.offset_line_col(member.span.start);
-                    self.facts.push(REL_TS_GLOBAL_ACCESS, || {
-                        vec![
-                            RawValue::str(self.rel_path),
-                            RawValue::int(line),
-                            RawValue::int(col),
-                            RawValue::str(format!("{receiver}.{prop}")),
-                        ]
-                    });
-                }
-                if is_ignored_test_member(&receiver, prop) {
-                    let (line, col) = self.offset_line_col(member.span.start);
-                    self.facts.push(REL_IGNORED_TEST, || {
-                        vec![
-                            RawValue::str(self.rel_path),
-                            RawValue::int(line),
-                            RawValue::int(col),
-                            RawValue::str(format!("{receiver}.{prop}")),
-                        ]
-                    });
-                }
-            }
-            MemberExpression::ComputedMemberExpression(member) => {
-                if let Some(prop) = static_string_expr(&member.expression) {
-                    let receiver = expr_chain(&member.object);
-                    if is_ignored_test_member(&receiver, &prop) {
-                        let (line, col) = self.offset_line_col(member.span.start);
-                        self.facts.push(REL_IGNORED_TEST, || {
-                            vec![
-                                RawValue::str(self.rel_path),
-                                RawValue::int(line),
-                                RawValue::int(col),
-                                RawValue::str(format!("{receiver}.{prop}")),
-                            ]
-                        });
-                    }
-                }
-            }
-            MemberExpression::PrivateFieldExpression(_) => {}
+        if self.needs_members {
+            self.push_member(node);
         }
         walk::walk_member_expression(self, node);
     }
 
     fn visit_jsx_opening_element(&mut self, node: &JSXOpeningElement<'b>) {
+        if !self.facts.wants(REL_TS_JSX_ATTR) {
+            return walk::walk_jsx_opening_element(self, node);
+        }
         let tag = jsx_tag_name(&node.name);
         for attr in &node.attributes {
             if let JSXAttributeItem::Attribute(a) = attr {
@@ -1016,9 +1014,13 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                     }
                 };
                 let value = match &a.value {
-                    Some(JSXAttributeValue::StringLiteral(s)) => s.value.as_str().to_owned(),
-                    Some(JSXAttributeValue::ExpressionContainer(_)) => "<expr>".into(),
-                    _ => String::new(),
+                    Some(JSXAttributeValue::StringLiteral(s)) => s.value.as_str(),
+                    Some(JSXAttributeValue::ExpressionContainer(container)) => container
+                        .expression
+                        .as_expression()
+                        .and_then(static_string_expr)
+                        .unwrap_or("<expr>"),
+                    _ => "",
                 };
                 let (line, col) = self.offset_line_col(a.span.start);
                 self.facts.push(REL_TS_JSX_ATTR, || {
@@ -1062,11 +1064,16 @@ use process_spawn::collect_process_spawn_calls;
 fn expr_chain(expr: &Expression<'_>) -> String {
     match expr {
         Expression::Identifier(id) => id.name.as_str().to_owned(),
-        Expression::StaticMemberExpression(m) => {
-            format!("{}.{}", expr_chain(&m.object), m.property.name)
-        }
         Expression::ThisExpression(_) => "this".into(),
-        _ => "<expr>".into(),
+        _ => {
+            let Some((object, name)) = named_member(expr) else {
+                return "<expr>".into();
+            };
+            let mut path = expr_chain(object);
+            path.push('.');
+            path.push_str(name);
+            path
+        }
     }
 }
 
@@ -1125,13 +1132,12 @@ fn is_ts_test_path(rel_path: &str) -> bool {
         || rel_path.contains("/__tests__/")
 }
 
-fn is_ignored_test_member(receiver: &str, prop: &str) -> bool {
+fn is_test_receiver(receiver: &str) -> bool {
     let root = receiver.split('.').next().unwrap_or(receiver);
-    matches!(prop, "skip" | "fixme" | "todo")
-        && matches!(
-            root,
-            "test" | "it" | "describe" | "suite" | "sharedTest" | "bench" | "context"
-        )
+    matches!(
+        root,
+        "test" | "it" | "describe" | "suite" | "sharedTest" | "bench" | "context"
+    )
 }
 
 fn extract_ts_comments_and_suppressions(rel_path: &str, source: &str, facts: &mut FactSink<'_>) {
