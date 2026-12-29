@@ -11,7 +11,7 @@ Lawgiver inspects TypeScript and JavaScript files with the built-in `ts-oxc` ext
 | `@lang` tag | `ts` |
 | Extensions | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` |
 | Cross-language gaps (`missingIn`) | `attr`, `test_fn` |
-| Language-specific relations | `jsx_attr`, `global_object_member`, `process_spawn` |
+| Language-specific relations | `imported_call`, `jsx_attr`, `global_object_member`, `process_spawn` |
 
 ## Supported Capabilities
 
@@ -37,6 +37,7 @@ Run `lawgiver schema -r` to confirm the live matrix.
 
 | Relation | Columns | Purpose |
 |---|---|---|
+| `imported_call(File, Line, Col, Spec, Imported, Local, Member, InTest)` | `str, int, int, str, str, str, str, bool` | Links a [call on a named import](../FACT-SCHEMA.md#calls-on-named-imports) to its module and original name, including renames |
 | `jsx_attr(File, Line, Col, Component, Attr, Value)` | `str, int, int, str, str, str` | Audits JSX props such as `dangerouslySetInnerHTML`, `style`, or design-system overrides |
 | `global_object_member(File, Line, Col, Access)` | `str, int, int, str` | Detects direct members of `window` and `globalThis` |
 

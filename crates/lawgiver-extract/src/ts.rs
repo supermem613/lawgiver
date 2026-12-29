@@ -2,29 +2,35 @@ use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSit
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_ARG, REL_CALL_EDGE,
     REL_CALL_SITE, REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META,
-    REL_GLOBAL_OBJECT_MEMBER, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL, REL_IMPORT_TYPE,
-    REL_JSX_ATTR, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL, REL_PROCESS_SPAWN,
-    REL_STRING_LIT, REL_SUPPRESSION,
+    REL_GLOBAL_OBJECT_MEMBER, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORTED_CALL, REL_IMPORT_SYMBOL,
+    REL_IMPORT_TYPE, REL_JSX_ATTR, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL,
+    REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION,
 };
 use lawgiver_core::CoreError;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionExpression, AwaitExpression, BindingPatternKind, CallExpression,
-    Declaration, DoWhileStatement, ExportAllDeclaration, ExportDefaultDeclaration,
-    ExportDefaultDeclarationKind, ExportNamedDeclaration, Expression, ForInStatement,
-    ForOfStatement, ForStatement, Function, ImportDeclaration, ImportDeclarationSpecifier,
-    ImportExpression, ImportOrExportKind, JSXAttributeItem, JSXAttributeValue, JSXElementName,
-    JSXOpeningElement, MemberExpression, MethodDefinition, NewExpression, PropertyDefinition,
-    Statement, StringLiteral, UnaryOperator, VariableDeclarator, WhileStatement,
+    Argument, ArrowFunctionExpression, AwaitExpression, BindingIdentifier, BindingPatternKind,
+    CallExpression, Class, Declaration, DoWhileStatement, ExportAllDeclaration,
+    ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportNamedDeclaration, Expression,
+    ForInStatement, ForOfStatement, ForStatement, FormalParameters, Function, FunctionBody,
+    ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
+    JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement, MemberExpression,
+    MethodDefinition, NewExpression, PropertyDefinition, Statement, StringLiteral,
+    TSEnumMemberName, TSInterfaceDeclaration, TSTypeAliasDeclaration, TSTypeParameter,
+    UnaryOperator, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::number::NumberBase;
+use oxc_syntax::scope::{ScopeFlags, ScopeId};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod imported_call;
 mod source;
+use imported_call::ImportedCalls;
 
 pub struct TsExtractor {
     extensions: Vec<String>,
@@ -66,6 +72,7 @@ impl TsExtractor {
                 REL_GLOBAL_OBJECT_MEMBER.into(),
                 REL_CALL_ARG.into(),
                 REL_PROCESS_SPAWN.into(),
+                REL_IMPORTED_CALL.into(),
             ]),
         }
     }
@@ -83,7 +90,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "15"
+        "16"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -142,6 +149,11 @@ impl Extractor for TsExtractor {
             BTreeMap::new()
         };
 
+        let imports = if parsed.errors.is_empty() && facts.wants_any(&[REL_IMPORTED_CALL]) {
+            ImportedCalls::new(&parsed.module_record)
+        } else {
+            None
+        };
         let sites = crate::source::CallSites::new(facts);
         let contexts = crate::source::TestContexts::new(input.rel_path, facts);
         let needs_calls = sites.enabled
@@ -171,12 +183,16 @@ impl Extractor for TsExtractor {
             callback_loop_depth: 0,
             in_export: false,
             process_calls,
+            imports,
             value_imports: BTreeSet::new(),
             type_only_imports: BTreeSet::new(),
             needs_calls,
             needs_members,
         };
         visitor.visit_program(&parsed.program);
+        if let Some(imports) = visitor.imports {
+            imports.emit(visitor.facts, input.rel_path, visitor.in_test);
+        }
         for spec in visitor.type_only_imports {
             if !visitor.value_imports.contains(&spec) {
                 visitor.facts.push(REL_IMPORT_TYPE, || {
@@ -203,6 +219,7 @@ struct TsVisitor<'a, 'n> {
     callback_loop_depth: i64,
     in_export: bool,
     process_calls: BTreeMap<u32, (String, String)>,
+    imports: Option<ImportedCalls<'a>>,
     value_imports: BTreeSet<String>,
     type_only_imports: BTreeSet<String>,
     // Building callee and receiver names allocates for every call and member expression.
@@ -485,7 +502,64 @@ fn classify_ts_expr_arg(expr: &Expression<'_>, source: &str) -> (&'static str, S
     }
 }
 
-impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
+impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
+    fn enter_scope(&mut self, flags: ScopeFlags, _: &Cell<Option<ScopeId>>) {
+        if let Some(imports) = &mut self.imports {
+            imports.enter(flags);
+        }
+    }
+
+    fn leave_scope(&mut self) {
+        if let Some(imports) = &mut self.imports {
+            imports.leave();
+        }
+    }
+
+    fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'b>) {
+        if let Some(imports) = &mut self.imports {
+            imports.bind(id, false);
+        }
+    }
+
+    fn visit_ts_type_parameter(&mut self, node: &TSTypeParameter<'b>) {
+        if let Some(imports) = &mut self.imports {
+            imports.type_name(&node.name);
+        }
+        walk::walk_ts_type_parameter(self, node);
+    }
+
+    fn visit_ts_type_alias_declaration(&mut self, node: &TSTypeAliasDeclaration<'b>) {
+        if let Some(imports) = &mut self.imports {
+            imports.type_name(&node.id);
+        }
+        walk::walk_ts_type_alias_declaration(self, node);
+    }
+
+    fn visit_ts_interface_declaration(&mut self, node: &TSInterfaceDeclaration<'b>) {
+        if let Some(imports) = &mut self.imports {
+            imports.type_name(&node.id);
+        }
+        walk::walk_ts_interface_declaration(self, node);
+    }
+
+    fn visit_ts_enum_member_name(&mut self, node: &TSEnumMemberName<'b>) {
+        if let Some(imports) = &mut self.imports {
+            imports.shadow(node.static_name().as_str(), false);
+        }
+        walk::walk_ts_enum_member_name(self, node);
+    }
+
+    fn visit_class(&mut self, node: &Class<'b>) {
+        // Oxc visits the name before entering the class. Expression names are private.
+        if self.imports.is_some() && node.is_expression() && node.id.is_some() {
+            self.enter_scope(ScopeFlags::empty(), &node.scope_id);
+            walk::walk_class(self, node);
+            self.leave_scope();
+        } else {
+            walk::walk_class(self, node);
+        }
+    }
+
     fn visit_import_declaration(&mut self, node: &ImportDeclaration<'b>) {
         let spec = node.source.value.as_str();
         let is_type_only = node.import_kind == ImportOrExportKind::Type
@@ -676,12 +750,18 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         walk::walk_export_all_declaration(self, node);
     }
 
-    fn visit_function(&mut self, node: &Function<'b>, flags: oxc_syntax::scope::ScopeFlags) {
+    fn visit_function(&mut self, node: &Function<'b>, flags: ScopeFlags) {
         let prev = self.current_fn.clone();
         let prev_owner = self.sites.owner;
         self.sites.owner = self.bound_owner(node.span.start);
         let prev_export = self.in_export;
         if let Some(id) = &node.id {
+            // Oxc visits the name inside the function, but a declaration also binds outside it.
+            if node.is_declaration() {
+                if let Some(imports) = &mut self.imports {
+                    imports.bind(id, false);
+                }
+            }
             let (line, col) = self.offset_line_col(id.span.start);
             let name = id.name.as_str().to_owned();
             let param_count =
@@ -711,6 +791,28 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         self.sites.owner = prev_owner;
     }
 
+    fn visit_formal_parameters(&mut self, node: &FormalParameters<'b>) {
+        // A type signature names parameters but does not bind them in the enclosing scope.
+        if node.kind.is_signature() {
+            let imports = self.imports.take();
+            walk::walk_formal_parameters(self, node);
+            self.imports = imports;
+        } else {
+            walk::walk_formal_parameters(self, node);
+        }
+    }
+
+    fn visit_function_body(&mut self, node: &FunctionBody<'b>) {
+        // Body declarations, including hoisted var, cannot shadow parameter defaults.
+        if let Some(imports) = &mut self.imports {
+            imports.enter(ScopeFlags::Function);
+        }
+        walk::walk_function_body(self, node);
+        if let Some(imports) = &mut self.imports {
+            imports.leave();
+        }
+    }
+
     fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'b>) {
         let previous = self.sites.owner;
         self.sites.owner = self.bound_owner(node.span.start);
@@ -719,6 +821,13 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     }
 
     fn visit_variable_declarator(&mut self, node: &VariableDeclarator<'b>) {
+        if let Some(imports) = &mut self.imports {
+            if node.kind.is_var() {
+                for id in node.id.get_binding_identifiers() {
+                    imports.bind(id, true);
+                }
+            }
+        }
         let prev = self.current_fn.clone();
         let prev_bound = self.bound_site;
         let prev_export = self.in_export;
@@ -854,6 +963,9 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_call_expression(&mut self, node: &CallExpression<'b>) {
         let (line, col) = self.offset_line_col(node.span.start);
+        if let Some(imports) = &mut self.imports {
+            imports.call(&node.callee, (line, col));
+        }
         self.push_process_spawn(node.span.start);
         let mut is_iterator_call = false;
         match &node.callee {

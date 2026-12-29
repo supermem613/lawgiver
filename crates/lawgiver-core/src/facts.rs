@@ -79,6 +79,7 @@ pub const REL_CALL_ARG: &str = "call_arg";
 pub const REL_METHOD_CHAIN: &str = "method_chain";
 pub const REL_METHOD_CHAIN_LINK: &str = "method_chain_link";
 pub const REL_PATH_REF: &str = "path_ref";
+pub const REL_IMPORTED_CALL: &str = "imported_call";
 pub const REL_JSX_ATTR: &str = "jsx_attr";
 pub const REL_GLOBAL_OBJECT_MEMBER: &str = "global_object_member";
 pub const REL_PROCESS_SPAWN: &str = "process_spawn";
@@ -1249,6 +1250,24 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         description: "Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard",
     },
     // Language-specific code relations: TypeScript / JSX
+    RelationSpec {
+        name: REL_IMPORTED_CALL,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("ts"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Spec", ColumnType::Str),
+            col("Imported", ColumnType::Str),
+            col("Local", ColumnType::Str),
+            col("Member", ColumnType::Str),
+            col("InTest", ColumnType::Bool),
+        ],
+        description: "Call on a named value import, with its original and local names. Member is empty for a direct call.",
+    },
     RelationSpec {
         name: REL_JSX_ATTR,
         domain: RelationDomain::Code,

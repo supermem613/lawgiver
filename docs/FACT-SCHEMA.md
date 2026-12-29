@@ -217,6 +217,7 @@ These relations currently have one producer language or format:
 | `method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
 | `method_chain_link(File, Line, Col, ReceiverLine, ReceiverCol)` | `code` | `rust` | `str, int, int, int, int` | Links a method to the [preceding method](#rust-method-receivers) in the same receiver chain |
 | `path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `code` | `rust` | `str, int, int, str, str, bool, str` | Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard |
+| `imported_call(File, Line, Col, Spec, Imported, Local, Member, InTest)` | `code` | `ts` | `str, int, int, str, str, str, str, bool` | Direct call or single static member call on a named value import. `Member` is empty for a direct call. |
 | `jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | Quoted JSX values, braced string literals, and templates without substitutions retain their string value. Other expressions use `<expr>`. Spreads do not produce attribute rows. |
 | `global_object_member(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Direct member of `window` or `globalThis`, including literal identifier keys in brackets |
 | `process_spawn(File, Line, Col, Module, Api)` | `code` | `ts` | `str, int, int, str, str` | Statically resolved Node child_process call fact for `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync`, or `fork` |
@@ -254,6 +255,14 @@ The owner position matches the existing declaration fact. For modules it starts 
 For calls, receiver paths, and global access, `obj["name"]` and `` obj[`name`] `` have the same dotted name as `obj.name`. The key must be a string literal or a template without substitutions whose decoded value is one JavaScript identifier. Parentheses around the key are allowed. Locations refer to the original source.
 
 Lawgiver does not infer a member name from `obj[key]`, concatenate strings, or split `obj["a.b"]` into two members. A known method on an unknown receiver can still appear as `<expr>.method`. These facts describe syntax, not bindings or runtime targets.
+
+## Calls on named imports
+
+For `import { client as api } from "sdk"; api.send(data)`, `imported_call` records `"sdk", "client", "api", "send"` at the start of the call. `call` still records `api.send`. An import may follow the call in the file.
+
+Match `Spec` and `Imported` to check the original name. To report a member call, use `concat(Local, ".", Member, Callee)` instead of requesting all `call` rows. For a direct call, report `Local`. If you need another fact at the same site, join by file, line and column, not just the local name.
+
+The TypeScript and JavaScript extractor emits this fact only on demand. It uses named value imports and the static member rules above. It omits shadowed or conflicting names, type-only imports and files with parse errors. It does not follow assignments, re-exports across files, default or namespace imports, `require`, or nested member paths. `Spec` is the written module specifier, not a resolved file. The fact does not prove which code runs.
 
 ## Static Process Spawn Fact
 

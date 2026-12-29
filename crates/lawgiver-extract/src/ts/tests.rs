@@ -4,6 +4,143 @@ use lawgiver_core::facts::RawFact;
 use std::path::Path;
 
 #[test]
+fn imported_call_preserves_named_imports_and_exact_call_sites() {
+    let ext = TsExtractor::new();
+    for path in ["service.ts", "service.test.js"] {
+        let input = ExtractInput {
+            rel_path: path,
+            abs_path: Path::new(path),
+            source: "ipc.handle(); desktop['openExternal']();\n\
+                     import { ipcMain as ipc, shell as desktop } from 'electron';\n\
+                     import { StoredSessionSchema as session, run } from './schema';\n\
+                     session.safeParse(data); run();\n\
+                     desktop[key](); other.desktop.openExternal();",
+            content_hash: "test",
+        };
+        let facts = ext.extract_all(&input).unwrap();
+        let rows: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == "imported_call")
+            .collect();
+        let expected = [
+            (1, 1, "electron", "ipcMain", "ipc", "handle"),
+            (1, 15, "electron", "shell", "desktop", "openExternal"),
+            (
+                4,
+                1,
+                "./schema",
+                "StoredSessionSchema",
+                "session",
+                "safeParse",
+            ),
+            (4, 26, "./schema", "run", "run", ""),
+        ]
+        .map(|(line, col, spec, imported, local, member)| {
+            RawFact::new(
+                "imported_call",
+                vec![
+                    RawValue::str(path),
+                    RawValue::int(line),
+                    RawValue::int(col),
+                    RawValue::str(spec),
+                    RawValue::str(imported),
+                    RawValue::str(local),
+                    RawValue::str(member),
+                    RawValue::bool(path == "service.test.js"),
+                ],
+            )
+        });
+        assert_eq!(rows, expected.iter().collect::<Vec<_>>());
+        crate::tests::assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+    }
+}
+
+#[test]
+fn imported_call_excludes_non_values_and_shadowed_receivers_only_in_their_scope() {
+    let input = ExtractInput {
+        rel_path: "ui.ts",
+        abs_path: Path::new("ui.ts"),
+        source: r#"import { client as api, type Stub } from 'lib';
+import type { Other } from 'types';
+import defaultApi, * as ns from 'other';
+Stub.send(); Other(); defaultApi(); ns.send();
+api.start();
+function local(api) { api.send(); }
+const f = ({ api }) => api.send();
+{ const nested = () => api.send(); let api = local; }
+function hoist() { api.send(); if (ok) { var api = local; } }
+{ api(); function api() {} }
+try {} catch (api) { api.send(); }
+const factory = function api() { api(); };
+const model = class api { read() { api.send(); } };
+function real() { api.finish(); }
+"#,
+        content_hash: "test",
+    };
+    let facts = TsExtractor::new().extract_all(&input).unwrap();
+    let sites: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == "imported_call")
+        .map(|f| (f.args[1].clone(), f.args[6].clone()))
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            (RawValue::int(5), RawValue::str("start")),
+            (RawValue::int(14), RawValue::str("finish")),
+        ]
+    );
+}
+
+#[test]
+fn imported_call_distinguishes_type_names_from_value_bindings() {
+    let input = ExtractInput {
+        rel_path: "model.ts",
+        abs_path: Path::new("model.ts"),
+        source: r#"import { fetch as client } from './api';
+type client = { value: number };
+client();
+function read<client>() { client(); }
+enum Choice { client = 1, next = client.valueOf() }
+{ class client {} client.open(); }
+function make(ctor: new (client: number) => object) { client(); }
+function invoke(fn: { (client: number): void }) { client(); }
+"#,
+        content_hash: "test",
+    };
+    let facts = TsExtractor::new().extract_all(&input).unwrap();
+    let lines: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == "imported_call")
+        .map(|f| f.args[1].clone())
+        .collect();
+    assert_eq!(lines, [3, 4, 7, 8].map(RawValue::int));
+}
+
+#[test]
+fn imported_call_keeps_parameter_defaults_outside_body_declarations() {
+    let input = ExtractInput {
+        rel_path: "defaults.js",
+        abs_path: Path::new("defaults.js"),
+        source: r#"import { api } from 'lib';
+function f(x = api()) {
+    var api;
+    api();
+}
+const g = (x = api.read()) => { const api = x; api.read(); };
+function h(x = api(), api) { api(); }"#,
+        content_hash: "test",
+    };
+    let facts = TsExtractor::new().extract_all(&input).unwrap();
+    let lines: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == "imported_call")
+        .map(|f| f.args[1].clone())
+        .collect();
+    assert_eq!(lines, [RawValue::int(2), RawValue::int(6)]);
+}
+
+#[test]
 fn stale_flow_cache_is_rebuilt_and_keeps_process_spawn() {
     let repo = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
