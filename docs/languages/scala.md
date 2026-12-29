@@ -10,7 +10,7 @@ Lawgiver inspects Scala source and script files with the built-in `scala-ts` Tre
 | Domain | `code` |
 | `@lang` tag | `scala` |
 | Extensions | `.scala`, `.sc` |
-| Cross-language coverage | 17 of 18 (`missingIn`: `await_in_loop`) |
+| Cross-language gaps (`missingIn`) | `import_type`, `await_in_loop`, `call_arg` |
 | Language-specific relations | None (uses cross-language code relations) |
 
 ## Supported Capabilities
@@ -29,6 +29,7 @@ Lawgiver inspects Scala source and script files with the built-in `scala-ts` Tre
 
 ### Known Coverage Gaps (`missingIn`)
 
+- `call_arg` and `import_type`: Only the Rust and TypeScript/JavaScript extractors emit these facts.
 - `await_in_loop`: Scala uses `Future` or effect combinators rather than a built-in `await` keyword, so `scala-ts` does not emit `await_in_loop`. Use `loop_call` to catch `Await.result` or blocking calls inside loops instead.
 
 ## Quick Setup

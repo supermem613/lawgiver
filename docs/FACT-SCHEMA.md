@@ -4,6 +4,26 @@ Extractors emit tuples into a typed relational schema defined in `crates/lawgive
 
 Run `lawgiver schema -r` to inspect the live JSON catalog of domains, built-in extractors, relations, `supportedBy` lists, and `missingIn` gaps.
 
+Name a fact for the structure it describes, not for the extractor. Keep a specific term such as `jsx_attr` when it identifies the syntax. A shared name does not imply support in every extractor. Use `@lang` to limit a law to one language or join `file(File, Lang)` to select rows in a mixed-language law.
+
+## Upgrading to fact schema 2
+
+Lawgiver 1.0 changes the fact catalog, not the `.dl` grammar. Keep `@schema 1`. There are no aliases. The loader reports the law file, law ID and invalid relation before evaluation, including for negated facts. `diff` checks the current laws but can compare them with a base that uses the old catalog.
+
+| Previous name | Replacement |
+|---|---|
+| `rust_def`, `rust_const`, `rust_mod`, `rust_mod_stem` | `symbol_decl`, `const_def`, `module_decl`, `module_stem` |
+| `rust_unsafe`, `rust_method_receiver` | `unsafe_site`, `method_chain_link` |
+| `rust_glob_export`, `rust_unit_return`, `rust_macro_call`, `rust_struct_def`, `rust_attr_owner`, `rust_method_chain`, `rust_path_ref` | Remove `rust_` |
+| `rust_call_arg`, `ts_call_arg` | `call_arg` with [shared argument kinds](#call-arguments) |
+| `ts_jsx_attr`, `ts_global_access` | `jsx_attr`, `global_object_member` |
+| `md_frontmatter`, `md_frontmatter_error`, `md_link`, `md_code_span`, `md_fence`, `md_section`, `md_paragraph` | Replace `md_` with `text_` |
+| `json_value`, `yaml_value`, `toml_value` | `data_value` |
+| `json_parse_error`, `yaml_parse_error`, `toml_parse_error` | `data_parse_error`. Include the line as the second argument. Use `_` for an unused line. |
+| `yaml_anchor` | `anchor_decl` |
+
+Check the scope when replacing a format-specific fact. For example, join `file(File, "json")` to `data_parse_error(File, _, Error)` if the law must ignore YAML and TOML.
+
 ## Dimensions (Domains)
 
 Lawgiver organizes extractors and relations across five domains:
@@ -22,7 +42,7 @@ Every cataloged relation carries a **scope** and a **kind**:
 
 - `global`: Emitted by the engine (`repo_file`, `import_cycle`, `scc`) or by every file extractor (`file`, `line_count`).
 - `cross_language`: Shared across extractors in the same domain (`def`, `call`, `suppression`, `text_line`, `hook_event`). Any extractor in that domain that omits a `cross_language` relation appears under `missingIn` in `lawgiver schema -r`.
-- `language_specific`: Namespaced to one language or format (`rust_*`, `ts_*`, `json_*`, `yaml_*`, `toml_*`).
+- `language_specific`: The `language` field identifies the producer language or format, for example `method_chain_link` in Rust or `anchor_decl` in YAML.
 - `primitive`: Direct structural or syntax facts with no policy or framework classification.
 - `normalized`: Derived cross-language convenience relations (`test_context`, `test_fn`, `suppression`, `ignored_test`) mapped from language-specific syntax.
 
@@ -40,10 +60,10 @@ Every tuple element has one of three types:
 |---|---|---|---|---|
 | `rust-syn` | `code` | `rust` | `.rs` | None |
 | `ts-oxc` | `code` | `ts` | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | `attr`, `test_fn` |
-| `c-ts` | `code` | `c` | `.c` | `await_in_loop` |
-| `cpp-ts` | `code` | `cpp` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` (`.h` matches both `c` and `cpp`) | None |
-| `csharp-ts` | `code` | `csharp` | `.cs` | None |
-| `scala-ts` | `code` | `scala` | `.scala`, `.sc` | `await_in_loop` |
+| `c-ts` | `code` | `c` | `.c` | `import_type`, `await_in_loop`, `call_arg` |
+| `cpp-ts` | `code` | `cpp` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` (`.h` matches both `c` and `cpp`) | `import_type`, `call_arg` |
+| `csharp-ts` | `code` | `csharp` | `.cs` | `import_type`, `call_arg` |
+| `scala-ts` | `code` | `scala` | `.scala`, `.sc` | `import_type`, `await_in_loop`, `call_arg` |
 | `text-markdown` | `text` | `text` | `.md`, `.mdx`, `.txt`, `.rst` | None |
 | `json-manifest` | `data` | `json` | `.json`, `.jsonc` | None |
 | `yaml-manifest` | `data` | `yaml` | `.yml`, `.yaml` | None |
@@ -90,6 +110,7 @@ can make the group reachable.
 |---|---|---|---|---|---|
 | `def(File, Line, Col, Name)` | `str, int, int, str` | `primitive` | All 6 `code` extractors | None | Top-level or nested function, method, or symbol definition |
 | `call(File, Line, Col, Callee, InTest)` | `str, int, int, str, bool` | `primitive` | All 6 `code` extractors | None | Function or qualified call expression (`InTest` marks test context) |
+| `call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `str, int, int, str, int, str, str, bool` | `primitive` | `rust-syn`, `ts-oxc` | `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` | Positional argument with zero-based index, syntactic kind (`string`, `int`, `bool`, `ident`, `path`, `expr`) and normalized text. `int` includes a single unary minus. Floating-point literals such as `1.0` and `1e2` are `expr`. Rust method coordinates refer to the method name. |
 | `method_call(File, Line, Col, Method, Receiver, InTest)` | `str, int, int, str, str, bool` | `primitive` | All 6 `code` extractors | None | Receiver method call (for example `unwrap`, `expect`, `handle`) |
 | `call_edge(Caller, Callee)` | `str, str` | `primitive` | All 6 `code` extractors | None | Intra-procedural call graph edge for reachability queries |
 | `call_site(File, Line, Col, Callee, OwnerLine, OwnerCol)` | `str, int, int, str, int, int` | `primitive` | All 6 `code` extractors | None | On demand only. Join `def` or `fn_meta` on `(File, OwnerLine, OwnerCol)`. The callee is a syntactic name, not a resolved target. Rust normalizes inline `super::` paths relative to the file. Anonymous callbacks have no owner except direct non-async iterator callbacks recognized by the Rust and TS/JS extractors. |
@@ -104,7 +125,7 @@ can make the group reachable.
 | `source_entry(File, Body, Point)` | `str, int, int` | `primitive` | All 6 `code` extractors | None | Entry point of a nonempty body |
 | `source_successor(File, Body, From, To)` | `str, int, int, int` | `primitive` | All 6 `code` extractors | None | Possible next point within a body |
 | `import(File, Spec)` | `str, str` | `primitive` | All 6 `code` extractors | None | Module, crate, `#include`, `using`, or package import path |
-| `import_type(File, Spec)` | `str, str` | `primitive` | `ts-oxc`, `rust-syn` | None | Non-runtime import path (TypeScript `import type`/`export type` or inline Rust `#[cfg(test)]` imports); included in `import_resolved` but excluded from runtime `import_cycle` |
+| `import_type(File, Spec)` | `str, str` | `primitive` | `ts-oxc`, `rust-syn` | `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` | Non-runtime import path (TypeScript `import type`/`export type` or inline Rust `#[cfg(test)]` imports); included in `import_resolved` but excluded from runtime `import_cycle` |
 | `import_symbol(File, Spec, Symbol)` | `str, str, str` | `primitive` | All 6 `code` extractors | None | Imported symbol name (`*` for namespace, glob, or header imports) |
 | `export(File, Line, Col, Name, Kind)` | `str, int, int, str, str` | `primitive` | All 6 `code` extractors | None | Publicly exported symbol (`fn`, `type`, `const`, `default`, or `reexport`) |
 | `fn_meta(File, Line, Col, Name, IsAsync, IsExported, ParamCount, BodyLines)` | `str, int, int, str, bool, bool, int, int` | `primitive` | All 6 `code` extractors | None | Function metadata: async flag, export visibility, parameter count, and body line span |
@@ -125,18 +146,31 @@ Scans skip this relation unless a law requests it. If every use joins a supporte
 
 `InTest` uses the same rules as `call`. It describes where the code appears, not whether a test runs it. All six extractors recognize test file paths. Rust also recognizes test attributes, test-only `cfg` guards, and `tests` modules. C and C++ recognize test function names and GoogleTest definitions. C# and Scala recognize test annotations. Scala also marks arguments of recognized test registrations. TypeScript and JavaScript use file paths only.
 
+### Call arguments
+
+`call_arg` describes syntax, not a computed value. The index starts at zero and excludes the receiver. Rust method sites use the method name position. Only Rust and TypeScript/JavaScript emit this relation.
+
+| Kind | `ArgText` |
+|---|---|
+| `string` | Decoded string literal, including a borrowed Rust string literal or a template without substitutions. A Rust character is not a string. |
+| `int` | Integer spelling with at most one unary minus. Keep the radix and digit separators, but omit Rust type suffixes. `0xFEu8` and `0xFE` both give `0xFE`. |
+| `bool` | `true` or `false` |
+| `ident` | A single name as written. Do not expand import aliases. |
+| `path` | A qualified name or static chain of named members rooted at a name. Keep Rust `::` and use `.` for members. `obj["key"]` gives `obj.key`. |
+| `expr` | Other syntax, including `1.0`, `1e2`, `get().key`, dynamic indexing and spreads. The text is a source preview, not an identity. It uses up to 256 UTF-8 bytes with whitespace collapsed. |
+
 ## Cross-Language Text and Hook Relations
 
 | Relation | Domain | Columns | Kind | Supported By | Description |
 |---|---|---|---|---|---|
 | `text_line(File, Line, Kind, Text)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Neutral `heading` or `prose` line outside code fences with inline code stripped |
-| `md_frontmatter(File, Line, Key, Value)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Parsed YAML frontmatter key/value pair from a Markdown document (one row per list item) |
-| `md_frontmatter_error(File, Line, Error)` | `text` | `str, int, str` | `primitive` | `text-markdown` | YAML frontmatter syntax error or unclosed delimiter in a Markdown document |
-| `md_link(File, Line, Label, Target, ResolvedPath)` | `text` | `str, int, str, str, str` | `primitive` | `text-markdown` | Local Markdown link or `@path` include with normalized repo-relative target path |
-| `md_code_span(File, Line, Text)` | `text` | `str, int, str` | `primitive` | `text-markdown` | Inline backtick code span extracted from Markdown prose |
-| `md_fence(File, Line, Indent, Lang, Content)` | `text` | `str, int, int, str, str` | `primitive` | `text-markdown` | Fenced code block with leading space count, info language tag, and raw content |
-| `md_section(File, Line, Heading)` | `text` | `str, int, str` | `primitive` | `text-markdown` | Active ATX heading context for a non-empty Markdown body line |
-| `md_paragraph(File, Line, Hash, Text)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Normalized contiguous prose paragraph with a deterministic content hash |
+| `text_frontmatter(File, Line, Key, Value)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Parsed YAML frontmatter key/value pair from a Markdown document (one row per list item) |
+| `text_frontmatter_error(File, Line, Error)` | `text` | `str, int, str` | `primitive` | `text-markdown` | YAML frontmatter syntax error or unclosed delimiter in a Markdown document |
+| `text_link(File, Line, Label, Target, ResolvedPath)` | `text` | `str, int, str, str, str` | `primitive` | `text-markdown` | Local Markdown link or `@path` include with normalized repo-relative target path |
+| `text_code_span(File, Line, Text)` | `text` | `str, int, str` | `primitive` | `text-markdown` | Inline backtick code span extracted from Markdown prose |
+| `text_fence(File, Line, Indent, Lang, Content)` | `text` | `str, int, int, str, str` | `primitive` | `text-markdown` | Fenced code block with leading space count, info language tag, and raw content |
+| `text_section(File, Line, Heading)` | `text` | `str, int, str` | `primitive` | `text-markdown` | Active ATX heading context for a non-empty Markdown body line |
+| `text_paragraph(File, Line, Hash, Text)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Normalized contiguous prose paragraph with a deterministic content hash |
 | `hook_event(EventName, ToolName)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Copilot CLI hook event name and target tool |
 | `hook_command(ToolName, Command)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Shell or process command string inside a hook payload |
 | `hook_path(ToolName, Path)` | `hook` | `str, str` | `primitive` | `hook-copilot` | Normalized file path targeted by a hook payload |
@@ -165,34 +199,40 @@ All three structured-data extractors (`json-manifest`, `yaml-manifest`, `toml-ma
 
 ## Language-Specific Relations
 
-Language-specific extractors emit prefixed relations when a law needs syntax or format structure that does not generalize across languages:
+These relations currently have one producer language or format:
 
 | Relation | Domain | Language | Columns | Description |
 |---|---|---|---|---|
-| `json_value(File, KeyPath, Value)` | `data` | `json` | `str, str, str` | Flattened recursive key path (`a.b`, `items[].field`) and primitive value from any JSON file |
-| `json_parse_error(File, Error)` | `data` | `json` | `str, str` | JSON syntax error reported when a `.json` file fails to parse |
-| `yaml_value(File, KeyPath, Value)` | `data` | `yaml` | `str, str, str` | Flattened recursive key path (`jobs.ci.steps[].run`, `doc[1].spec.containers[].image`) and primitive value from any YAML file |
-| `yaml_parse_error(File, Error)` | `data` | `yaml` | `str, str` | YAML syntax error reported when a `.yml` or `.yaml` file fails to parse |
-| `yaml_anchor(File, Line, NodePath, Name)` | `data` | `yaml` | `str, int, str, str` | YAML anchor declaration (`&name`) with 1-based line and indexed node path |
-| `toml_value(File, KeyPath, Value)` | `data` | `toml` | `str, str, str` | Flattened recursive key path (`package.edition`, `dependencies.serde.version`) and primitive value from any TOML file |
-| `toml_parse_error(File, Error)` | `data` | `toml` | `str, str` | TOML syntax error reported when a `.toml` file fails to parse |
-| `rust_unsafe(File, Line, Col, Kind)` | `code` | `rust` | `str, int, int, str` | Rust `unsafe` block, function, trait, or impl item |
-| `rust_glob_export(File, Line, Col, Path)` | `code` | `rust` | `str, int, int, str` | Rust `pub use ...::*` glob re-export |
-| `rust_unit_return(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust function with an explicit unit (`-> ()`) return type |
-| `rust_macro_call(File, Line, Col, Macro, InTest)` | `code` | `rust` | `str, int, int, str, bool` | Rust macro invocation (`println!`, `todo!`, etc.) |
-| `rust_struct_def(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust `struct` item definition |
-| `rust_const(File, Line, Col, Name, Type, InTest)` | `code` | `rust` | `str, int, int, str, str, bool` | Rust `const` or `static` declaration with normalized type string |
-| `rust_def(File, Line, Col, Name, Kind, Visibility, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Rust item definition (`fn`, `method`, `struct`, `enum`, `trait`, `type`, `const`, `static`) with visibility and test-context flag |
-| `rust_mod(File, Line, Col, Name, IsInline, InTest)` | `code` | `rust` | `str, int, int, str, bool, bool` | Rust `mod` item declaration (inline or external file) with test-context flag |
-| `rust_mod_stem(File, Line, Col, Stem)` | `code` | `rust` | `str, int, int, str` | External module name with its enclosing inline module directories, before its own `#[path]` override |
-| `rust_attr_owner(File, AttrLine, AttrCol, OwnerLine, OwnerCol)` | `code` | `rust` | `str, int, int, int, int` | Links a Rust `attr` site to the item that owns it. Crate attributes have no item owner. |
-| `rust_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `rust` | `str, int, int, str, int, str, str, bool` | Positional argument to a Rust function or method call with resolved callee, 0-based index, kind, and unquoted literal text |
-| `rust_method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
-| `rust_path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `code` | `rust` | `str, int, int, str, str, bool, str` | Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard |
-| `ts_jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | Quoted JSX values, braced string literals, and templates without substitutions retain their string value. Other expressions use `<expr>`. Spreads do not produce attribute rows. |
-| `ts_global_access(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Direct member of `window` or `globalThis`, including literal identifier keys in brackets |
-| `ts_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `code` | `ts` | `str, int, int, str, int, str, str, bool` | Single-pass syntactic argument passed to a TypeScript/JavaScript function or method call (`string`, `int`, `bool`, `ident`, `path`, `expr`) |
+| `anchor_decl(File, Line, NodePath, Name)` | `data` | `yaml` | `str, int, str, str` | YAML anchor declaration (`&name`) with 1-based line and indexed node path |
+| `unsafe_site(File, Line, Col, Kind)` | `code` | `rust` | `str, int, int, str` | Rust `unsafe` block, function, trait, or impl item |
+| `glob_export(File, Line, Col, Path)` | `code` | `rust` | `str, int, int, str` | Rust `pub use ...::*` glob re-export |
+| `unit_return(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust function with an explicit unit (`-> ()`) return type |
+| `macro_call(File, Line, Col, Macro, InTest)` | `code` | `rust` | `str, int, int, str, bool` | Rust macro invocation (`println!`, `todo!`, etc.) |
+| `struct_def(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust `struct` item definition |
+| `const_def(File, Line, Col, Name, Type, InTest)` | `code` | `rust` | `str, int, int, str, str, bool` | Rust `const` or `static` declaration with normalized type string |
+| `symbol_decl(File, Line, Col, Name, Kind, Visibility, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Rust item definition (`fn`, `method`, `struct`, `enum`, `trait`, `type`, `const`, `static`) with visibility and test-context flag |
+| `module_decl(File, Line, Col, Name, IsInline, InTest)` | `code` | `rust` | `str, int, int, str, bool, bool` | Rust `mod` item declaration (inline or external file) with test-context flag |
+| `module_stem(File, Line, Col, Stem)` | `code` | `rust` | `str, int, int, str` | External module name with its enclosing inline module directories, before its own `#[path]` override |
+| `attr_owner(File, AttrLine, AttrCol, OwnerLine, OwnerCol)` | `code` | `rust` | `str, int, int, int, int` | Links a Rust `attr` site to the item that owns it. Crate attributes have no item owner. |
+| `method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
+| `method_chain_link(File, Line, Col, ReceiverLine, ReceiverCol)` | `code` | `rust` | `str, int, int, int, int` | Links a method to the [preceding method](#rust-method-receivers) in the same receiver chain |
+| `path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `code` | `rust` | `str, int, int, str, str, bool, str` | Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard |
+| `jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | Quoted JSX values, braced string literals, and templates without substitutions retain their string value. Other expressions use `<expr>`. Spreads do not produce attribute rows. |
+| `global_object_member(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Direct member of `window` or `globalThis`, including literal identifier keys in brackets |
 | `process_spawn(File, Line, Col, Module, Api)` | `code` | `ts` | `str, int, int, str, str` | Statically resolved Node child_process call fact for `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync`, or `fork` |
+
+## Rust method receivers
+
+For `opts.write(true).read(true).open(path)`, the links go from `open` to `read` and from `read` to `write`. Both sites use the method name position from `call_arg` and `method_chain`, not the start of the expression from `method_call`. Join by file, line and column even when both calls are on one line.
+
+```datalog
+write_then_open(File, Line, Col, Path) :-
+    call_arg(File, Line, Col, "open", 0, "string", Path, false),
+    method_chain_link(File, Line, Col, PrevLine, PrevCol),
+    call_arg(File, PrevLine, PrevCol, "write", 0, "bool", "true", false).
+```
+
+This matches an immediate `.write(true).open("config.json")`. Follow another link for each intervening method. The extractor skips parentheses, groups, references, `?` and `.await`. It does not follow variables, fields or calls inside arguments. The links describe syntax, not receiver types or final option values. Only laws that request the relation need these rows.
 
 ## Rust attribute ownership
 
@@ -201,13 +241,13 @@ Join both coordinates on each side. For example, this finds only paths on extern
 ```datalog
 test_module_path(File, Line, Col, Path) :-
     attr(File, Line, Col, "path", Path),
-    rust_attr_owner(File, Line, Col, ModLine, ModCol),
-    rust_mod(File, ModLine, ModCol, _, false, true).
+    attr_owner(File, Line, Col, ModLine, ModCol),
+    module_decl(File, ModLine, ModCol, _, false, true).
 ```
 
 The owner position matches the existing declaration fact. For modules it starts at the first outer attribute if present. For functions it starts at the signature. An inner attribute belongs to its enclosing item, not the next declaration. The relation covers item attributes emitted by `attr`, without expanding macros or `cfg_attr`. Laws that do not request it incur no ownership rows.
 
-`rust_mod_stem` uses the same declaration position as `rust_mod`. In `mod outer { #[path = "real.rs"] mod inner; }`, the stem is `outer/inner`. Resolve `real.rs` against that stem to get `outer/real.rs`. An enclosing inline module's `#[path]` replaces its directory name. Raw identifiers omit `r#` in the stem. The stem does not include the containing file's directory or infer a crate root. See `rust/mod-file-must-exist` in `examples/rust-guards.dl` for the `lib.rs` case.
+`module_stem` uses the same declaration position as `module_decl`. In `mod outer { #[path = "real.rs"] mod inner; }`, the stem is `outer/inner`. Resolve `real.rs` against that stem to get `outer/real.rs`. An enclosing inline module's `#[path]` replaces its directory name. Raw identifiers omit `r#` in the stem. The stem does not include the containing file's directory or infer a crate root. See `rust/mod-file-must-exist` in `examples/rust-guards.dl` for the `lib.rs` case.
 
 ## JavaScript and TypeScript member names
 

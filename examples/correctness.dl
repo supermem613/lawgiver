@@ -36,7 +36,7 @@ violation(File, Line, Col, Name) :-
 @lang rust
 
 violation(File, Line, Col, Name) :-
-    rust_unit_return(File, Line, Col, Name).
+    unit_return(File, Line, Col, Name).
 
 @law correctness/no-bare-json-parse
 @severity warning
@@ -57,7 +57,7 @@ violation(File, Line, Col, Callee) :-
 @lang rust
 
 violation(File, Line, Col, Macro) :-
-    rust_macro_call(File, Line, Col, Macro, false),
+    macro_call(File, Line, Col, Macro, false),
     matches(Macro, "^(println|print|eprintln|eprint|dbg)$"),
     !ends_with(File, "main.rs"),
     !contains(File, "envelope.rs").

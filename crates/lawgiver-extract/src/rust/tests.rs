@@ -36,11 +36,11 @@ fn skipped_test() {
     let has_rel = |rel: &str| facts.iter().any(|f| f.relation == rel);
     assert!(has_rel(REL_SUPPRESSION));
     assert!(has_rel(REL_IGNORED_TEST));
-    assert!(has_rel(REL_RUST_UNSAFE));
-    assert!(has_rel(REL_RUST_UNIT_RETURN));
-    assert!(has_rel(REL_RUST_MACRO_CALL));
+    assert!(has_rel(REL_UNSAFE_SITE));
+    assert!(has_rel(REL_UNIT_RETURN));
+    assert!(has_rel(REL_MACRO_CALL));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_CONST
+        f.relation == REL_CONST_DEF
             && matches!(
                 (f.args.get(3), f.args.get(4), f.args.get(5)),
                 (
@@ -55,7 +55,7 @@ fn skipped_test() {
             && matches!(f.args.get(3), Some(RawValue::Str(s)) if s == "std::process::Command::new")
     }));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_DEF
+        f.relation == REL_SYMBOL_DECL
             && matches!(
                 (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
                 (
@@ -67,14 +67,14 @@ fn skipped_test() {
             )
     }));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_DEF
+        f.relation == REL_SYMBOL_DECL
             && matches!(
                 (f.args.get(3), f.args.get(6)),
                 (Some(RawValue::Str(name)), Some(RawValue::Bool(true))) if name == "skipped_test"
             )
     }));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_CALL_ARG
+        f.relation == REL_CALL_ARG
             && matches!(
                 (
                     f.args.get(3),
@@ -98,7 +98,50 @@ fn skipped_test() {
 }
 
 #[test]
-fn rust_attr_owner_links_only_the_attached_item() {
+fn method_chain_links_only_adjacent_method_sites() {
+    let ext = RustExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: "async fn run() {
+a.write(true).open(x); b.read(true).open(y);
+(&q.step(inner.one().two())?.await)
+    .next().finish();
+factory(a.write(true)).open(x);
+a.write(true).field.open(x);
+}",
+        content_hash: "h",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let links: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == "method_chain_link")
+        .collect();
+    let expected = [
+        (2, 15, 2, 3),
+        (2, 37, 2, 26),
+        (4, 13, 4, 6),
+        (4, 6, 3, 5),
+        (3, 22, 3, 16),
+    ]
+    .map(|(line, col, receiver_line, receiver_col)| {
+        RawFact::new(
+            "method_chain_link",
+            vec![
+                RawValue::str(input.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::int(receiver_line),
+                RawValue::int(receiver_col),
+            ],
+        )
+    });
+    assert_eq!(links, expected.iter().collect::<Vec<_>>());
+    assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
+fn attr_owner_links_only_the_attached_item() {
     let ext = RustExtractor::new();
     let input = ExtractInput {
         rel_path: "src/lib.rs",
@@ -118,7 +161,7 @@ mod nested {
     let facts = ext.extract_all(&input).unwrap();
     let owners: Vec<_> = facts
         .iter()
-        .filter(|f| f.relation == "rust_attr_owner")
+        .filter(|f| f.relation == "attr_owner")
         .collect();
     let expected = [
         (2, 1, 2, 1),
@@ -129,7 +172,7 @@ mod nested {
     ]
     .map(|(line, col, owner_line, owner_col)| {
         RawFact::new(
-            "rust_attr_owner",
+            "attr_owner",
             vec![
                 RawValue::str(input.rel_path),
                 RawValue::int(line),
@@ -144,7 +187,7 @@ mod nested {
 }
 
 #[test]
-fn rust_mod_stem_tracks_only_enclosing_inline_modules() {
+fn module_stem_tracks_only_enclosing_inline_modules() {
     let ext = RustExtractor::new();
     let input = ExtractInput {
         rel_path: "src/lib.rs",
@@ -161,7 +204,7 @@ mod sibling;"#,
     let facts = ext.extract_all(&input).unwrap();
     let stems: Vec<_> = facts
         .iter()
-        .filter(|f| f.relation == "rust_mod_stem")
+        .filter(|f| f.relation == "module_stem")
         .collect();
     let expected = [
         (3, 9, "outer/alternate/type"),
@@ -170,7 +213,7 @@ mod sibling;"#,
     ]
     .map(|(line, col, stem)| {
         RawFact::new(
-            "rust_mod_stem",
+            "module_stem",
             vec![
                 RawValue::str(input.rel_path),
                 RawValue::int(line),
@@ -215,7 +258,7 @@ mod tests {
         .expect("extract");
 
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_MOD
+        f.relation == REL_MODULE_DECL
             && matches!(
                 (f.args.get(3), f.args.get(4), f.args.get(5)),
                 (
@@ -226,7 +269,7 @@ mod tests {
             )
     }));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_MOD
+        f.relation == REL_MODULE_DECL
             && matches!(
                 (f.args.get(3), f.args.get(4), f.args.get(5)),
                 (
@@ -237,7 +280,7 @@ mod tests {
             )
     }));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_DEF
+        f.relation == REL_SYMBOL_DECL
             && matches!(
                 (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
                 (
@@ -249,7 +292,7 @@ mod tests {
             )
     }));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_DEF
+        f.relation == REL_SYMBOL_DECL
             && matches!(
                 (f.args.get(3), f.args.get(4), f.args.get(6)),
                 (
@@ -260,7 +303,7 @@ mod tests {
             )
     }));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_METHOD_CHAIN
+        f.relation == REL_METHOD_CHAIN
             && matches!(
                 (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
                 (
@@ -274,7 +317,7 @@ mod tests {
             )
     }));
     assert!(facts.iter().any(|f| {
-        f.relation == REL_RUST_CALL_ARG
+        f.relation == REL_CALL_ARG
             && matches!(
                 (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
                 (
@@ -331,7 +374,7 @@ fn work() {
     let ext = RustExtractor::new();
     let facts = ext.extract_all(&input).expect("extract");
     assert_eq!(
-        contexts(&facts, REL_RUST_MACRO_CALL),
+        contexts(&facts, REL_MACRO_CALL),
         [
             ("in_trait", true),
             ("from_const", true),
@@ -346,7 +389,7 @@ fn work() {
         ]
     );
     assert_eq!(
-        contexts(&facts, REL_RUST_DEF),
+        contexts(&facts, REL_SYMBOL_DECL),
         [
             ("Helper", true),
             ("Shared", false),
@@ -422,7 +465,7 @@ fn read(#[cfg(test)] value: [u8; param!()], other: [u8; always!()]) {}
         })
         .expect("extract");
     assert_eq!(
-        contexts(&facts, REL_RUST_MACRO_CALL),
+        contexts(&facts, REL_MACRO_CALL),
         [
             ("outer", true),
             ("inner", true),
@@ -449,7 +492,7 @@ fn cfg_on_an_argument_does_not_exempt_the_call_or_other_arguments() {
     let actual: Vec<_> = facts
         .iter()
         .filter_map(|f| match f.relation.as_str() {
-            REL_RUST_CALL_ARG => Some((&f.args[6], &f.args[7])),
+            REL_CALL_ARG => Some((&f.args[6], &f.args[7])),
             REL_CALL => Some((&f.args[3], &f.args[4])),
             _ => None,
         })
@@ -486,7 +529,7 @@ mod tests { fn named() {} }
         })
         .expect("extract");
     assert_eq!(
-        contexts(&facts, REL_RUST_DEF),
+        contexts(&facts, REL_SYMBOL_DECL),
         [
             ("impossible", false),
             ("unix_test", true),
@@ -543,7 +586,7 @@ fn any_os_misuse() {
 
     let has_path_ref = |path: &str, ctx: &str, borrowed: bool, cfg: &str| {
         facts.iter().any(|f| {
-            f.relation == REL_RUST_PATH_REF
+            f.relation == REL_PATH_REF
                 && matches!(
                     (f.args.get(3), f.args.get(4), f.args.get(5), f.args.get(6)),
                     (
@@ -722,7 +765,7 @@ fn probe(x: u32) -> u32 {
 
     let refs: Vec<(String, String)> = facts
         .iter()
-        .filter(|f| f.relation == REL_RUST_PATH_REF)
+        .filter(|f| f.relation == REL_PATH_REF)
         .filter_map(|f| match (f.args.get(3), f.args.get(6)) {
             (Some(RawValue::Str(path)), Some(RawValue::Str(cfg))) => {
                 Some((path.clone(), cfg.clone()))
@@ -762,7 +805,7 @@ fn cross_platform() -> Option<Command> {
 
     let type_refs: Vec<String> = facts
         .iter()
-        .filter(|f| f.relation == REL_RUST_PATH_REF)
+        .filter(|f| f.relation == REL_PATH_REF)
         .filter_map(|f| match (f.args.get(3), f.args.get(4)) {
             (Some(RawValue::Str(path)), Some(RawValue::Str(ctx))) if ctx == "type" => {
                 Some(path.clone())
@@ -929,10 +972,10 @@ fn item_and_loop_facts_start_where_syn_spans_start() {
         .iter()
         .filter(|f| {
             [
-                REL_RUST_DEF,
-                REL_RUST_MOD,
-                REL_RUST_CONST,
-                REL_RUST_UNSAFE,
+                REL_SYMBOL_DECL,
+                REL_MODULE_DECL,
+                REL_CONST_DEF,
+                REL_UNSAFE_SITE,
                 REL_LOOP_STMT,
                 REL_EXPORT,
             ]

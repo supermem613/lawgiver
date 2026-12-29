@@ -54,3 +54,40 @@ use lawgiver_core::facts::RawFact;
 pub fn parse() {}
 """
 expect = "pass"
+
+[[case]]
+name = "reports producer prefixes on structural facts"
+law = "lawgiver/neutral-fact-names"
+file = "crates/lawgiver-core/src/facts.rs"
+code = '''
+pub const REL_MEMBER: &str = "rust_member";
+pub const REL_FLAG: &str =
+    "ts_call_arg";
+pub const REL_KEYS: &[&str] = &["cpp_member"];
+pub const REL_BLOCK: &str = r"csharp_block";
+'''
+expect_lines = [1, 3, 4, 5]
+
+[[case]]
+name = "allows syntax and format concepts, partial words, metadata and descriptions"
+law = "lawgiver/neutral-fact-names"
+file = "crates/lawgiver-core/src/facts.rs"
+code = '''
+pub const NAMES: &[&str] = &[
+    "call_arg", "attr_owner", "text_link", "hook_event", "anchor_decl",
+    "method_chain_link", "data_parse_error", "global_object_member", "process_spawn",
+    "jsx_attr", "json_pointer", "embedded_js_expr", "extern_c", "header_h",
+    "source_successor", "trust_boundary", "test_results", "cmd_path", "class_member",
+    "rust", "ts", "yaml", "rust-syn", ".json", "A rust_item is a declaration.",
+];
+#[cfg(test)]
+mod tests { const SAMPLE: &str = "rust_fixture"; }
+'''
+expect = "pass"
+
+[[case]]
+name = "language identifiers outside the fact catalog are not relation names"
+law = "lawgiver/neutral-fact-names"
+file = "crates/lawgiver-extract/src/rust.rs"
+code = 'const KEY: &str = "rust_member";'
+expect = "pass"

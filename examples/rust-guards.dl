@@ -7,7 +7,7 @@
 @lang rust
 
 violation(File, Line, Col, Name) :-
-    rust_def(File, Line, Col, Name, _, _, false),
+    symbol_decl(File, Line, Col, Name, _, _, false),
     Name == "canonical_commit",
     !matches(File, "(^|/)src/submit\\.rs$").
 
@@ -18,7 +18,7 @@ violation(File, Line, Col, Name) :-
 @lang rust
 
 violation(File, Line, Col, Callee) :-
-    rust_call_arg(File, Line, Col, Callee, 0, "string", "git", false),
+    call_arg(File, Line, Col, Callee, 0, "string", "git", false),
     matches(Callee, "(^|::)Command::new$"),
     !matches(File, "(^|/)src/git\\.rs$").
 
@@ -29,9 +29,9 @@ violation(File, Line, Col, Callee) :-
 @lang rust
 
 violation(File, Line, Col, FullChain) :-
-    rust_method_chain(File, Line, Col, Root, "arg", FullChain, false),
+    method_chain(File, Line, Col, Root, "arg", FullChain, false),
     matches(Root, "(^|::)Command::new$"),
-    rust_call_arg(File, Line, Col, "arg", 0, "string", "--no-verify", false).
+    call_arg(File, Line, Col, "arg", 0, "string", "--no-verify", false).
 
 @law rust/mod-file-must-exist
 @severity error
@@ -41,17 +41,17 @@ violation(File, Line, Col, FullChain) :-
 
 mod_path(File, Line, Col, Rel) :-
     attr(File, AttrLine, AttrCol, "path", Rel),
-    rust_attr_owner(File, AttrLine, AttrCol, Line, Col).
+    attr_owner(File, AttrLine, AttrCol, Line, Col).
 
 mod_file_exists(File, Line, Col) :-
     mod_path(File, Line, Col, Rel),
-    rust_mod_stem(File, Line, Col, Stem),
+    module_stem(File, Line, Col, Stem),
     resolve_path(Stem, Rel, Scoped),
     resolve_path(File, Scoped, Path),
     repo_file(Path).
 
 default_mod(File, Line, Col, Stem) :-
-    rust_mod_stem(File, Line, Col, Stem),
+    module_stem(File, Line, Col, Stem),
     !mod_path(File, Line, Col, _).
 
 mod_file_exists(File, Line, Col) :-
@@ -68,7 +68,7 @@ mod_file_exists(File, Line, Col) :-
 
 violation(File, Line, Col, Name) :-
     matches(File, "(^|/)lib\\.rs$"),
-    rust_mod(File, Line, Col, Name, false, false),
+    module_decl(File, Line, Col, Name, false, false),
     !mod_file_exists(File, Line, Col).
 
 @law rust/no-hardcoded-bypass-in-macros
@@ -89,7 +89,7 @@ violation(File, Line, Col, Val) :-
 @lang rust
 
 violation(File, Line, Col, Path) :-
-    rust_path_ref(File, Line, Col, Path, _, _, Cfg),
+    path_ref(File, Line, Col, Path, _, _, Cfg),
     matches(Path, "^(windows_sys|std::os::windows)(::|$)"),
     !matches(Cfg, "(^|,)(windows|target_os=windows|target_family=windows)(,|$)").
 
@@ -100,7 +100,7 @@ violation(File, Line, Col, Path) :-
 @lang rust
 
 violation(File, Line, Col, Path) :-
-    rust_path_ref(File, Line, Col, Path, "fn_param", false, _),
+    path_ref(File, Line, Col, Path, "fn_param", false, _),
     Path == "serde_json::Value".
 
 @law rust/no-module-cycles

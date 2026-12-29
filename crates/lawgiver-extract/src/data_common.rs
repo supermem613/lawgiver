@@ -1,7 +1,7 @@
 use lawgiver_core::extractor::FactSink;
 use lawgiver_core::facts::{
-    RawValue, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD, REL_DATA_PARSE_ERROR,
-    REL_DATA_SCALAR, REL_DATA_VALUE, REL_YAML_ANCHOR,
+    RawValue, REL_ANCHOR_DECL, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
+    REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE,
 };
 
 /// Precomputed byte offsets of line starts for O(log N) byte-offset-to-1-based-line conversion.
@@ -64,7 +64,6 @@ impl DataKind {
 
 pub(crate) fn emit_data_parse_error(
     rel_path: &str,
-    format_error_rel: &'static str,
     line: i64,
     error: &str,
     facts: &mut FactSink<'_>,
@@ -76,17 +75,9 @@ pub(crate) fn emit_data_parse_error(
             RawValue::str(error),
         ]
     });
-    facts.push(format_error_rel, || {
-        vec![RawValue::str(rel_path), RawValue::str(error)]
-    });
 }
 
-pub(crate) fn emit_data_documents(
-    rel_path: &str,
-    format_value_rel: Option<&'static str>,
-    docs: &[SpannedNode],
-    facts: &mut FactSink<'_>,
-) {
+pub(crate) fn emit_data_documents(rel_path: &str, docs: &[SpannedNode], facts: &mut FactSink<'_>) {
     for (doc_idx, doc) in docs.iter().enumerate() {
         let (root_node_path, wildcard_prefix) = if doc_idx == 0 {
             ("$".to_owned(), String::new())
@@ -105,14 +96,7 @@ pub(crate) fn emit_data_documents(
             ]
         });
 
-        emit_node(
-            rel_path,
-            format_value_rel,
-            &root_node_path,
-            &wildcard_prefix,
-            doc,
-            facts,
-        );
+        emit_node(rel_path, &root_node_path, &wildcard_prefix, doc, facts);
     }
 }
 
@@ -140,14 +124,13 @@ fn format_child_node_path(parent: &str, key: &str) -> String {
 
 fn emit_node(
     rel_path: &str,
-    format_value_rel: Option<&'static str>,
     node_path: &str,
     wildcard_path: &str,
     node: &SpannedNode,
     facts: &mut FactSink<'_>,
 ) {
     if let Some(anchor) = &node.anchor {
-        facts.push(REL_YAML_ANCHOR, || {
+        facts.push(REL_ANCHOR_DECL, || {
             vec![
                 RawValue::str(rel_path),
                 RawValue::int(node.line.max(1)),
@@ -178,14 +161,7 @@ fn emit_node(
                     ]
                 });
 
-                emit_node(
-                    rel_path,
-                    format_value_rel,
-                    &child_node_path,
-                    &child_wildcard,
-                    child,
-                    facts,
-                );
+                emit_node(rel_path, &child_node_path, &child_wildcard, child, facts);
             }
         }
         DataKind::Array(items) => {
@@ -203,21 +179,13 @@ fn emit_node(
                     ]
                 });
 
-                emit_node(
-                    rel_path,
-                    format_value_rel,
-                    &item_node_path,
-                    &item_wildcard,
-                    item,
-                    facts,
-                );
+                emit_node(rel_path, &item_node_path, &item_wildcard, item, facts);
             }
         }
         DataKind::Str(s) => {
             emit_scalar_leaf(
                 ScalarLeaf {
                     rel_path,
-                    format_value_rel,
                     line: node.line,
                     node_path,
                     wildcard_path,
@@ -232,7 +200,6 @@ fn emit_node(
             emit_scalar_leaf(
                 ScalarLeaf {
                     rel_path,
-                    format_value_rel,
                     line: node.line,
                     node_path,
                     wildcard_path,
@@ -247,7 +214,6 @@ fn emit_node(
             emit_scalar_leaf(
                 ScalarLeaf {
                     rel_path,
-                    format_value_rel,
                     line: node.line,
                     node_path,
                     wildcard_path,
@@ -263,7 +229,6 @@ fn emit_node(
             emit_scalar_leaf(
                 ScalarLeaf {
                     rel_path,
-                    format_value_rel,
                     line: node.line,
                     node_path,
                     wildcard_path,
@@ -275,12 +240,10 @@ fn emit_node(
             );
         }
         DataKind::Null => {
-            // Preserve backward compatibility for `<format>_value` and `data_value`
-            // (which skip null leaves), while exposing null explicitly via `data_scalar`.
+            // Only the typed scalar distinguishes null from the string "null".
             emit_scalar_leaf(
                 ScalarLeaf {
                     rel_path,
-                    format_value_rel,
                     line: node.line,
                     node_path,
                     wildcard_path,
@@ -295,7 +258,6 @@ fn emit_node(
             emit_scalar_leaf(
                 ScalarLeaf {
                     rel_path,
-                    format_value_rel,
                     line: node.line,
                     node_path,
                     wildcard_path,
@@ -311,7 +273,6 @@ fn emit_node(
 
 struct ScalarLeaf<'a> {
     rel_path: &'a str,
-    format_value_rel: Option<&'static str>,
     line: i64,
     node_path: &'a str,
     wildcard_path: &'a str,
@@ -338,14 +299,5 @@ fn emit_scalar_leaf(leaf: ScalarLeaf<'_>, facts: &mut FactSink<'_>) {
                 RawValue::str(leaf.value),
             ]
         });
-        if let Some(format_rel) = leaf.format_value_rel {
-            facts.push(format_rel, || {
-                vec![
-                    RawValue::str(leaf.rel_path),
-                    RawValue::str(leaf.wildcard_path),
-                    RawValue::str(leaf.value),
-                ]
-            });
-        }
     }
 }

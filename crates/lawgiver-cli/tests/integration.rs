@@ -535,7 +535,7 @@ export function App() {
     assert_eq!(fb_diag_json["error"]["code"], "law_load_error");
 
     // Empty golden_paths.json must still fail registry self-registration check,
-    // malformed golden_paths.json must fire `testing/golden-registry-valid-json` via neutral `json_parse_error`,
+    // malformed golden_paths.json must fire `testing/golden-registry-valid-json` via neutral `data_parse_error`,
     // and arch/no-runtime-builtins-in-shared must flag common/*.ts imports.
     let bad_golden_repo = root.path().join("bad-golden");
     fs::create_dir_all(&bad_golden_repo).expect("mkdir bad golden");
@@ -1146,7 +1146,7 @@ fn lawgiver_test_runs_unit_tests_fixtures_and_precision_recall_suites() {
 @message "Do not call println directly."
 @lang rust
 
-violation(F, L, C, M) :- rust_macro_call(F, L, C, M, false), M == "println".
+violation(F, L, C, M) :- macro_call(F, L, C, M, false), M == "println".
 
 @law demo/untested
 @severity warning
@@ -1284,6 +1284,177 @@ violation(F, L, C, T) :- suppression(F, L, C, T).
     let (lcode, lout, _) = run_cli(&["test", &legacy_s]);
     assert_eq!(lcode, 2, "removed @fail directive must fail parse:\n{lout}");
     assert_eq!(parse_json(&lout)["error"]["code"], "law_load_error");
+}
+
+#[test]
+fn standalone_tests_recognize_declared_facts_but_only_run_trusted_extractors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (command, script) = make_external_extractor_cmd(root);
+    let body = fs::read_to_string(&script)
+        .unwrap()
+        .replace("call", "custom_fact");
+    fs::write(script, body).unwrap();
+    fs::write(root.join("lawgiver.toml"), format!(
+        "[extractors.custom]\nlanguage = \"python\"\nextensions = [\"py\"]\nemits = [\"custom_fact\"]\ncommand = {command}\n"
+    )).unwrap();
+    fs::write(root.join("check.dl"), "@law check/custom\n@message \"Custom\"\nviolation(F, L, C, Name) :- custom_fact(F, L, C, Name, _).\n").unwrap();
+    for (trust, count) in [(false, 0), (true, 1)] {
+        fs::write(root.join("check.test.toml"), format!(
+            "law = \"check/custom\"\n[[case]]\nfile = \"script.py\"\ncode = \"eval('1')\"\nexpect_count = {count}\n"
+        )).unwrap();
+        let mut args = vec![
+            "-C",
+            root.to_str().unwrap(),
+            "test",
+            "-U",
+            "check.test.toml",
+        ];
+        if trust {
+            args.push("-X");
+        }
+        let (code, out, _) = run_cli(&args);
+        assert_eq!(
+            (
+                code,
+                parse_json(&out)["data"]["summary"]["casesPassed"].as_u64()
+            ),
+            (0, Some(1)),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn diff_checks_the_current_schema_but_can_compare_pre_migration_laws() {
+    let base = tempfile::tempdir().unwrap();
+    let head = tempfile::tempdir().unwrap();
+    let args = [
+        "-C",
+        head.path().to_str().unwrap(),
+        "diff",
+        "-p",
+        base.path().to_str().unwrap(),
+    ];
+    for root in [base.path(), head.path()] {
+        let laws = root.join(".lawgiver").join("laws");
+        fs::create_dir_all(&laws).unwrap();
+        fs::write(laws.join("check.dl"), "@law check/data\n@message \"Broken data\"\nviolation(F, 1, 1, Msg) :- json_parse_error(F, Msg).\n").unwrap();
+    }
+    let (code, out, _) = run_cli(&args);
+    assert_eq!(
+        (code, parse_json(&out)["error"]["code"].as_str()),
+        (2, Some("head_load_error")),
+        "{out}"
+    );
+    assert!(out.contains("unknown fact `json_parse_error`"), "{out}");
+    fs::write(head.path().join(".lawgiver").join("laws").join("check.dl"),
+        "@law check/data\n@message \"Broken data\"\nviolation(F, L, 1, Msg) :- data_parse_error(F, L, Msg).\n").unwrap();
+    let (code, out, _) = run_cli(&args);
+    assert_eq!(
+        (code, parse_json(&out)["data"]["passed"].as_bool()),
+        (0, Some(true)),
+        "{out}"
+    );
+}
+
+#[test]
+fn diff_uses_the_same_nested_extractor_config_for_git_and_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join(".lawgiver");
+    let laws = config.join("laws");
+    fs::create_dir_all(&laws).unwrap();
+    fs::write(
+        config.join("lawgiver.toml"),
+        r#"[extractors.custom]
+language = "custom"
+extensions = ["custom"]
+emits = ["event"]
+command = ["not-executed"]
+
+[laws."check/event"]
+severity = "warning"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        laws.join("check.dl"),
+        "@law check/event\n@severity error\n@message \"Event\"\nviolation(F, 1, 1, X) :- event(F, X).\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    git(&["init"]);
+    git(&["add", ".lawgiver"]);
+    let tree = git(&["write-tree"]);
+    let (code, out, _) = run_cli(&["-C", root.to_str().unwrap(), "diff", "-r", tree.trim()]);
+    assert_eq!(
+        (code, parse_json(&out)["data"]["unchanged"].as_u64()),
+        (0, Some(1)),
+        "{out}"
+    );
+}
+
+#[test]
+fn stale_fact_references_fail_at_law_load_even_without_matching_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let laws = root.join(".lawgiver").join("laws");
+    fs::create_dir_all(&laws).unwrap();
+    let path = laws.join("check.dl");
+    for (rules, expected) in [
+        (
+            "violation(F, 1, 1, \"bad\") :- missing_fact(F, _).",
+            "unknown fact `missing_fact`",
+        ),
+        (
+            "violation(F, 1, 1, \"bad\") :- file(F, _), !data_parse_error(F, _).",
+            "`data_parse_error` expects 3 arguments, got 2",
+        ),
+        (
+            "violation(F, 1, 1, \"bad\") :- helper(F, _).\nhelper(F) :- file(F, _).",
+            "`helper` expects 1 argument, got 2",
+        ),
+        (
+            "violation(F, 1) :- file(F, _).",
+            "`violation` expects 3 to 5 arguments, got 2",
+        ),
+    ] {
+        fs::write(
+            &path,
+            format!("@law check/schema\n@message \"Check schema\"\n{rules}\n"),
+        )
+        .unwrap();
+        for args in [
+            vec!["enforce", "-U", "-N"],
+            vec!["test", "-U", path.to_str().unwrap()],
+        ] {
+            let mut cmd = vec!["-C", root.to_str().unwrap()];
+            cmd.extend(args);
+            let (code, out, _) = run_cli(&cmd);
+            let error = &parse_json(&out)["error"];
+            assert_eq!(
+                (code, error["code"].as_str()),
+                (2, Some("law_load_error")),
+                "{out}"
+            );
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.contains("check/schema")
+                    && message.contains("check.dl")
+                    && message.contains(expected),
+                "{out}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2000,19 +2171,19 @@ fn baseline_v2_exact_severity() {
 @severity warning
 @message "Exact warning."
 @lang rust
-violation(F, L, C, "exact") :- rust_macro_call(F, L, C, "println", false).
+violation(F, L, C, "exact") :- macro_call(F, L, C, "println", false).
 
 @law demo/promotion
 @severity warning
 @message "Promoted diagnostic."
 @lang rust
-violation(F, L, C, "promotion") :- rust_macro_call(F, L, C, "println", false).
+violation(F, L, C, "promotion") :- macro_call(F, L, C, "println", false).
 
 @law demo/downgrade
 @severity error
 @message "Downgraded diagnostic."
 @lang rust
-violation(F, L, C, "downgrade") :- rust_macro_call(F, L, C, "println", false).
+violation(F, L, C, "downgrade") :- macro_call(F, L, C, "println", false).
 "#,
     )
     .expect("write severity.dl");
@@ -2158,7 +2329,7 @@ fn baseline_ratchets_findings_across_line_shifts_and_github_annotations_emit() {
 @severity error
 @message "Do not call println."
 @lang rust
-violation(F, L, C, "println") :- rust_macro_call(F, L, C, "println", false).
+violation(F, L, C, "println") :- macro_call(F, L, C, "println", false).
 
 @law demo/shadow-note
 @severity shadow
@@ -2765,6 +2936,11 @@ pub fn bad_git() {
 mod tests {
     fn canonical_commit() {}
 }
+
+fn options(flag: bool) {
+    a.write(false).open("read"); b.write(true).open("save");
+    c.write(flag).open("unknown");
+}
 "#,
     )
     .expect("write lib.rs");
@@ -2777,7 +2953,7 @@ mod tests {
 @lang rust
 
 violation(File, Line, Col, Name) :-
-    rust_def(File, Line, Col, Name, _, _, false),
+    symbol_decl(File, Line, Col, Name, _, _, false),
     Name == "canonical_commit",
     !matches(File, "(^|/)src/submit\\.rs$").
 
@@ -2787,9 +2963,19 @@ violation(File, Line, Col, Name) :-
 @lang rust
 
 violation(File, Line, Col, Chain) :-
-    rust_method_chain(File, Line, Col, Root, "arg", Chain, false),
+    method_chain(File, Line, Col, Root, "arg", Chain, false),
     matches(Root, "(^|::)Command::new$"),
-    rust_call_arg(File, Line, Col, "arg", 0, "string", "--no-verify", false).
+    call_arg(File, Line, Col, "arg", 0, "string", "--no-verify", false).
+
+@law test/write-then-open
+@severity error
+@message "Opening a path with writes enabled."
+@lang rust
+
+violation(File, Line, Col, Path) :-
+    call_arg(File, Line, Col, "open", 0, "string", Path, false),
+    method_chain_link(File, Line, Col, PrevLine, PrevCol),
+    call_arg(File, PrevLine, PrevCol, "write", 0, "bool", "true", false).
 
 @law test/mod-exists
 @severity error
@@ -2797,12 +2983,12 @@ violation(File, Line, Col, Chain) :-
 @lang rust
 
 mod_exists(Name) :-
-    rust_mod(_, _, _, Name, false, false),
+    module_decl(_, _, _, Name, false, false),
     concat("src/", Name, ".rs", Path),
     repo_file(Path).
 
 violation(File, Line, Col, Name) :-
-    rust_mod(File, Line, Col, Name, false, false),
+    module_decl(File, Line, Col, Name, false, false),
     !mod_exists(Name).
 "#,
     )
@@ -2812,7 +2998,7 @@ violation(File, Line, Col, Name) :-
     assert_eq!(code, 1, "expected deep Rust AST findings: {err}\n{out}");
     let j = parse_json(&out);
     let findings = j["data"]["findings"].as_array().expect("findings");
-    assert_eq!(findings.len(), 3, "expected 3 findings, got: {findings:?}");
+    assert_eq!(findings.len(), 4, "expected 4 findings, got: {findings:?}");
 
     let by_law: std::collections::BTreeMap<&str, i64> = findings
         .iter()
@@ -2821,6 +3007,11 @@ violation(File, Line, Col, Name) :-
     assert_eq!(by_law.get("test/mod-exists"), Some(&4));
     assert_eq!(by_law.get("test/single-owner"), Some(&6));
     assert_eq!(by_law.get("test/no-git-no-verify"), Some(&11));
+    let open = findings
+        .iter()
+        .find(|f| f["law_id"] == "test/write-then-open")
+        .unwrap();
+    assert_eq!(open["symbol"], "save");
 }
 
 #[test]
@@ -2841,7 +3032,11 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         "shadowLog",
         "cache",
     ] {
-        let expected = if key == "baseline" { 2 } else { 1 };
+        let expected = if matches!(key, "baseline" | "factSchema") {
+            2
+        } else {
+            1
+        };
         assert_eq!(
             av[key], expected,
             "expected artifactVersions.{key} == {expected}"
@@ -4868,7 +5063,7 @@ fn invalid_pattern_is_an_error_even_when_no_fact_reaches_it() {
     // The first law loads no call, and the second reads a relation that this file does not have.
     for body in [
         r#"call(F, L, C, N, _), N == "zzz", matches(N, "[unclosed")"#,
-        r#"ts_jsx_attr(F, L, C, _, N, _), matches(N, "[unclosed")"#,
+        r#"jsx_attr(F, L, C, _, N, _), matches(N, "[unclosed")"#,
     ] {
         fs::write(
             laws.join("bad.dl"),

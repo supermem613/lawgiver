@@ -10,7 +10,7 @@ Lawgiver inspects Rust source files with the built-in `rust-syn` extractor, whic
 | Domain | `code` |
 | `@lang` tag | `rust` |
 | Extensions | `.rs` |
-| Cross-language coverage | 18 of 18 (`missingIn`: none) |
+| Cross-language gaps (`missingIn`) | none |
 | Language-specific relations | [Rust-specific relations](#rust-specific-relations) |
 
 ## Supported Capabilities
@@ -20,7 +20,7 @@ Lawgiver inspects Rust source files with the built-in `rust-syn` extractor, whic
 Every standard code relation is populated for `.rs` files:
 
 - **Definitions and exports**: `def`, `export`, `fn_meta` (async flag, `pub` visibility, parameter count, body line count).
-- **Calls and reachability**: `call`, `method_call`, `call_edge` (intra-procedural edges for transitive reachability and dead-code queries).
+- **Calls and reachability**: `call`, `call_arg`, `method_call`, `call_edge` (intra-procedural edges for transitive reachability and dead-code queries).
 - **Imports and cycles**: `import`, `import_symbol` (`*` for glob imports), `import_cycle`, `scc`.
 - **Loops and async hot paths**: `loop_stmt`, `loop_call`, `await_in_loop` (`.await` inside `for`, `while`, or `loop`).
 - **Attributes, comments, and literals**: `attr` (`#[...]`), `comment`, `string_lit`.
@@ -32,19 +32,19 @@ Every standard code relation is populated for `.rs` files:
 
 | Relation | Columns | Purpose |
 |---|---|---|
-| `rust_unsafe(File, Line, Col, Kind)` | `str, int, int, str` | Flags `unsafe` blocks, functions, traits, or `impl` items |
-| `rust_glob_export(File, Line, Col, Path)` | `str, int, int, str` | Flags `pub use ...::*` wildcard re-exports |
-| `rust_unit_return(File, Line, Col, Name)` | `str, int, int, str` | Flags redundant explicit `-> ()` return annotations |
-| `rust_macro_call(File, Line, Col, Macro, InTest)` | `str, int, int, str, bool` | Flags macro calls such as `println!`, `dbg!`, `todo!`, or `unimplemented!` |
-| `rust_struct_def(File, Line, Col, Name)` | `str, int, int, str` | Enforces single-owner schema or struct definitions |
-| `rust_const(File, Line, Col, Name, Type, InTest)` | `str, int, int, str, str, bool` | Audits constant declarations and type shapes (used in Lawgiver's own `.lawgiver/laws/lawgiver.dl` to keep extractors free of hardcoded policy wordlists) |
-| `rust_def(File, Line, Col, Name, Kind, Visibility, InTest)` | `str, int, int, str, str, str, bool` | Audits item definitions (`fn`, `method`, `struct`, `enum`, `trait`, `type`, `const`, `static`) with visibility (`pub`, `pub(crate)`, `private`) and `InTest` flag |
-| `rust_mod(File, Line, Col, Name, IsInline, InTest)` | `str, int, int, str, bool, bool` | Audits inline and external `mod` declarations (joins with `concat` and `repo_file` to verify module layout) |
-| `rust_mod_stem(File, Line, Col, Stem)` | `str, int, int, str` | Gives the external module name with its enclosing inline module directories |
-| `rust_attr_owner(File, AttrLine, AttrCol, OwnerLine, OwnerCol)` | `str, int, int, int, int` | Joins an attribute to its [owning declaration](../FACT-SCHEMA.md#rust-attribute-ownership) by file, line and column |
-| `rust_call_arg(File, Line, Col, Callee, ArgIndex, ArgKind, ArgText, InTest)` | `str, int, int, str, int, str, str, bool` | Inspects positional call arguments with resolved callees and unquoted string literals (for example blocking `Command::new("git")` outside one owner) |
-| `rust_method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `str, int, int, str, str, str, bool` | Inspects fluent method chains linked to their resolved root call and full chain (for example `std::process::Command::new.arg.output`) |
-| `rust_path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `str, int, int, str, str, bool, str` | Gives the alias-expanded path, use context, borrow state and enclosing `cfg` guards |
+| `unsafe_site(File, Line, Col, Kind)` | `str, int, int, str` | Flags `unsafe` blocks, functions, traits, or `impl` items |
+| `glob_export(File, Line, Col, Path)` | `str, int, int, str` | Flags `pub use ...::*` wildcard re-exports |
+| `unit_return(File, Line, Col, Name)` | `str, int, int, str` | Flags redundant explicit `-> ()` return annotations |
+| `macro_call(File, Line, Col, Macro, InTest)` | `str, int, int, str, bool` | Flags macro calls such as `println!`, `dbg!`, `todo!`, or `unimplemented!` |
+| `struct_def(File, Line, Col, Name)` | `str, int, int, str` | Enforces single-owner schema or struct definitions |
+| `const_def(File, Line, Col, Name, Type, InTest)` | `str, int, int, str, str, bool` | Audits constant declarations and type shapes (used in Lawgiver's own `.lawgiver/laws/lawgiver.dl` to keep extractors free of hardcoded policy wordlists) |
+| `symbol_decl(File, Line, Col, Name, Kind, Visibility, InTest)` | `str, int, int, str, str, str, bool` | Audits item definitions (`fn`, `method`, `struct`, `enum`, `trait`, `type`, `const`, `static`) with visibility (`pub`, `pub(crate)`, `private`) and `InTest` flag |
+| `module_decl(File, Line, Col, Name, IsInline, InTest)` | `str, int, int, str, bool, bool` | Audits inline and external `mod` declarations (joins with `concat` and `repo_file` to verify module layout) |
+| `module_stem(File, Line, Col, Stem)` | `str, int, int, str` | Gives the external module name with its enclosing inline module directories |
+| `attr_owner(File, AttrLine, AttrCol, OwnerLine, OwnerCol)` | `str, int, int, int, int` | Joins an attribute to its [owning declaration](../FACT-SCHEMA.md#rust-attribute-ownership) by file, line and column |
+| `method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `str, int, int, str, str, str, bool` | Inspects fluent method chains linked to their resolved root call and full chain (for example `std::process::Command::new.arg.output`) |
+| `method_chain_link(File, Line, Col, ReceiverLine, ReceiverCol)` | `str, int, int, int, int` | Links [adjacent methods](../FACT-SCHEMA.md#rust-method-receivers) so a law can join their `call_arg` rows by source site |
+| `path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `str, int, int, str, str, bool, str` | Gives the alias-expanded path, use context, borrow state and enclosing `cfg` guards |
 
 `rust-syn` also walks macro token streams (`format!`, `println!`, `vec!`, etc.) to emit `string_lit` facts for string literals inside macro invocations.
 
@@ -94,7 +94,7 @@ violation(File, Line, Col, Method) :-
 @lang rust
 
 violation(File, Line, Col, Kind) :-
-    rust_unsafe(File, Line, Col, Kind),
+    unsafe_site(File, Line, Col, Kind),
     !starts_with(File, "src/ffi/").
 ```
 

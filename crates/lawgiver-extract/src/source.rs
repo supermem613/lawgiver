@@ -14,6 +14,25 @@ pub(crate) fn with_relations(mut emits: Vec<String>) -> Vec<String> {
 
 pub(crate) type Pos = (i64, i64);
 
+#[cfg(any(feature = "rust", feature = "typescript"))]
+pub(crate) fn call_arg_expr(raw: &str) -> (&'static str, String) {
+    // Measured TS/JS path and template arguments were under 140 bytes. Keep the
+    // same 256-byte source window across producers, including nested calls.
+    let mut end = raw.len().min(256);
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = raw[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    (
+        "expr",
+        if text.is_empty() {
+            "<expr>".into()
+        } else {
+            text
+        },
+    )
+}
+
 pub(crate) struct TestContexts<'a> {
     file: &'a str,
     sites: TestContextSites,

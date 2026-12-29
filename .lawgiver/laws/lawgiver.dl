@@ -7,7 +7,7 @@
 @lang rust
 
 violation(File, Line, Col, Name) :-
-    rust_const(File, Line, Col, Name, Ty, false),
+    const_def(File, Line, Col, Name, Ty, false),
     starts_with(File, "crates/lawgiver-extract/src/"),
     !ends_with(File, "/lib.rs"),
     matches(Ty, "(^|&)\\[&str(;.*)?\\]|Vec<&str>").
@@ -33,3 +33,15 @@ violation(File, 1, 1, Spec) :-
     import(File, Spec),
     starts_with(File, "crates/lawgiver-extract/src/"),
     matches(Spec, "^lawgiver_(laws|datalog)(::|$)").
+
+@law lawgiver/neutral-fact-names
+@severity error
+@message "Name a fact for its concept, not the code extractor that produces it."
+@fix "Remove the producer prefix. Keep syntax terms such as JSX when they name the concept."
+@lang rust
+
+violation(File, Line, Col, Name) :-
+    string_lit(File, Line, Col, Name),
+    File == "crates/lawgiver-core/src/facts.rs",
+    matches(Name, "(?i)^(rust|typescript|ts|javascript|js|c|cpp|csharp|scala)_[a-z][a-z0-9_]*$"),
+    test_context(File, Line, Col, false).

@@ -1,8 +1,8 @@
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawValue, RelationDomain, REL_FILE, REL_LINE_COUNT, REL_MD_CODE_SPAN, REL_MD_FENCE,
-    REL_MD_FRONTMATTER, REL_MD_FRONTMATTER_ERROR, REL_MD_LINK, REL_MD_PARAGRAPH, REL_MD_SECTION,
-    REL_TEXT_LINE,
+    RawValue, RelationDomain, REL_FILE, REL_LINE_COUNT, REL_TEXT_CODE_SPAN, REL_TEXT_FENCE,
+    REL_TEXT_FRONTMATTER, REL_TEXT_FRONTMATTER_ERROR, REL_TEXT_LINE, REL_TEXT_LINK,
+    REL_TEXT_PARAGRAPH, REL_TEXT_SECTION,
 };
 use lawgiver_core::CoreError;
 use std::borrow::Cow;
@@ -22,13 +22,13 @@ impl TextExtractor {
                 REL_FILE.into(),
                 REL_LINE_COUNT.into(),
                 REL_TEXT_LINE.into(),
-                REL_MD_FRONTMATTER.into(),
-                REL_MD_FRONTMATTER_ERROR.into(),
-                REL_MD_LINK.into(),
-                REL_MD_CODE_SPAN.into(),
-                REL_MD_FENCE.into(),
-                REL_MD_SECTION.into(),
-                REL_MD_PARAGRAPH.into(),
+                REL_TEXT_FRONTMATTER.into(),
+                REL_TEXT_FRONTMATTER_ERROR.into(),
+                REL_TEXT_LINK.into(),
+                REL_TEXT_CODE_SPAN.into(),
+                REL_TEXT_FENCE.into(),
+                REL_TEXT_SECTION.into(),
+                REL_TEXT_PARAGRAPH.into(),
             ],
         }
     }
@@ -46,7 +46,7 @@ impl Extractor for TextExtractor {
     }
 
     fn version(&self) -> &str {
-        "4"
+        "5"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -88,7 +88,7 @@ impl Extractor for TextExtractor {
         };
 
         let body_start = parse_frontmatter(input.rel_path, &lines, facts);
-        let wants_links = facts.wants(REL_MD_LINK);
+        let wants_links = facts.wants(REL_TEXT_LINK);
 
         let mut current_heading = String::new();
         let mut fence_state: Option<FenceState> = None;
@@ -100,14 +100,14 @@ impl Extractor for TextExtractor {
                                buf: &mut String,
                                facts: &mut FactSink<'_>| {
             if let Some(line_no) = start_line.take() {
-                if !facts.wants(REL_MD_PARAGRAPH) {
+                if !facts.wants(REL_TEXT_PARAGRAPH) {
                     buf.clear();
                     return;
                 }
                 let normalized = collapse_whitespace(buf);
                 if !normalized.is_empty() {
                     let hash = fnv1a_hex(&normalized);
-                    facts.push(REL_MD_PARAGRAPH, || {
+                    facts.push(REL_TEXT_PARAGRAPH, || {
                         vec![
                             RawValue::str(rel_path),
                             RawValue::int(line_no),
@@ -127,7 +127,7 @@ impl Extractor for TextExtractor {
 
             if let Some(mut state) = fence_state.take() {
                 if is_closing_fence(trimmed, state.marker, state.marker_len) {
-                    facts.push(REL_MD_FENCE, || {
+                    facts.push(REL_TEXT_FENCE, || {
                         vec![
                             RawValue::str(input.rel_path),
                             RawValue::int(state.start_line),
@@ -166,7 +166,7 @@ impl Extractor for TextExtractor {
 
             if wants_links && raw_line.contains(['[', '@']) {
                 for (label, target, resolved) in extract_local_links(input.rel_path, raw_line) {
-                    facts.push(REL_MD_LINK, || {
+                    facts.push(REL_TEXT_LINK, || {
                         vec![
                             RawValue::str(input.rel_path),
                             RawValue::int(line_no),
@@ -180,9 +180,9 @@ impl Extractor for TextExtractor {
 
             if trimmed.starts_with('#') {
                 flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
-                if facts.wants(REL_MD_CODE_SPAN) {
+                if facts.wants(REL_TEXT_CODE_SPAN) {
                     for span in extract_inline_code_spans(trimmed) {
-                        facts.push(REL_MD_CODE_SPAN, || {
+                        facts.push(REL_TEXT_CODE_SPAN, || {
                             vec![
                                 RawValue::str(input.rel_path),
                                 RawValue::int(line_no),
@@ -203,7 +203,7 @@ impl Extractor for TextExtractor {
                             RawValue::str(&heading),
                         ]
                     });
-                    facts.push(REL_MD_SECTION, || {
+                    facts.push(REL_TEXT_SECTION, || {
                         vec![
                             RawValue::str(input.rel_path),
                             RawValue::int(line_no),
@@ -214,7 +214,7 @@ impl Extractor for TextExtractor {
                 continue;
             }
 
-            facts.push(REL_MD_SECTION, || {
+            facts.push(REL_TEXT_SECTION, || {
                 vec![
                     RawValue::str(input.rel_path),
                     RawValue::int(line_no),
@@ -222,9 +222,9 @@ impl Extractor for TextExtractor {
                 ]
             });
 
-            if facts.wants(REL_MD_CODE_SPAN) {
+            if facts.wants(REL_TEXT_CODE_SPAN) {
                 for span in extract_inline_code_spans(raw_line) {
-                    facts.push(REL_MD_CODE_SPAN, || {
+                    facts.push(REL_TEXT_CODE_SPAN, || {
                         vec![
                             RawValue::str(input.rel_path),
                             RawValue::int(line_no),
@@ -263,7 +263,7 @@ impl Extractor for TextExtractor {
         }
 
         if let Some(state) = fence_state {
-            facts.push(REL_MD_FENCE, || {
+            facts.push(REL_TEXT_FENCE, || {
                 vec![
                     RawValue::str(input.rel_path),
                     RawValue::int(state.start_line),
@@ -346,7 +346,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
         }
     }
     let Some(close_idx) = end_idx else {
-        facts.push(REL_MD_FRONTMATTER_ERROR, || {
+        facts.push(REL_TEXT_FRONTMATTER_ERROR, || {
             vec![
                 RawValue::str(rel_path),
                 RawValue::int(1),
@@ -362,7 +362,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
     let flush_block_scalar =
         |rel_path: &str, block: &mut Option<(String, i64, String)>, facts: &mut FactSink<'_>| {
             if let Some((key, line_no, val)) = block.take() {
-                facts.push(REL_MD_FRONTMATTER, || {
+                facts.push(REL_TEXT_FRONTMATTER, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int(line_no),
@@ -377,7 +377,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
         let line_no = (idx + 1) as i64;
         if raw_line.starts_with('\t') {
             flush_block_scalar(rel_path, &mut active_block_key, facts);
-            facts.push(REL_MD_FRONTMATTER_ERROR, || {
+            facts.push(REL_TEXT_FRONTMATTER_ERROR, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
@@ -406,7 +406,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
         if let Some(item_rest) = trimmed.strip_prefix("- ") {
             if let Some(ref key) = active_list_key {
                 match parse_yaml_scalar(item_rest) {
-                    Ok(v) => facts.push(REL_MD_FRONTMATTER, || {
+                    Ok(v) => facts.push(REL_TEXT_FRONTMATTER, || {
                         vec![
                             RawValue::str(rel_path),
                             RawValue::int(line_no),
@@ -414,7 +414,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
                             RawValue::str(&v),
                         ]
                     }),
-                    Err(msg) => facts.push(REL_MD_FRONTMATTER_ERROR, || {
+                    Err(msg) => facts.push(REL_TEXT_FRONTMATTER_ERROR, || {
                         vec![
                             RawValue::str(rel_path),
                             RawValue::int(line_no),
@@ -423,7 +423,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
                     }),
                 }
             } else {
-                facts.push(REL_MD_FRONTMATTER_ERROR, || {
+                facts.push(REL_TEXT_FRONTMATTER_ERROR, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int(line_no),
@@ -436,7 +436,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
 
         active_list_key = None;
         let Some((raw_key, raw_val)) = raw_line.split_once(':') else {
-            facts.push(REL_MD_FRONTMATTER_ERROR, || {
+            facts.push(REL_TEXT_FRONTMATTER_ERROR, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
@@ -452,7 +452,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
         {
-            facts.push(REL_MD_FRONTMATTER_ERROR, || {
+            facts.push(REL_TEXT_FRONTMATTER_ERROR, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
@@ -475,7 +475,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
             match parse_yaml_inline_list(val_trimmed) {
                 Ok(items) => {
                     for item in items {
-                        facts.push(REL_MD_FRONTMATTER, || {
+                        facts.push(REL_TEXT_FRONTMATTER, || {
                             vec![
                                 RawValue::str(rel_path),
                                 RawValue::int(line_no),
@@ -485,7 +485,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
                         });
                     }
                 }
-                Err(msg) => facts.push(REL_MD_FRONTMATTER_ERROR, || {
+                Err(msg) => facts.push(REL_TEXT_FRONTMATTER_ERROR, || {
                     vec![
                         RawValue::str(rel_path),
                         RawValue::int(line_no),
@@ -497,7 +497,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
         }
 
         match parse_yaml_scalar(val_trimmed) {
-            Ok(v) => facts.push(REL_MD_FRONTMATTER, || {
+            Ok(v) => facts.push(REL_TEXT_FRONTMATTER, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
@@ -505,7 +505,7 @@ fn parse_frontmatter(rel_path: &str, lines: &[&str], facts: &mut FactSink<'_>) -
                     RawValue::str(&v),
                 ]
             }),
-            Err(msg) => facts.push(REL_MD_FRONTMATTER_ERROR, || {
+            Err(msg) => facts.push(REL_TEXT_FRONTMATTER_ERROR, || {
                 vec![
                     RawValue::str(rel_path),
                     RawValue::int(line_no),
@@ -898,7 +898,10 @@ mod tests {
             "docs/guide.md",
             "## `\u{03bb}` [use `\u{03bb}`](./api.md#usage) and `` `x` [sample](skip.md) ``\n",
         );
-        let links: Vec<_> = facts.iter().filter(|f| f.relation == REL_MD_LINK).collect();
+        let links: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == REL_TEXT_LINK)
+            .collect();
         assert_eq!(links.len(), 1);
         assert_eq!(
             links[0].args,
@@ -919,7 +922,7 @@ mod tests {
 
         let fm: Vec<(&str, &str)> = facts
             .iter()
-            .filter(|f| f.relation == REL_MD_FRONTMATTER)
+            .filter(|f| f.relation == REL_TEXT_FRONTMATTER)
             .filter_map(|f| match (f.args.get(2), f.args.get(3)) {
                 (Some(RawValue::Str(k)), Some(RawValue::Str(v))) => Some((k.as_str(), v.as_str())),
                 _ => None,
@@ -933,7 +936,7 @@ mod tests {
 
         let links: Vec<(&str, &str)> = facts
             .iter()
-            .filter(|f| f.relation == REL_MD_LINK)
+            .filter(|f| f.relation == REL_TEXT_LINK)
             .filter_map(|f| match (f.args.get(3), f.args.get(4)) {
                 (Some(RawValue::Str(t)), Some(RawValue::Str(r))) => Some((t.as_str(), r.as_str())),
                 _ => None,
@@ -944,7 +947,7 @@ mod tests {
 
         let spans: Vec<&str> = facts
             .iter()
-            .filter(|f| f.relation == REL_MD_CODE_SPAN)
+            .filter(|f| f.relation == REL_TEXT_CODE_SPAN)
             .filter_map(|f| match f.args.get(2) {
                 Some(RawValue::Str(s)) => Some(s.as_str()),
                 _ => None,
@@ -954,7 +957,7 @@ mod tests {
 
         let fences: Vec<(i64, &str)> = facts
             .iter()
-            .filter(|f| f.relation == REL_MD_FENCE)
+            .filter(|f| f.relation == REL_TEXT_FENCE)
             .filter_map(|f| match (f.args.get(2), f.args.get(3)) {
                 (Some(RawValue::Int(indent)), Some(RawValue::Str(lang))) => {
                     Some((*indent, lang.as_str()))
@@ -966,7 +969,7 @@ mod tests {
 
         let paras: Vec<&str> = facts
             .iter()
-            .filter(|f| f.relation == REL_MD_PARAGRAPH)
+            .filter(|f| f.relation == REL_TEXT_PARAGRAPH)
             .filter_map(|f| match f.args.get(3) {
                 Some(RawValue::Str(t)) => Some(t.as_str()),
                 _ => None,
@@ -980,13 +983,15 @@ mod tests {
     fn reports_unclosed_and_malformed_yaml_frontmatter() {
         let unclosed = "---\nname: broken\n# Heading\n";
         let facts = extract("SKILL.md", unclosed);
-        assert!(facts.iter().any(|f| f.relation == REL_MD_FRONTMATTER_ERROR));
+        assert!(facts
+            .iter()
+            .any(|f| f.relation == REL_TEXT_FRONTMATTER_ERROR));
 
         let bad_syntax = "---\n\tbad: tab\nnot a key\n---\n# Ok\n";
         let facts2 = extract("SKILL.md", bad_syntax);
         let errs: Vec<_> = facts2
             .iter()
-            .filter(|f| f.relation == REL_MD_FRONTMATTER_ERROR)
+            .filter(|f| f.relation == REL_TEXT_FRONTMATTER_ERROR)
             .collect();
         assert_eq!(errs.len(), 2);
     }

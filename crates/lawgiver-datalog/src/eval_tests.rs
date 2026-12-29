@@ -339,7 +339,7 @@ fn evaluates_concat_binding_equality_and_non_recursive_helpers() {
 @message "Declared module has no matching file"
 
 expected_path(File, Line, Col, Mod, Path) :-
-rust_mod(File, Line, Col, Mod, false, false),
+module_decl(File, Line, Col, Mod, false, false),
 concat("src/", Mod, ".rs", Path).
 
 violation(File, Line, Col, Path) :-
@@ -351,7 +351,7 @@ expected_path(File, Line, Col, _, Path),
 
     let mut db = FactDatabase::new();
     db.insert_raw(&RawFact::new(
-        "rust_mod",
+        "module_decl",
         vec![
             RawValue::str("src/lib.rs"),
             RawValue::int(3),
@@ -362,7 +362,7 @@ expected_path(File, Line, Col, _, Path),
         ],
     ));
     db.insert_raw(&RawFact::new(
-        "rust_mod",
+        "module_decl",
         vec![
             RawValue::str("src/lib.rs"),
             RawValue::int(4),
@@ -700,9 +700,9 @@ fn evaluates_glob_match_with_wildcards_braces_and_negation() {
         r#"
 @law test/dead-glob
 @severity warning
-has_match(Pat) :- md_frontmatter(_, _, "globs", Pat), repo_file(F), glob_match(F, Pat).
+has_match(Pat) :- text_frontmatter(_, _, "globs", Pat), repo_file(F), glob_match(F, Pat).
 violation(File, Line, 1, Pat) :-
-md_frontmatter(File, Line, "globs", Pat),
+text_frontmatter(File, Line, "globs", Pat),
 !has_match(Pat).
 "#,
     )
@@ -714,7 +714,7 @@ md_frontmatter(File, Line, "globs", Pat),
         vec![RawValue::str("src/app.ts")],
     ));
     db.insert_raw(&RawFact::new(
-        "md_frontmatter",
+        "text_frontmatter",
         vec![
             RawValue::str("AGENTS.md"),
             RawValue::int(2),
@@ -723,7 +723,7 @@ md_frontmatter(File, Line, "globs", Pat),
         ],
     ));
     db.insert_raw(&RawFact::new(
-        "md_frontmatter",
+        "text_frontmatter",
         vec![
             RawValue::str("AGENTS.md"),
             RawValue::int(3),

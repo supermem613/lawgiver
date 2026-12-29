@@ -1,8 +1,7 @@
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
-    REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_JSON_PARSE_ERROR,
-    REL_JSON_VALUE, REL_LINE_COUNT,
+    REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_LINE_COUNT,
 };
 use lawgiver_core::CoreError;
 
@@ -28,8 +27,6 @@ impl JsonExtractor {
                 REL_DATA_ARRAY_ITEM.into(),
                 REL_DATA_SCALAR.into(),
                 REL_DATA_PARSE_ERROR.into(),
-                REL_JSON_VALUE.into(),
-                REL_JSON_PARSE_ERROR.into(),
             ],
         }
     }
@@ -47,7 +44,7 @@ impl Extractor for JsonExtractor {
     }
 
     fn version(&self) -> &str {
-        "5"
+        "6"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -84,39 +81,23 @@ impl Extractor for JsonExtractor {
         let cleaned = match strip_jsonc(input.source) {
             Ok(text) => text,
             Err((line, msg)) => {
-                emit_data_parse_error(input.rel_path, REL_JSON_PARSE_ERROR, line, &msg, facts);
+                emit_data_parse_error(input.rel_path, line, &msg, facts);
                 return Ok(());
             }
         };
 
-        // Validate strictly with serde_json first for full RFC 8259 fidelity and legacy `json_value` projection.
-        let validated = match serde_json::from_str::<serde_json::Value>(&cleaned) {
-            Ok(val) => val,
-            Err(err) => {
-                emit_data_parse_error(
-                    input.rel_path,
-                    REL_JSON_PARSE_ERROR,
-                    (err.line() as i64).max(1),
-                    &err.to_string(),
-                    facts,
-                );
-                return Ok(());
-            }
-        };
+        // Validate before walking spans. The span parser assumes valid JSON.
+        if let Err(err) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+            emit_data_parse_error(input.rel_path, err.line() as i64, &err.to_string(), facts);
+            return Ok(());
+        }
 
         let lines = LineIndex::new(&cleaned);
         let mut parser = SpannedJsonParser::new(&cleaned, &lines);
         match parser.parse_value() {
-            Ok(root) => {
-                emit_data_documents(input.rel_path, None, &[root], facts);
-                // Emit legacy `json_value` directly from serde_json::Value to preserve exact
-                // `serde_json::Number::to_string()` formatting and last-key-wins semantics.
-                if facts.wants(REL_JSON_VALUE) {
-                    flatten_legacy_json_value(input.rel_path, "", &validated, facts);
-                }
-            }
+            Ok(root) => emit_data_documents(input.rel_path, &[root], facts),
             Err((line, msg)) => {
-                emit_data_parse_error(input.rel_path, REL_JSON_PARSE_ERROR, line, &msg, facts);
+                emit_data_parse_error(input.rel_path, line, &msg, facts);
             }
         }
         Ok(())
@@ -124,60 +105,6 @@ impl Extractor for JsonExtractor {
 }
 
 pub use crate::jsonc::strip_jsonc;
-
-fn flatten_legacy_json_value(
-    rel_path: &str,
-    prefix: &str,
-    val: &serde_json::Value,
-    facts: &mut FactSink<'_>,
-) {
-    match val {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                let next = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                flatten_legacy_json_value(rel_path, &next, v, facts);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            let next = format!("{prefix}[]");
-            for item in items {
-                flatten_legacy_json_value(rel_path, &next, item, facts);
-            }
-        }
-        serde_json::Value::String(s) => {
-            facts.push(REL_JSON_VALUE, || {
-                vec![
-                    RawValue::str(rel_path),
-                    RawValue::str(prefix),
-                    RawValue::str(s),
-                ]
-            });
-        }
-        serde_json::Value::Number(n) => {
-            facts.push(REL_JSON_VALUE, || {
-                vec![
-                    RawValue::str(rel_path),
-                    RawValue::str(prefix),
-                    RawValue::str(n.to_string()),
-                ]
-            });
-        }
-        serde_json::Value::Bool(b) => {
-            facts.push(REL_JSON_VALUE, || {
-                vec![
-                    RawValue::str(rel_path),
-                    RawValue::str(prefix),
-                    RawValue::str(if *b { "true" } else { "false" }),
-                ]
-            });
-        }
-        serde_json::Value::Null => {}
-    }
-}
 
 struct SpannedJsonParser<'a> {
     src: &'a str,
@@ -371,7 +298,7 @@ mod tests {
 
         let pairs: Vec<(&str, &str)> = facts
             .iter()
-            .filter(|f| f.relation == REL_JSON_VALUE)
+            .filter(|f| f.relation == REL_DATA_VALUE)
             .filter_map(|f| match (f.args.get(1), f.args.get(2)) {
                 (Some(RawValue::Str(k)), Some(RawValue::Str(v))) => Some((k.as_str(), v.as_str())),
                 _ => None,
@@ -415,12 +342,11 @@ mod tests {
                 content_hash: "h2",
             })
             .expect("extract invalid json");
-        assert!(bad.iter().any(|f| f.relation == REL_JSON_PARSE_ERROR));
         assert!(bad.iter().any(|f| f.relation == REL_DATA_PARSE_ERROR));
     }
 
     #[test]
-    fn disambiguates_dotted_keys_and_preserves_legacy_json_value_semantics() {
+    fn disambiguates_dotted_keys_and_preserves_source_values() {
         let ext = JsonExtractor::new();
         let src = "{\n  \"a.b\": 1,\n  \"a\": { \"b\": 2 },\n  \"n1\": 1.00,\n  \"n2\": 1e2,\n  \"dup\": \"first\",\n  \"dup\": \"second\"\n}\n";
         let facts = ext
@@ -444,19 +370,18 @@ mod tests {
                 && f.args.get(3) == Some(&RawValue::str("2"))
         }));
 
-        // Legacy `json_value` preserves `serde_json::Number::to_string()` and last-key-wins duplicates.
-        let legacy: Vec<(&str, &str)> = facts
+        let values: Vec<(&str, &str)> = facts
             .iter()
-            .filter(|f| f.relation == REL_JSON_VALUE)
+            .filter(|f| f.relation == REL_DATA_VALUE)
             .filter_map(|f| match (f.args.get(1), f.args.get(2)) {
                 (Some(RawValue::Str(k)), Some(RawValue::Str(v))) => Some((k.as_str(), v.as_str())),
                 _ => None,
             })
             .collect();
-        assert!(legacy.contains(&("n1", "1.0")));
-        assert!(legacy.contains(&("n2", "100.0")));
-        assert!(legacy.contains(&("dup", "second")));
-        assert!(!legacy.contains(&("dup", "first")));
+        assert!(values.contains(&("n1", "1.00")));
+        assert!(values.contains(&("n2", "1e2")));
+        assert!(values.contains(&("dup", "second")));
+        assert!(values.contains(&("dup", "first")));
     }
 
     #[test]

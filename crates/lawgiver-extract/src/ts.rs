@@ -1,10 +1,10 @@
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSites as Sites};
 use lawgiver_core::facts::{
-    RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE,
-    REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
-    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
-    REL_METHOD_CALL, REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION, REL_TS_CALL_ARG,
-    REL_TS_GLOBAL_ACCESS, REL_TS_JSX_ATTR,
+    RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_ARG, REL_CALL_EDGE,
+    REL_CALL_SITE, REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META,
+    REL_GLOBAL_OBJECT_MEMBER, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL, REL_IMPORT_TYPE,
+    REL_JSX_ATTR, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL, REL_PROCESS_SPAWN,
+    REL_STRING_LIT, REL_SUPPRESSION,
 };
 use lawgiver_core::CoreError;
 
@@ -21,6 +21,7 @@ use oxc_ast::ast::{
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::number::NumberBase;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod source;
@@ -61,9 +62,9 @@ impl TsExtractor {
                 REL_STRING_LIT.into(),
                 REL_SUPPRESSION.into(),
                 REL_IGNORED_TEST.into(),
-                REL_TS_JSX_ATTR.into(),
-                REL_TS_GLOBAL_ACCESS.into(),
-                REL_TS_CALL_ARG.into(),
+                REL_JSX_ATTR.into(),
+                REL_GLOBAL_OBJECT_MEMBER.into(),
+                REL_CALL_ARG.into(),
                 REL_PROCESS_SPAWN.into(),
             ]),
         }
@@ -82,7 +83,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "14"
+        "15"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -150,12 +151,12 @@ impl Extractor for TsExtractor {
                 REL_METHOD_CALL,
                 REL_CALL_EDGE,
                 REL_LOOP_CALL,
-                REL_TS_CALL_ARG,
+                REL_CALL_ARG,
                 REL_IGNORED_TEST,
             ]
             .into_iter()
             .any(|relation| facts.wants(relation));
-        let needs_members = facts.wants(REL_TS_GLOBAL_ACCESS) || facts.wants(REL_IGNORED_TEST);
+        let needs_members = facts.wants(REL_GLOBAL_OBJECT_MEMBER) || facts.wants(REL_IGNORED_TEST);
         let mut visitor = TsVisitor {
             rel_path: input.rel_path,
             source: input.source,
@@ -335,12 +336,12 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
     }
 
     fn push_call_args(&mut self, line: i64, col: i64, callee: &str, args: &[Argument<'_>]) {
-        if !self.facts.wants(REL_TS_CALL_ARG) {
+        if !self.facts.wants(REL_CALL_ARG) {
             return;
         }
         for (idx, arg) in args.iter().enumerate() {
             let (kind, text) = classify_ts_call_arg(arg, self.source);
-            self.facts.push(REL_TS_CALL_ARG, || {
+            self.facts.push(REL_CALL_ARG, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -361,7 +362,7 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
         };
         let (relation, receiver) = match node.object() {
             Expression::Identifier(id) if matches!(id.name.as_str(), "window" | "globalThis") => (
-                REL_TS_GLOBAL_ACCESS,
+                REL_GLOBAL_OBJECT_MEMBER,
                 std::borrow::Cow::Borrowed(id.name.as_str()),
             ),
             object
@@ -414,37 +415,23 @@ fn named_member<'e, 'a>(expr: &'e Expression<'a>) -> Option<(&'e Expression<'a>,
     Some((member.object(), member_name(member)?))
 }
 
-// Measured across real TS/JS desktop and web call sites: path.join(...) and
-// template-literal path arguments are under 140 bytes; 256 bytes keeps
-// complex call-arg expressions matchable without bloating fact tables.
-const MAX_CALL_ARG_EXPR_BYTES: usize = 256;
-
-fn slice_expr_text(expr: &Expression<'_>, source: &str) -> String {
-    let span = expr.span();
-    let start = (span.start as usize).min(source.len());
-    let end = (span.end as usize).min(source.len());
-    if start >= end || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
-        return "<expr>".to_owned();
-    }
-    let raw = &source[start..end];
-    let mut clipped_end = raw.len().min(MAX_CALL_ARG_EXPR_BYTES);
-    while clipped_end > 0 && !raw.is_char_boundary(clipped_end) {
-        clipped_end -= 1;
-    }
-    let single_line: String = raw[..clipped_end]
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if single_line.is_empty() {
-        "<expr>".to_owned()
-    } else {
-        single_line
+fn arg_path(expr: &Expression<'_>) -> Option<String> {
+    match expr.without_parentheses() {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::ThisExpression(_) => Some("this".into()),
+        expr => {
+            let (object, name) = named_member(expr)?;
+            let mut path = arg_path(object)?;
+            path.push('.');
+            path.push_str(name);
+            Some(path)
+        }
     }
 }
 
 fn classify_ts_call_arg(arg: &Argument<'_>, source: &str) -> (&'static str, String) {
     let Some(expr) = arg.as_expression() else {
-        return ("expr", "<spread>".to_owned());
+        return crate::source::call_arg_expr(arg.span().source_text(source));
     };
     classify_ts_expr_arg(expr, source)
 }
@@ -468,27 +455,32 @@ fn classify_ts_expr_arg(expr: &Expression<'_>, source: &str) -> (&'static str, S
                 .as_ref()
                 .map(|r| r.as_str().to_owned())
                 .unwrap_or_else(|| n.value.to_string());
-            ("int", text)
+            // Oxc also uses Decimal for exponent literals with no decimal point.
+            if n.base == NumberBase::Float
+                || (n.base == NumberBase::Decimal && text.contains(['e', 'E']))
+            {
+                crate::source::call_arg_expr(&text)
+            } else {
+                ("int", text)
+            }
         }
         Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-            if let Expression::NumericLiteral(n) = &u.argument {
-                let raw = n
-                    .raw
-                    .as_ref()
-                    .map(|r| r.as_str().to_owned())
-                    .unwrap_or_else(|| n.value.to_string());
-                ("int", format!("-{raw}"))
-            } else {
-                ("expr", slice_expr_text(expr, source))
+            let arg = u.argument.without_parentheses();
+            if matches!(arg, Expression::NumericLiteral(_)) {
+                if let ("int", text) = classify_ts_expr_arg(arg, source) {
+                    return ("int", format!("-{text}"));
+                }
             }
+            crate::source::call_arg_expr(expr.span().source_text(source))
         }
         Expression::BooleanLiteral(b) => {
             ("bool", if b.value { "true" } else { "false" }.to_owned())
         }
         Expression::Identifier(id) => ("ident", id.name.as_str().to_owned()),
-        _ => match named_member(expr) {
-            Some((object, name)) => ("path", format!("{}.{name}", expr_chain(object))),
-            None => ("expr", slice_expr_text(expr, source)),
+        Expression::ThisExpression(_) => ("ident", "this".into()),
+        _ => match arg_path(expr) {
+            Some(path) => ("path", path),
+            None => crate::source::call_arg_expr(expr.span().source_text(source)),
         },
     }
 }
@@ -1000,7 +992,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     }
 
     fn visit_jsx_opening_element(&mut self, node: &JSXOpeningElement<'b>) {
-        if !self.facts.wants(REL_TS_JSX_ATTR) {
+        if !self.facts.wants(REL_JSX_ATTR) {
             return walk::walk_jsx_opening_element(self, node);
         }
         let tag = jsx_tag_name(&node.name);
@@ -1022,7 +1014,7 @@ impl<'a, 'b, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                     _ => "",
                 };
                 let (line, col) = self.offset_line_col(a.span.start);
-                self.facts.push(REL_TS_JSX_ATTR, || {
+                self.facts.push(REL_JSX_ATTR, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),

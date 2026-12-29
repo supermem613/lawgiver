@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lawgiver_core::cache::{stat_snapshot_path, SnapshotFileStat};
-use lawgiver_core::facts::{FactDatabase, RawFact, RawValue, REL_LAW_PARAM};
+use lawgiver_core::facts::{relation_spec, FactDatabase, RawFact, RawValue, REL_LAW_PARAM};
 use lawgiver_core::finding::{HookDecision, LawLayer, Severity};
+use lawgiver_datalog::ast::{LawProgram, Literal};
 use lawgiver_datalog::canonical::semantic_hash;
 use lawgiver_datalog::parser::parse_laws;
 use walkdir::WalkDir;
@@ -73,6 +74,22 @@ pub struct LawConfigManifest {
 /// Loads only the merged `lawgiver.toml` configuration (without parsing `.dl` files) so callers
 /// can resolve `cache_dir`, `exclude`, and external extractor configuration before probing caches.
 pub fn load_early_config(options: &LoadOptions) -> Result<(PathBuf, LawgiverConfig), LawsError> {
+    let layers = load_config_layers(options)?;
+    Ok((layers.user_dir, layers.config))
+}
+
+pub struct ConfigLayers {
+    pub user_dir: PathBuf,
+    pub config: LawgiverConfig,
+    pub untrusted_repo_extractors: BTreeSet<String>,
+    user_config: Option<LawgiverConfig>,
+    repo_config: Option<LawgiverConfig>,
+    repo_config_path: Option<PathBuf>,
+    repo_is_user_home: bool,
+}
+
+/// Resolve extractor declarations and trust without loading unrelated workspace laws.
+pub fn load_config_layers(options: &LoadOptions) -> Result<ConfigLayers, LawsError> {
     let user_dir = options.user_dir.clone().unwrap_or_else(default_user_dir);
     let user_config = if options.include_user_laws {
         LawgiverConfig::load_optional(&user_dir.join("lawgiver.toml"))?
@@ -102,10 +119,19 @@ pub fn load_early_config(options: &LoadOptions) -> Result<(PathBuf, LawgiverConf
         None => None,
     };
 
-    Ok((
+    let untrusted_repo_extractors = repo_config
+        .iter()
+        .flat_map(|cfg| cfg.extractors.keys().cloned())
+        .collect();
+    Ok(ConfigLayers {
         user_dir,
-        merge_configs(user_config.as_ref(), repo_config.as_ref()),
-    ))
+        config: merge_configs(user_config.as_ref(), repo_config.as_ref()),
+        untrusted_repo_extractors,
+        user_config,
+        repo_config,
+        repo_config_path,
+        repo_is_user_home,
+    })
 }
 
 /// Captures stat metadata for every config location and `.dl` file inspected by `load_workspace_laws`.
@@ -182,36 +208,15 @@ fn collect_dl_dir_stats(dir: &Path, prefix: &str, out: &mut Vec<SnapshotFileStat
 }
 
 pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws, LawsError> {
-    let user_dir = options.user_dir.clone().unwrap_or_else(default_user_dir);
-    let user_config = if options.include_user_laws {
-        LawgiverConfig::load_optional(&user_dir.join("lawgiver.toml"))?
-    } else {
-        None
-    };
-
-    let repo_dot_dir = options.repo_root.join(".lawgiver");
-    let repo_is_user_home = options.include_user_laws && repo_dot_dir == user_dir;
-    let repo_config_path = match &options.config_path {
-        Some(explicit) => Some(explicit.clone()),
-        None => {
-            let root_cfg = options.repo_root.join("lawgiver.toml");
-            let dot_cfg = repo_dot_dir.join("lawgiver.toml");
-            if root_cfg.exists() {
-                Some(root_cfg)
-            } else if !repo_is_user_home && dot_cfg.exists() {
-                Some(dot_cfg)
-            } else {
-                None
-            }
-        }
-    };
-
-    let repo_config = match &repo_config_path {
-        Some(path) => Some(LawgiverConfig::load_from_file(path)?),
-        None => None,
-    };
-
-    let merged_config = merge_configs(user_config.as_ref(), repo_config.as_ref());
+    let ConfigLayers {
+        user_dir,
+        config: merged_config,
+        untrusted_repo_extractors,
+        user_config,
+        repo_config,
+        repo_config_path,
+        repo_is_user_home,
+    } = load_config_layers(options)?;
 
     let mut candidates = Vec::new();
 
@@ -244,7 +249,7 @@ pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws,
     // Skip when `repo_root` is `$HOME` and user laws are already loaded to avoid double-loading
     // `~/.lawgiver/laws` as unlocked repo laws.
     if !repo_is_user_home {
-        let repo_laws_dir = repo_dot_dir.join("laws");
+        let repo_laws_dir = options.repo_root.join(".lawgiver").join("laws");
         for (path, program) in load_dl_dir(&repo_laws_dir)? {
             let hash = semantic_hash(&program);
             candidates.push(LoadedLaw {
@@ -268,15 +273,6 @@ pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws,
         candidates.retain(|l| allowed.contains(l.program.id.as_str()));
     }
 
-    // Every extractor declared in a repository's lawgiver.toml requires explicit `-X` opt-in.
-    // Personal extractors run with cwd = user_dir so a scanned repository can never hijack relative scripts.
-    let mut untrusted_repo_extractors = BTreeSet::new();
-    if let Some(rcfg) = &repo_config {
-        for id in rcfg.extractors.keys() {
-            untrusted_repo_extractors.insert(id.clone());
-        }
-    }
-
     let locked_ids: BTreeSet<String> = candidates
         .iter()
         .filter(|l| l.locked)
@@ -286,6 +282,9 @@ pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws,
         build_effective_params(user_config.as_ref(), repo_config.as_ref(), &locked_ids);
 
     let law_set = deduplicate_laws(candidates);
+    for law in &law_set.laws {
+        validate_fact_references(&law.program, &law.source_path, &merged_config)?;
+    }
 
     Ok(LoadedWorkspaceLaws {
         config: merged_config,
@@ -295,6 +294,71 @@ pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws,
         untrusted_repo_extractors,
         effective_params,
     })
+}
+
+/// Validate against declared relations, not the rows available in a particular scan.
+pub fn validate_fact_references(
+    program: &LawProgram,
+    path: &str,
+    config: &LawgiverConfig,
+) -> Result<(), LawsError> {
+    let invalid = |message| LawsError::InvalidRelation {
+        path: path.to_owned(),
+        law_id: program.id.clone(),
+        message,
+    };
+    let mut arities = BTreeMap::new();
+    for clause in &program.clauses {
+        let name = clause.head.predicate.as_str();
+        let count = clause.head.terms.len();
+        if name == "violation" {
+            // Findings require a site. Symbol and per-site message are optional.
+            if !(3..=5).contains(&count) {
+                return Err(invalid(format!(
+                    "`violation` expects 3 to 5 arguments, got {count}"
+                )));
+            }
+        } else if let Some(expected) = arities.insert(name, count) {
+            if expected != count {
+                return Err(invalid(format!(
+                    "`{name}` has conflicting definitions with {expected} and {count} arguments"
+                )));
+            }
+        }
+    }
+    for literal in program.clauses.iter().flat_map(|clause| &clause.body) {
+        let (Literal::Pos(atom) | Literal::Neg(atom)) = literal else {
+            continue;
+        };
+        let name = atom.predicate.as_str();
+        let count = atom.terms.len();
+        let expected = if let Some(&arity) = arities.get(name) {
+            arity
+        } else if let Some(spec) = relation_spec(name) {
+            spec.columns.len()
+        } else if config
+            .extractors
+            .values()
+            .any(|ext| ext.emits.iter().any(|r| r == name))
+        {
+            // External `emits` declares names only. Require consistent use within this law.
+            arities.insert(name, count);
+            continue;
+        } else {
+            return Err(invalid(format!("unknown fact `{name}`. Check `lawgiver schema -r` or declare it in the extractor's `emits`.")));
+        };
+        if count != expected {
+            let noun = if expected == 1 {
+                "argument"
+            } else {
+                "arguments"
+            };
+            return Err(invalid(format!(
+                "`{name}` expects {expected} {noun}, got {count}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn build_effective_params(

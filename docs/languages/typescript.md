@@ -10,15 +10,15 @@ Lawgiver inspects TypeScript and JavaScript files with the built-in `ts-oxc` ext
 | Domain | `code` |
 | `@lang` tag | `ts` |
 | Extensions | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` |
-| Cross-language coverage | 16 of 18 (`missingIn`: `attr`, `test_fn`) |
-| Language-specific relations | `ts_jsx_attr`, `ts_global_access` |
+| Cross-language gaps (`missingIn`) | `attr`, `test_fn` |
+| Language-specific relations | `jsx_attr`, `global_object_member`, `process_spawn` |
 
 ## Supported Capabilities
 
 ### Cross-Language Code Relations
 
 - **Definitions and exports**: `def`, `export` (`fn`, `type`, `const`, `default`, `reexport`), `fn_meta` (async flag, export visibility, parameter count, body line count).
-- **Calls and reachability**: `call`, `method_call`, `call_edge`.
+- **Calls and reachability**: `call`, `call_arg`, `method_call`, `call_edge`.
 - **Imports and cycles**: `import`, `import_symbol` (`*` for namespace imports like `import * as foo`), plus relative module cycle detection via `import_cycle` and `scc`.
 - **Loops and async hot paths**: `loop_stmt`, `loop_call`, `await_in_loop` (sequential `await` inside `for`, `while`, `do`, or `for...of`).
 - **Comments and literals**: `comment`, `string_lit`.
@@ -37,8 +37,8 @@ Run `lawgiver schema -r` to confirm the live matrix.
 
 | Relation | Columns | Purpose |
 |---|---|---|
-| `ts_jsx_attr(File, Line, Col, Component, Attr, Value)` | `str, int, int, str, str, str` | Audits JSX props such as `dangerouslySetInnerHTML`, `style`, or design-system overrides |
-| `ts_global_access(File, Line, Col, Access)` | `str, int, int, str` | Detects reads of host globals such as `window.*`, `document.*`, or `process.env` |
+| `jsx_attr(File, Line, Col, Component, Attr, Value)` | `str, int, int, str, str, str` | Audits JSX props such as `dangerouslySetInnerHTML`, `style`, or design-system overrides |
+| `global_object_member(File, Line, Col, Access)` | `str, int, int, str` | Detects direct members of `window` and `globalThis` |
 
 ## Quick Setup
 
@@ -66,7 +66,7 @@ exclude = ["node_modules/**", "dist/**", "build/**", ".next/**"]
 @lang ts
 
 violation(File, Line, Col, Attr) :-
-    ts_jsx_attr(File, Line, Col, _, Attr, _),
+    jsx_attr(File, Line, Col, _, Attr, _),
     Attr == "dangerouslySetInnerHTML".
 ```
 
@@ -75,14 +75,14 @@ violation(File, Line, Col, Attr) :-
 ```prolog
 @law ts/no-dom-globals-in-shared
 @severity error
-@message "Shared modules must stay runtime-agnostic and avoid window or document."
+@message "Shared modules must not access window or globalThis."
 @fix "Accept platform capabilities through function parameters."
 @lang ts
 
 violation(File, Line, Col, Access) :-
-    ts_global_access(File, Line, Col, Access),
+    global_object_member(File, Line, Col, Access),
     starts_with(File, "packages/shared/"),
-    matches(Access, "^(window|document)\\.").
+    matches(Access, "^(window|globalThis)\\.").
 ```
 
 ### Detect unused exported symbols across the repository

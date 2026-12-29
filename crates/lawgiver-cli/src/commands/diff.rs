@@ -56,7 +56,7 @@ pub fn run<W: Write>(
     let (base_label, base_laws) = match &opts.base_dir {
         Some(dir) => {
             let p = resolve_path(cwd, dir);
-            match load_snapshot_from_dir(&p) {
+            match load_snapshot_from_dir(&p, false) {
                 Ok(map) => (p.to_string_lossy().to_string(), map),
                 Err(err) => {
                     return write_err(
@@ -90,7 +90,7 @@ pub fn run<W: Write>(
         }
     };
 
-    let head_laws = match load_snapshot_from_dir(cwd) {
+    let head_laws = match load_snapshot_from_dir(cwd, true) {
         Ok(map) => map,
         Err(err) => {
             return write_err(
@@ -237,17 +237,17 @@ fn effective_decision_rank(s: Severity, d: Option<HookDecision>) -> u8 {
     }
 }
 
-fn load_snapshot_from_dir(root: &Path) -> Result<BTreeMap<String, LawSnapshot>, String> {
-    let config_path = root.join("lawgiver.toml");
-    let overrides: BTreeMap<String, LawOverride> = if config_path.is_file() {
-        let raw = fs::read_to_string(&config_path)
-            .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
-        let cfg: LawgiverConfig =
-            toml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", config_path.display()))?;
-        cfg.laws
-    } else {
-        BTreeMap::new()
-    };
+fn load_snapshot_from_dir(
+    root: &Path,
+    current: bool,
+) -> Result<BTreeMap<String, LawSnapshot>, String> {
+    let mut config_path = root.join("lawgiver.toml");
+    if !config_path.is_file() {
+        config_path = root.join(".lawgiver").join("lawgiver.toml");
+    }
+    let config = LawgiverConfig::load_optional(&config_path)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
 
     let laws_dir = root.join(".lawgiver").join("laws");
     let mut files = Vec::new();
@@ -262,7 +262,18 @@ fn load_snapshot_from_dir(root: &Path) -> Result<BTreeMap<String, LawSnapshot>, 
             .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
         let programs =
             parse_laws(&src).map_err(|e| format!("parse error in {}: {e}", file.display()))?;
-        insert_programs(&mut out, programs, &overrides);
+        // The base may predate a fact migration. Only the current laws must run today.
+        if current {
+            for program in &programs {
+                lawgiver_laws::loader::validate_fact_references(
+                    program,
+                    &file.to_string_lossy(),
+                    &config,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        insert_programs(&mut out, programs, &config.laws);
     }
     Ok(out)
 }
@@ -271,16 +282,15 @@ fn load_snapshot_from_git_ref(
     repo_root: &Path,
     git_ref: &str,
 ) -> Result<BTreeMap<String, LawSnapshot>, String> {
-    let overrides: BTreeMap<String, LawOverride> =
-        match git_show_file(repo_root, git_ref, "lawgiver.toml") {
-            Ok(Some(raw)) => {
-                let cfg: LawgiverConfig = toml::from_str(&raw)
-                    .map_err(|e| format!("invalid lawgiver.toml at {git_ref}: {e}"))?;
-                cfg.laws
-            }
-            Ok(None) => BTreeMap::new(),
-            Err(e) => return Err(e),
-        };
+    let mut overrides = BTreeMap::new();
+    for path in ["lawgiver.toml", ".lawgiver/lawgiver.toml"] {
+        if let Some(raw) = git_show_file(repo_root, git_ref, path)? {
+            let cfg: LawgiverConfig =
+                toml::from_str(&raw).map_err(|e| format!("invalid {path} at {git_ref}: {e}"))?;
+            overrides = cfg.laws;
+            break;
+        }
+    }
 
     let list = Command::new("git")
         .current_dir(repo_root)

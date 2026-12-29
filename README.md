@@ -18,11 +18,11 @@ If a native lint rule covers the full requirement, keep it in lint; otherwise, u
 
 ## Run repository laws with Cargo
 
-After the first crates.io release, add this to a workspace member's `Cargo.toml`:
+After the 1.0.0 release on crates.io, add this to a workspace member's `Cargo.toml`:
 
 ```toml
 [dev-dependencies]
-lawgiver = "0.7.0"
+lawgiver = "1.0.0"
 ```
 
 Put rules in `.lawgiver/laws/` at the workspace root. In the member's `tests/laws.rs`:
@@ -47,11 +47,13 @@ Warnings alone return `Ok(Vec<Finding>)`. Error findings return `Error::Violatio
 the findings. Invalid rules and scan failures return `Error::Execution`.
 
 Only Rust extraction is enabled by default. For Rust and C#, use
-`lawgiver = { version = "0.6.0", features = ["csharp"] }`. Enable the languages your laws
+`lawgiver = { version = "1.0.0", features = ["csharp"] }`. Enable the languages your laws
 use. Other features are `typescript` (including JS and JSX), `c`, `cpp`, `scala`, `text`,
 `json`, `yaml`, and `toml`. Use `full` for the same built-in extractors as the CLI.
 
 ## Quick Start
+
+**Upgrading to 1.0:** Fact schema 2 replaces producer-prefixed names without aliases. Unknown facts and incorrect built-in argument counts now stop law loading, even if no files match. Update personal and repository laws with the [migration guide](docs/FACT-SCHEMA.md#upgrading-to-fact-schema-2), check `lawgiver schema -r`, and rerun their tests. Keep `@schema 1` in `.dl` files.
 
 Lawgiver ships with no built-in laws enabled. It evaluates only the `.dl` files you place in `~/.lawgiver/laws/` (personal) and `<repo>/.lawgiver/laws/` (repository).
 
@@ -237,7 +239,7 @@ Add repository-specific Datalog laws under `.lawgiver/laws/*.dl`:
 @lang rust
 
 violation(File, Line, Col, Macro) :-
-    rust_macro_call(File, Line, Col, Macro, false),
+    macro_call(File, Line, Col, Macro, false),
     Macro == "todo".
 ```
 
@@ -299,7 +301,7 @@ Each starter pack in [examples/](examples/) pairs a `.dl` file with a sibling `*
 | `examples/docs.dl` | Prose and documentation quality | Emojis, marketing cliches, em-dashes, semicolons, `TODO` and `TBD` placeholders |
 | `examples/hooks.dl` | Agent and CLI runtime guardrails | Bypass-resistant shell lexer (`shell_cmd`/`shell_arg`/`shell_io`/`shell_opaque`), force push, destructive `rm`, pipe-to-shell, opaque `eval`, Stop test-freshness (`session_edited`/`session_test_run`), protected guard edits, secret exfiltration, marker-gated wrapper VCS checks |
 | `examples/performance.dl` | Hot paths and async latency | Sequential `await` in loops, regex compilation in loops, blocking I/O in loops and async functions, deep loop nesting, namespace star imports |
-| `examples/rust-guards.dl` | Rust deep AST invariants | `rust_mod`, `rust_method_chain`, `rust_struct_def`, `rust_const`, visibility and ownership checks |
+| `examples/rust-guards.dl` | Rust deep AST invariants | `module_decl`, `method_chain`, `struct_def`, `const_def`, visibility and ownership checks |
 | `examples/security.dl` | Trust boundaries and secrets | `unsafe` boundaries, dynamic `eval`, process spawning, raw network egress, env reads, hardcoded secrets, JSX inner-HTML sinks |
 | `examples/skills.dl` | Agent skills and guidance docs | Skill names and descriptions, broken links, stale paths and commands, duplicate guidance |
 | `examples/testing.dl` | Test and oracle discipline | Ignored and focused tests, test sleeps, `networkidle` waits, oracle model independence, `golden_paths.json` registry integrity |
@@ -310,13 +312,13 @@ Each starter pack in [examples/](examples/) pairs a `.dl` file with a sibling `*
 
 | Language / Domain | Guide | Extractor | Extensions | Key Capabilities |
 |---|---|---|---|---|
-| Rust | [docs/languages/rust.md](docs/languages/rust.md) | `rust-syn` | `.rs` | Full 18/18 code relations plus `rust_unsafe`, `rust_glob_export`, `rust_unit_return`, `rust_macro_call`, `rust_struct_def`, `rust_const` |
-| TypeScript & JavaScript | [docs/languages/typescript.md](docs/languages/typescript.md) | `ts-oxc` | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | 16/18 code relations, relative import cycles, `await_in_loop`, `ts_jsx_attr`, `ts_global_access` |
-| C | [docs/languages/c.md](docs/languages/c.md) | `c-ts` (+ `cpp-ts` for `.h`) | `.c`, `.h` | 17/18 code relations, `#include` cycles, `NOLINT` and `#pragma` suppressions, `DISABLED_*` tests |
-| C++ | [docs/languages/cpp.md](docs/languages/cpp.md) | `cpp-ts` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` | Full 18/18 code relations, C++20 `co_await` in loops, shared `.h` dual-tagging, GoogleTest/Catch2 tests |
-| C# | [docs/languages/csharp.md](docs/languages/csharp.md) | `csharp-ts` | `.cs` | Full 18/18 code relations, `async`/`await` in loops, xUnit/NUnit/MSTest skips, `#pragma` and `[SuppressMessage]` |
-| Scala | [docs/languages/scala.md](docs/languages/scala.md) | `scala-ts` | `.scala`, `.sc` | 17/18 code relations, ScalaTest/MUnit `test`/`ignore`, `@nowarn` suppressions, wildcard import checks |
-| Markdown, Skills, Text & Data | [docs/languages/text-and-json.md](docs/languages/text-and-json.md) | `text-markdown`, `json-manifest`, `yaml-manifest`, `toml-manifest` | `.md`, `.mdx`, `.txt`, `.rst`, `.json`, `.yml`, `.yaml`, `.toml` | Structural `md_*` relations (frontmatter, links, fences, sections, paragraphs), `glob_match`, `text_line`, `json_*`, `yaml_*`, `toml_*`, `repo_file` drift locks |
+| Rust | [docs/languages/rust.md](docs/languages/rust.md) | `rust-syn` | `.rs` | `call_arg`, `method_chain`, `method_chain_link`, `unsafe_site`, `glob_export`, `unit_return`, `macro_call`, `struct_def`, `const_def` |
+| TypeScript & JavaScript | [docs/languages/typescript.md](docs/languages/typescript.md) | `ts-oxc` | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | `call_arg`, relative import cycles, `await_in_loop`, `jsx_attr`, `global_object_member` |
+| C | [docs/languages/c.md](docs/languages/c.md) | `c-ts` (+ `cpp-ts` for `.h`) | `.c`, `.h` | `#include` cycles, `NOLINT` and `#pragma` suppressions, `DISABLED_*` tests |
+| C++ | [docs/languages/cpp.md](docs/languages/cpp.md) | `cpp-ts` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` | C++20 `co_await` in loops, shared `.h` dual-tagging, GoogleTest/Catch2 tests |
+| C# | [docs/languages/csharp.md](docs/languages/csharp.md) | `csharp-ts` | `.cs` | `async`/`await` in loops, xUnit/NUnit/MSTest skips, `#pragma` and `[SuppressMessage]` |
+| Scala | [docs/languages/scala.md](docs/languages/scala.md) | `scala-ts` | `.scala`, `.sc` | ScalaTest/MUnit `test`/`ignore`, `@nowarn` suppressions, wildcard import checks |
+| Markdown, Skills, Text & Data | [docs/languages/text-and-json.md](docs/languages/text-and-json.md) | `text-markdown`, `json-manifest`, `yaml-manifest`, `toml-manifest` | `.md`, `.mdx`, `.txt`, `.rst`, `.json`, `.yml`, `.yaml`, `.toml` | Structural `text_*` relations (frontmatter, links, fences, sections, paragraphs), `glob_match`, `data_value`, `data_parse_error`, `anchor_decl`, `repo_file` drift locks |
 
 ## Agent CLI Guides
 

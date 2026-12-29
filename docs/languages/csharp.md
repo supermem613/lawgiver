@@ -1,6 +1,6 @@
 # C# Guide
 
-Lawgiver inspects C# source files with the built-in `csharp-ts` Tree-sitter extractor. C# has full coverage across all 18 cross-language code relations, including xUnit/NUnit/MSTest test normalization, `#pragma warning disable` and `[SuppressMessage]` suppressions, and `async`/`await` loop checks.
+Lawgiver inspects C# source files with the built-in `csharp-ts` Tree-sitter extractor. It supports xUnit/NUnit/MSTest test normalization, `#pragma warning disable` and `[SuppressMessage]` suppressions, and `async`/`await` loop checks.
 
 ## Extractor Summary
 
@@ -10,7 +10,7 @@ Lawgiver inspects C# source files with the built-in `csharp-ts` Tree-sitter extr
 | Domain | `code` |
 | `@lang` tag | `csharp` |
 | Extensions | `.cs` |
-| Cross-language coverage | 18 of 18 (`missingIn`: none) |
+| Cross-language gaps (`missingIn`) | `import_type`, `call_arg` |
 | Language-specific relations | None (uses cross-language code relations) |
 
 ## Supported Capabilities

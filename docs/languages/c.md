@@ -10,7 +10,7 @@ Lawgiver inspects C source files with the built-in `c-ts` Tree-sitter extractor 
 | Domain | `code` |
 | `@lang` tag | `c` |
 | Extensions | `.c`, `.h` (shared with `cpp`) |
-| Cross-language coverage | 17 of 18 (`missingIn`: `await_in_loop`) |
+| Cross-language gaps (`missingIn`) | `import_type`, `await_in_loop`, `call_arg` |
 | Language-specific relations | None (uses cross-language code relations) |
 
 ## How Shared `.h` Headers Work
@@ -36,6 +36,7 @@ See the [C++ Guide](cpp.md) for C++-specific features such as `co_await`.
 
 ### Known Coverage Gaps (`missingIn`)
 
+- `call_arg` and `import_type`: Only the Rust and TypeScript/JavaScript extractors emit these facts.
 - `await_in_loop`: Standard C has no `await` keyword, so `c-ts` does not emit `await_in_loop`.
 
 ## Quick Setup

@@ -2,7 +2,6 @@ use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
     REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_LINE_COUNT,
-    REL_TOML_PARSE_ERROR, REL_TOML_VALUE,
 };
 use lawgiver_core::CoreError;
 use toml_edit::{ImDocument, InlineTable, Item, Table, Value};
@@ -29,8 +28,6 @@ impl TomlExtractor {
                 REL_DATA_ARRAY_ITEM.into(),
                 REL_DATA_SCALAR.into(),
                 REL_DATA_PARSE_ERROR.into(),
-                REL_TOML_VALUE.into(),
-                REL_TOML_PARSE_ERROR.into(),
             ],
         }
     }
@@ -48,7 +45,7 @@ impl Extractor for TomlExtractor {
     }
 
     fn version(&self) -> &str {
-        "1"
+        "2"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -84,20 +81,14 @@ impl Extractor for TomlExtractor {
         match ImDocument::parse(input.source) {
             Ok(doc) => {
                 let root = convert_table(doc.as_table(), &lines, 1);
-                emit_data_documents(input.rel_path, Some(REL_TOML_VALUE), &[root], facts);
+                emit_data_documents(input.rel_path, &[root], facts);
             }
             Err(err) => {
                 let line = err
                     .span()
                     .map(|span| lines.line_of(span.start))
                     .unwrap_or(1);
-                emit_data_parse_error(
-                    input.rel_path,
-                    REL_TOML_PARSE_ERROR,
-                    line,
-                    err.message(),
-                    facts,
-                );
+                emit_data_parse_error(input.rel_path, line, err.message(), facts);
             }
         }
 
@@ -231,7 +222,7 @@ path = \"src/main.rs\"
         let facts = extract("Cargo.toml", src);
 
         assert!(facts.iter().any(|f| {
-            f.relation == REL_TOML_VALUE
+            f.relation == REL_DATA_VALUE
                 && f.args
                     == vec![
                         RawValue::str("Cargo.toml"),
@@ -266,7 +257,6 @@ path = \"src/main.rs\"
     #[test]
     fn reports_toml_parse_errors_with_line() {
         let facts = extract("Cargo.toml", "[package]\nname = \n");
-        assert!(facts.iter().any(|f| f.relation == REL_TOML_PARSE_ERROR));
         assert!(facts.iter().any(|f| {
             f.relation == REL_DATA_PARSE_ERROR && f.args.get(1) == Some(&RawValue::int(2))
         }));

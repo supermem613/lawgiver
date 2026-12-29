@@ -5,5 +5,5 @@
 @lang rust
 
 violation(F, L, C, M) :-
-    rust_macro_call(F, L, C, M, false),
+    macro_call(F, L, C, M, false),
     M == "println".

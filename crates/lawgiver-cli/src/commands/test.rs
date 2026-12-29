@@ -6,8 +6,7 @@ use std::time::Instant;
 
 use lawgiver_datalog::ast::LawProgram;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
-use lawgiver_extract::ExtractorRegistry;
-use lawgiver_laws::loader::{load_workspace_laws, LoadOptions};
+use lawgiver_laws::loader::{load_config_layers, load_workspace_laws, LoadOptions};
 
 use crate::commands::test_repro::{
     actual_sites, build_case_db, case_failure, collect_dir_files, compute_ratio, dedup_paths,
@@ -35,62 +34,77 @@ pub fn run<W: Write>(
     let law_filter: BTreeSet<String> = opts.laws.iter().cloned().collect();
     let mut law_pool: BTreeMap<String, LawProgram> = BTreeMap::new();
     let mut suite_paths: Vec<PathBuf> = Vec::new();
-    let mut registry = ExtractorRegistry::with_builtins();
+    let load_opts = LoadOptions {
+        repo_root: cwd.to_path_buf(),
+        config_path: opts.config.as_deref().map(|p| resolve_path(cwd, p)),
+        user_dir: None,
+        include_user_laws: !opts.no_user_laws,
+        filter_laws: opts.laws.clone(),
+    };
+    let settings = if opts.paths.is_empty() {
+        load_workspace_laws(&load_opts).map(|workspace| {
+            for loaded in workspace.law_set.laws {
+                law_pool.insert(loaded.program.id.clone(), loaded.program);
+            }
+            (
+                workspace.user_dir,
+                workspace.config,
+                workspace.untrusted_repo_extractors,
+            )
+        })
+    } else {
+        load_config_layers(&load_opts).map(|layers| {
+            (
+                layers.user_dir,
+                layers.config,
+                layers.untrusted_repo_extractors,
+            )
+        })
+    };
+    let (user_dir, config, untrusted) = match settings {
+        Ok(settings) => settings,
+        Err(err) => {
+            return write_err(
+                "test",
+                "law_load_error",
+                err.to_string(),
+                Some("Check lawgiver.toml and .dl law syntax.".into()),
+                started,
+                perf.finish(),
+                stdout,
+            )
+        }
+    };
+    let registry = match build_registry(
+        cwd,
+        &user_dir,
+        &config,
+        &untrusted,
+        opts.allow_repo_extractors,
+    ) {
+        Ok((reg, _)) => reg,
+        Err(err) => {
+            return write_err(
+                "test",
+                "extractor_error",
+                err,
+                Some("Check [extractors.*] entries in lawgiver.toml.".into()),
+                started,
+                perf.finish(),
+                stdout,
+            )
+        }
+    };
 
     if opts.paths.is_empty() {
-        let load_opts = LoadOptions {
-            repo_root: cwd.to_path_buf(),
-            config_path: opts.config.as_deref().map(|p| resolve_path(cwd, p)),
-            user_dir: None,
-            include_user_laws: !opts.no_user_laws,
-            filter_laws: opts.laws.clone(),
-        };
-        let workspace = match load_workspace_laws(&load_opts) {
-            Ok(w) => w,
-            Err(err) => {
-                return write_err(
-                    "test",
-                    "law_load_error",
-                    err.to_string(),
-                    Some("Check lawgiver.toml and .dl law syntax.".into()),
-                    started,
-                    perf.finish(),
-                    stdout,
-                );
-            }
-        };
-        registry = match build_registry(
-            cwd,
-            &workspace.user_dir,
-            &workspace.config,
-            &workspace.untrusted_repo_extractors,
-            opts.allow_repo_extractors,
-        ) {
-            Ok((reg, _)) => reg,
-            Err(err) => {
-                return write_err(
-                    "test",
-                    "extractor_error",
-                    err,
-                    Some("Check [extractors.*] entries in lawgiver.toml.".into()),
-                    started,
-                    perf.finish(),
-                    stdout,
-                );
-            }
-        };
-        for loaded in workspace.law_set.laws {
-            law_pool.insert(loaded.program.id.clone(), loaded.program);
-        }
-
         // Discover workspace and user *.test.toml suites.
         let mut search_dirs = vec![
             cwd.join(".lawgiver").join("tests"),
             cwd.join(".lawgiver").join("laws"),
         ];
         if !opts.no_user_laws {
-            search_dirs.push(workspace.user_dir.join("tests"));
-            search_dirs.push(workspace.user_dir.join("laws"));
+            search_dirs.push(user_dir.join("tests"));
+            search_dirs.push(user_dir.join("laws"));
         }
         for dir in search_dirs {
             if dir.is_dir() {
@@ -172,7 +186,7 @@ pub fn run<W: Write>(
 
         dedup_paths(&mut dl_paths);
         for dl in &dl_paths {
-            if let Err(err) = load_dl_into_pool(dl, cwd, &mut law_pool) {
+            if let Err(err) = load_dl_into_pool(dl, cwd, &config, &mut law_pool) {
                 return write_err(
                     "test",
                     "law_load_error",
@@ -337,7 +351,7 @@ pub fn run<W: Write>(
         }
         dedup_paths(&mut extra_dl);
         for dl in &extra_dl {
-            if let Err(err) = load_dl_into_pool(dl, cwd, &mut law_pool) {
+            if let Err(err) = load_dl_into_pool(dl, cwd, &config, &mut law_pool) {
                 return write_err(
                     "test",
                     "law_load_error",
@@ -360,26 +374,22 @@ pub fn run<W: Write>(
     // If explicit `.test.toml` files referenced laws from the active workspace without declaring
     // `laws = [...]`, fall back to workspace law loading.
     if !opts.paths.is_empty() && law_pool.is_empty() && !suites.is_empty() {
-        let load_opts = LoadOptions {
-            repo_root: cwd.to_path_buf(),
-            config_path: opts.config.as_deref().map(|p| resolve_path(cwd, p)),
-            user_dir: None,
-            include_user_laws: !opts.no_user_laws,
-            filter_laws: opts.laws.clone(),
+        let workspace = match load_workspace_laws(&load_opts) {
+            Err(err) => {
+                return write_err(
+                    "test",
+                    "law_load_error",
+                    err.to_string(),
+                    None,
+                    started,
+                    perf.finish(),
+                    stdout,
+                )
+            }
+            Ok(workspace) => workspace,
         };
-        if let Ok(workspace) = load_workspace_laws(&load_opts) {
-            if let Ok((reg, _)) = build_registry(
-                cwd,
-                &workspace.user_dir,
-                &workspace.config,
-                &workspace.untrusted_repo_extractors,
-                opts.allow_repo_extractors,
-            ) {
-                registry = reg;
-            }
-            for loaded in workspace.law_set.laws {
-                law_pool.insert(loaded.program.id.clone(), loaded.program);
-            }
+        for loaded in workspace.law_set.laws {
+            law_pool.insert(loaded.program.id.clone(), loaded.program);
         }
     }
 
@@ -1376,7 +1386,7 @@ expected_lines = [1]
 
     #[test]
     fn resolve_case_file_prefers_case_then_suite_then_lang_default() {
-        let registry = ExtractorRegistry::with_builtins();
+        let registry = lawgiver_extract::ExtractorRegistry::with_builtins();
         assert_eq!(
             resolve_case_file(Some("a.rs"), Some("b.rs"), Some("ts"), &registry, "code").unwrap(),
             "a.rs"

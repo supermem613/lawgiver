@@ -6,10 +6,10 @@ Lawgiver enforces policies on documentation, agent skill/guidance Markdown (`SKI
 
 | Extractor | Domain | `@lang` tag | Extensions | Relations Emitted |
 |---|---|---|---|---|
-| `text-markdown` | `text` | `text` | `.md`, `.mdx`, `.txt`, `.rst` | `file`, `line_count`, `text_line`, `md_frontmatter`, `md_frontmatter_error`, `md_link`, `md_code_span`, `md_fence`, `md_section`, `md_paragraph` |
-| `json-manifest` | `data` | `json` | `.json` | `file`, `line_count`, `data_value`, `data_doc`, `data_field`, `data_array_item`, `data_scalar`, `data_parse_error`, `json_value`, `json_parse_error` |
-| `yaml-manifest` | `data` | `yaml` | `.yml`, `.yaml` | `file`, `line_count`, `data_value`, `data_doc`, `data_field`, `data_array_item`, `data_scalar`, `data_parse_error`, `yaml_value`, `yaml_parse_error`, `yaml_anchor` |
-| `toml-manifest` | `data` | `toml` | `.toml` | `file`, `line_count`, `data_value`, `data_doc`, `data_field`, `data_array_item`, `data_scalar`, `data_parse_error`, `toml_value`, `toml_parse_error` |
+| `text-markdown` | `text` | `text` | `.md`, `.mdx`, `.txt`, `.rst` | `file`, `line_count`, `text_line`, `text_frontmatter`, `text_frontmatter_error`, `text_link`, `text_code_span`, `text_fence`, `text_section`, `text_paragraph` |
+| `json-manifest` | `data` | `json` | `.json`, `.jsonc` | `file`, `line_count`, `data_value`, `data_doc`, `data_field`, `data_array_item`, `data_scalar`, `data_parse_error` |
+| `yaml-manifest` | `data` | `yaml` | `.yml`, `.yaml` | `file`, `line_count`, `data_value`, `data_doc`, `data_field`, `data_array_item`, `data_scalar`, `data_parse_error`, `anchor_decl` |
+| `toml-manifest` | `data` | `toml` | `.toml` | `file`, `line_count`, `data_value`, `data_doc`, `data_field`, `data_array_item`, `data_scalar`, `data_parse_error` |
 
 None of these extractors embed hardcoded prose rules, skill schemas, or manifest policies. All style checks, skill linting rules, CI guards, and manifest integrity checks are expressed in `.dl` laws.
 
@@ -18,11 +18,11 @@ None of these extractors embed hardcoded prose rules, skill schemas, or manifest
 `text-markdown` emits both flat line facts and structured Markdown facts:
 
 - `text_line(File, Line, Kind, Text)`: Non-empty lines outside fenced code blocks (`Kind` is `"heading"` or `"prose"`, inline backtick code spans stripped).
-- `md_frontmatter(File, Key, Value, Line)` and `md_frontmatter_error(File, Line, Error)`: Leading YAML frontmatter scalars and list items, plus unclosed or malformed frontmatter diagnostics.
-- `md_link(File, Line, Kind, Text, Target)`: Markdown links (`Kind` is `"link"` or `"image"`). Join relative targets with `!repo_file(...)` to catch dead links.
-- `md_code_span(File, Line, Text)` and `md_code_fence(File, StartLine, EndLine, Lang, Content)`: Inline code spans and fenced code blocks so laws can inspect shell examples or forbidden commands inside skills without polluting prose checks.
-- `md_section(File, Level, Heading, StartLine, EndLine)` and `md_paragraph(File, Line, CharLen)`: Section spans and paragraph byte/char lengths for context-budget rules on `SKILL.md`, `CLAUDE.md`, and `AGENTS.md`.
-- Combine `md_*` relations with `glob_match(File, "**/SKILL.md")` to scope laws cleanly. Run `lawgiver doctor` to catch `W110` contradictions where guidance docs recommend a command blocked by an active hook law.
+- `text_frontmatter(File, Line, Key, Value)` and `text_frontmatter_error(File, Line, Error)`: Leading YAML frontmatter scalars and list items, plus unclosed or malformed frontmatter diagnostics.
+- `text_link(File, Line, Label, Target, ResolvedPath)`: Local links and `@path` includes. Use `!repo_file(ResolvedPath)` to catch dead links.
+- `text_code_span(File, Line, Text)` and `text_fence(File, Line, Indent, Lang, Content)`: Inline code spans and fenced code blocks.
+- `text_section(File, Line, Heading)` and `text_paragraph(File, Line, Hash, Text)`: Active headings and normalized paragraphs.
+- Combine `text_*` relations with `glob_match(File, "**/SKILL.md")` to scope laws cleanly. Run `lawgiver doctor` to catch `W110` contradictions where guidance docs recommend a command blocked by an active hook law.
 
 ### Example prose law: ban em-dashes and placeholders in docs
 
@@ -40,15 +40,15 @@ violation(File, Line, 1, "em-dash") :-
 
 ## Structured Data Capabilities (`json-manifest`, `yaml-manifest`, `toml-manifest`)
 
-All three structured-data extractors share a unified line-accurate indexed tree schema plus format-specific flattened relations:
+All three structured-data extractors share indexed tree and flattened value relations:
 
 - `data_doc(File, Line, DocIndex, RootPath, Kind)`: Document roots (`$` for doc 0, `doc[N]` for subsequent multi-doc YAML documents).
 - `data_field(File, Line, ObjPath, Key, ChildPath, Kind)`: Object/table key-value entries with exact 1-based key line numbers and indexed paths (for example `paths[0]` -> `owner_files` -> `paths[0].owner_files`).
 - `data_array_item(File, Line, ArrayPath, Index, ItemPath, Kind)`: Indexed array/sequence elements (`paths[0]`, `jobs.ci.steps[2]`), enabling per-entry sibling joins across fields of the same element.
 - `data_scalar(File, Line, NodePath, Value, Type)`: Typed leaf scalars (`string`, `int`, `float`, `bool`, `null`, `datetime`) with exact 1-based line numbers.
-- `data_value(File, KeyPath, Value)` and `<json|yaml|toml>_value(File, KeyPath, Value)`: Flattened wildcard key paths (`paths[].owner_files[]`, `jobs.ci.steps[].run`, `dependencies.serde.version`) for concise queries.
-- `data_parse_error(File, Line, Error)` and `<json|yaml|toml>_parse_error(File, Error)`: Emitted when a manifest fails to parse so broken configs fail closed.
-- `yaml_anchor(File, Line, NodePath, Name)`: YAML anchor definitions (`&base`). `yaml-manifest` also expands aliases (`*base`) and YAML merge keys (`<<: *base` and `<<: [*a, *b]`) with explicit key override precedence and multi-document stream support.
+- `data_value(File, KeyPath, Value)`: Flattened wildcard key paths (`paths[].owner_files[]`, `jobs.ci.steps[].run`, `dependencies.serde.version`). JSON retains number spelling and distinct values for duplicate keys. Use `data_scalar` for nulls.
+- `data_parse_error(File, Line, Error)`: Emitted when a manifest fails to parse so broken configs fail closed.
+- `anchor_decl(File, Line, NodePath, Name)`: YAML anchor definitions (`&base`). `yaml-manifest` also expands aliases (`*base`) and YAML merge keys (`<<: *base` and `<<: [*a, *b]`) with explicit key override precedence and multi-document stream support.
 
 Because the engine also emits `repo_file(RelPath)` and `git_changed_file(File, Status)` (supporting `-r <git-ref>` and `-G <csv>`), laws can join structured data paths against live workspace files and PR diffs to enforce registry integrity, drift locks, CI anti-bypass guards, and `Cargo.toml`/`pyproject.toml` dependency policies.
 

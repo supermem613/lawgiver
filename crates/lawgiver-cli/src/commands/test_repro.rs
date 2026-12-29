@@ -1098,12 +1098,15 @@ pub(crate) fn round4(v: f64) -> f64 {
 pub(crate) fn load_dl_into_pool(
     file: &Path,
     cwd: &Path,
+    config: &lawgiver_laws::config::LawgiverConfig,
     pool: &mut BTreeMap<String, LawProgram>,
 ) -> Result<(), String> {
     let label = display_rel(cwd, file);
     let content = fs::read_to_string(file).map_err(|e| format!("failed to read `{label}`: {e}"))?;
     let parsed = parse_laws(&content).map_err(|e| format!("{label}: {e}"))?;
     for prog in parsed {
+        lawgiver_laws::loader::validate_fact_references(&prog, &label, config)
+            .map_err(|e| e.to_string())?;
         evaluate_law(&prog, &FactDatabase::new())
             .map_err(|e| format!("{label} ({}): {e}", prog.id))?;
         pool.insert(prog.id.clone(), prog);

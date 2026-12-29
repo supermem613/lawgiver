@@ -21,7 +21,7 @@ pub const SHADOW_LOG_SCHEMA_VERSION: u32 = 1;
 /// Current supported schema version for fact cache keys and `repo.json` backlinks.
 pub const CACHE_SCHEMA_VERSION: u32 = 1;
 /// Current supported schema version for the fact relation catalog.
-pub const FACT_SCHEMA_VERSION: u32 = 1;
+pub const FACT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,6 +102,6 @@ mod tests {
         assert_eq!(versions.session_state, 1);
         assert_eq!(versions.shadow_log, 1);
         assert_eq!(versions.cache, 1);
-        assert_eq!(versions.fact_schema, 1);
+        assert_eq!(versions.fact_schema, 2);
     }
 }

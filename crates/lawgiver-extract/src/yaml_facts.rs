@@ -2,9 +2,8 @@ use std::collections::HashMap;
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
-    RawValue, RelationDomain, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
+    RawValue, RelationDomain, REL_ANCHOR_DECL, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
     REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_LINE_COUNT,
-    REL_YAML_ANCHOR, REL_YAML_PARSE_ERROR, REL_YAML_VALUE,
 };
 use lawgiver_core::CoreError;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
@@ -74,9 +73,7 @@ impl YamlExtractor {
                 REL_DATA_ARRAY_ITEM.into(),
                 REL_DATA_SCALAR.into(),
                 REL_DATA_PARSE_ERROR.into(),
-                REL_YAML_VALUE.into(),
-                REL_YAML_PARSE_ERROR.into(),
-                REL_YAML_ANCHOR.into(),
+                REL_ANCHOR_DECL.into(),
             ],
         }
     }
@@ -94,7 +91,7 @@ impl Extractor for YamlExtractor {
     }
 
     fn version(&self) -> &str {
-        "2"
+        "3"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -128,10 +125,10 @@ impl Extractor for YamlExtractor {
 
         match parse_yaml_documents(input.source) {
             Ok(docs) => {
-                emit_data_documents(input.rel_path, Some(REL_YAML_VALUE), &docs, facts);
+                emit_data_documents(input.rel_path, &docs, facts);
             }
             Err((line, msg)) => {
-                emit_data_parse_error(input.rel_path, REL_YAML_PARSE_ERROR, line, &msg, facts);
+                emit_data_parse_error(input.rel_path, line, &msg, facts);
             }
         }
 
@@ -656,7 +653,7 @@ jobs:
         let facts = extract(".github/workflows/ci.yml", src);
 
         assert!(facts.iter().any(|f| {
-            f.relation == REL_YAML_VALUE
+            f.relation == REL_DATA_VALUE
                 && f.args
                     == vec![
                         RawValue::str(".github/workflows/ci.yml"),
@@ -707,7 +704,7 @@ metadata:
         let facts = extract("deploy.yaml", src);
 
         assert!(facts.iter().any(|f| {
-            f.relation == REL_YAML_ANCHOR && f.args.get(3) == Some(&RawValue::str("base"))
+            f.relation == REL_ANCHOR_DECL && f.args.get(3) == Some(&RawValue::str("base"))
         }));
         // Merged key inherited from *base
         assert!(facts.iter().any(|f| {
@@ -738,7 +735,6 @@ metadata:
     #[test]
     fn reports_yaml_parse_errors_with_line_number() {
         let facts = extract("broken.yml", "a: [1, 2\nb: 3\n");
-        assert!(facts.iter().any(|f| f.relation == REL_YAML_PARSE_ERROR));
         assert!(facts.iter().any(|f| f.relation == REL_DATA_PARSE_ERROR));
     }
 
@@ -791,7 +787,6 @@ e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
 f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
 ";
         let facts = extract("bomb.yml", bomb);
-        assert!(facts.iter().any(|f| f.relation == REL_YAML_PARSE_ERROR));
         assert!(facts.iter().any(|f| f.relation == REL_DATA_PARSE_ERROR));
     }
 
@@ -804,7 +799,6 @@ f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
             .join(", ");
         let big_yaml = format!("seed: &big \"{chunk}\"\nexpanded: [{aliases}]\n");
         let big_facts = extract("big.yml", &big_yaml);
-        assert!(big_facts.iter().any(|f| f.relation == REL_YAML_PARSE_ERROR));
         assert!(big_facts.iter().any(|f| f.relation == REL_DATA_PARSE_ERROR));
 
         // Distinct YAML key types (`1` int vs `"1"` string) that stringify identically must
@@ -813,16 +807,10 @@ f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
         let collide_facts = extract("collide.yml", collide);
         assert!(collide_facts
             .iter()
-            .any(|f| f.relation == REL_YAML_PARSE_ERROR));
-        assert!(collide_facts
-            .iter()
             .any(|f| f.relation == REL_DATA_PARSE_ERROR));
 
         let merge_collide = "base: &b\n  1: int-val\ntarget:\n  <<: *b\n  \"1\": str-val\n";
         let merge_collide_facts = extract("merge_collide.yml", merge_collide);
-        assert!(merge_collide_facts
-            .iter()
-            .any(|f| f.relation == REL_YAML_PARSE_ERROR));
         assert!(merge_collide_facts
             .iter()
             .any(|f| f.relation == REL_DATA_PARSE_ERROR));
@@ -833,16 +821,10 @@ f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
         assert!(seq_key_facts.iter().any(|f| {
             f.relation == REL_DATA_PARSE_ERROR && f.args.get(1) == Some(&RawValue::Int(1))
         }));
-        assert!(seq_key_facts
-            .iter()
-            .any(|f| f.relation == REL_YAML_PARSE_ERROR));
 
         let map_key_facts = extract("map_key.yml", "ok: 1\n{a: 1}: x\n{b: 2}: y\n");
         assert!(map_key_facts.iter().any(|f| {
             f.relation == REL_DATA_PARSE_ERROR && f.args.get(1) == Some(&RawValue::Int(2))
         }));
-        assert!(map_key_facts
-            .iter()
-            .any(|f| f.relation == REL_YAML_PARSE_ERROR));
     }
 }

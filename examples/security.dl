@@ -7,7 +7,7 @@
 @lang rust
 
 violation(File, Line, Col, Kind) :-
-    rust_unsafe(File, Line, Col, Kind),
+    unsafe_site(File, Line, Col, Kind),
     !contains(File, "ffi"),
     !contains(File, "windows").
 
@@ -76,6 +76,6 @@ violation(File, Line, Col, Val) :-
 @lang ts
 
 violation(File, Line, Col, Attr) :-
-    ts_jsx_attr(File, Line, Col, _, Attr, _),
+    jsx_attr(File, Line, Col, _, Attr, _),
     Attr == "dangerouslySetInnerHTML",
     !contains(File, "sanitizer").

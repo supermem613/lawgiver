@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
-use lawgiver_core::facts::{RawValue, REL_MD_CODE_SPAN, REL_MD_FENCE};
+use lawgiver_core::facts::{RawValue, REL_TEXT_CODE_SPAN, REL_TEXT_FENCE};
 use lawgiver_core::finding::{LawLayer, Severity};
 use lawgiver_core::schema::ArtifactVersions;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
@@ -335,14 +335,14 @@ fn check_guidance_hook_conflicts(cwd: &Path, ws: &LoadedWorkspaceLaws) -> Vec<St
             source: &content,
             content_hash: "",
         };
-        let mut facts = FactSink::new(&|rel| rel == REL_MD_CODE_SPAN || rel == REL_MD_FENCE);
+        let mut facts = FactSink::new(&|rel| rel == REL_TEXT_CODE_SPAN || rel == REL_TEXT_FENCE);
         if extractor.extract(&input, &mut facts).is_err() {
             continue;
         }
 
         let mut candidates: Vec<(i64, String)> = Vec::new();
         for fact in facts.into_facts() {
-            if fact.relation == REL_MD_CODE_SPAN {
+            if fact.relation == REL_TEXT_CODE_SPAN {
                 if let (Some(RawValue::Int(line)), Some(RawValue::Str(span))) =
                     (fact.args.get(1), fact.args.get(2))
                 {
@@ -357,7 +357,7 @@ fn check_guidance_hook_conflicts(cwd: &Path, ws: &LoadedWorkspaceLaws) -> Vec<St
                         candidates.push((*line, span.clone()));
                     }
                 }
-            } else if fact.relation == REL_MD_FENCE {
+            } else if fact.relation == REL_TEXT_FENCE {
                 if let (
                     Some(RawValue::Int(start_line)),
                     Some(RawValue::Str(lang)),

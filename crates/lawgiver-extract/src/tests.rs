@@ -123,6 +123,77 @@ fn assert_extractor_coverage(ext: &dyn Extractor, rel_path: &str, samples: &[&st
 }
 
 #[test]
+fn call_arg_distinguishes_integer_and_fractional_literals_across_languages() {
+    let samples: [(&dyn Extractor, &str, &str); 2] = [
+        (
+            &TsExtractor::new(),
+            "app.ts",
+            "put(-1, 1.5, -1.5, 1.0, 1e2, -(2), -(-3), 0xFE, 1E-2);",
+        ),
+        (
+            &RustExtractor::new(),
+            "lib.rs",
+            "fn f() { put(-1, 1.5, -1.5, 1.0, 1e2, -(2), -(-3), 0xFE, 1f32); }",
+        ),
+    ];
+    for (ext, rel_path, source) in samples {
+        let facts = ext
+            .extract_all(&ExtractInput {
+                rel_path,
+                abs_path: Path::new(rel_path),
+                source,
+                content_hash: "test",
+            })
+            .unwrap();
+        let args: Vec<_> = facts
+            .iter()
+            .filter(|fact| fact.relation == "call_arg")
+            .map(|fact| &fact.args[5])
+            .collect();
+        let expected = [
+            "int", "expr", "expr", "expr", "expr", "int", "expr", "int", "expr",
+        ]
+        .map(RawValue::str);
+        assert_eq!(args, expected.each_ref(), "{rel_path}");
+    }
+}
+
+#[test]
+fn call_arg_describes_syntax_not_resolved_names_or_values() {
+    let rust = RustExtractor::new();
+    let ts = TsExtractor::new();
+    let samples: [(&dyn Extractor, &str, &str, &str); 2] = [
+        (&rust, "lib.rs", "\u{feff}#!/usr/bin/env rust-script\nuse m::VALUE as local;\nfn f() { put(local, obj.inner.key, get().key, a + b, 0xFEu8, 'c'); }", "'c'"),
+        (&ts, "app.ts", "import { VALUE as local } from 'm'; put(local, obj['inner'].key, get().key, a + b, 0xFE, ...rest);", "...rest"),
+    ];
+    for (ext, rel_path, source, special) in samples {
+        let facts = ext
+            .extract_all(&ExtractInput {
+                rel_path,
+                abs_path: Path::new(rel_path),
+                source,
+                content_hash: "test",
+            })
+            .unwrap();
+        let args: Vec<_> = facts
+            .iter()
+            .filter(|fact| fact.relation == "call_arg" && fact.args[3] == RawValue::str("put"))
+            .map(|fact| &fact.args[5..7])
+            .collect();
+        let expected = [
+            ("ident", "local"),
+            ("path", "obj.inner.key"),
+            ("expr", "get().key"),
+            ("expr", "a + b"),
+            ("int", "0xFE"),
+            ("expr", special),
+        ]
+        .map(|(kind, text)| [RawValue::str(kind), RawValue::str(text)]);
+        assert_eq!(args, expected, "{rel_path}");
+    }
+}
+
+#[test]
 fn ts_static_members_preserve_dotted_call_facts_under_demand() {
     let dotted = r#"function run(items) {
   items.map(item =>
@@ -158,8 +229,8 @@ fn ts_static_members_preserve_dotted_call_facts_under_demand() {
                         | "call_edge"
                         | "call_site"
                         | "loop_call"
-                        | "ts_call_arg"
-                        | "ts_global_access"
+                        | "call_arg"
+                        | "global_object_member"
                         | "ignored_test"
                 )
             })
@@ -363,7 +434,7 @@ let label = "hello";
 println!("{}", label);
 for _ in 0..2 {
     let _ = helper(label);
-    let _ = label.len();
+    let _ = label.trim().len();
     let _ = async_step().await;
 }
 unsafe {
@@ -582,11 +653,44 @@ run()
 }
 
 #[test]
+fn catalog_names_do_not_start_with_code_producer_tags() {
+    let matrix = builtin_capability_matrix();
+    let mut languages = BTreeSet::from(["javascript", "typescript", "js"]);
+    for ext in &matrix.extractors {
+        if ext.domain == lawgiver_core::facts::RelationDomain::Code {
+            languages.insert(ext.language.as_str());
+        }
+    }
+    let violations: Vec<_> = matrix
+        .relations
+        .iter()
+        .filter(|rel| {
+            rel.name
+                .split_once('_')
+                .is_some_and(|(prefix, _)| languages.contains(prefix))
+        })
+        .map(|rel| rel.name)
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "producer prefix in fact names: {violations:?}"
+    );
+}
+
+#[test]
 fn capability_matrix_covers_every_catalog_relation_and_surfaces_gaps() {
     let matrix = builtin_capability_matrix();
     assert_eq!(matrix.domains.len(), 5);
     assert_eq!(matrix.extractors.len(), 11);
     assert_eq!(matrix.relations.len(), RELATION_CATALOG.len());
+
+    let args = matrix
+        .relations
+        .iter()
+        .find(|r| r.name == "call_arg")
+        .unwrap();
+    assert_eq!(args.supported_by, ["rust-syn", "ts-oxc"]);
+    assert_eq!(args.missing_in, ["c-ts", "cpp-ts", "csharp-ts", "scala-ts"]);
 
     for rel_name in [
         "data_value",

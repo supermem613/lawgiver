@@ -9,13 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSites as Sites};
 use lawgiver_core::facts::{
-    RawValue, RelationDomain, REL_ATTR, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_EDGE, REL_CALL_SITE,
-    REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_IGNORED_TEST, REL_IMPORT,
-    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
-    REL_METHOD_CALL, REL_RUST_ATTR_OWNER, REL_RUST_CALL_ARG, REL_RUST_CONST, REL_RUST_DEF,
-    REL_RUST_GLOB_EXPORT, REL_RUST_MACRO_CALL, REL_RUST_METHOD_CHAIN, REL_RUST_MOD,
-    REL_RUST_MOD_STEM, REL_RUST_PATH_REF, REL_RUST_STRUCT_DEF, REL_RUST_UNIT_RETURN,
-    REL_RUST_UNSAFE, REL_STRING_LIT, REL_SUPPRESSION, REL_TEST_FN,
+    RawValue, RelationDomain, REL_ATTR, REL_ATTR_OWNER, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_ARG,
+    REL_CALL_EDGE, REL_CALL_SITE, REL_COMMENT, REL_CONST_DEF, REL_DEF, REL_EXPORT, REL_FILE,
+    REL_FN_META, REL_GLOB_EXPORT, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL, REL_IMPORT_TYPE,
+    REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_MACRO_CALL, REL_METHOD_CALL,
+    REL_METHOD_CHAIN, REL_METHOD_CHAIN_LINK, REL_MODULE_DECL, REL_MODULE_STEM, REL_PATH_REF,
+    REL_STRING_LIT, REL_STRUCT_DEF, REL_SUPPRESSION, REL_SYMBOL_DECL, REL_TEST_FN, REL_UNIT_RETURN,
+    REL_UNSAFE_SITE,
 };
 use lawgiver_core::CoreError;
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -55,19 +55,20 @@ impl RustExtractor {
                 REL_TEST_FN.into(),
                 REL_SUPPRESSION.into(),
                 REL_IGNORED_TEST.into(),
-                REL_RUST_UNSAFE.into(),
-                REL_RUST_GLOB_EXPORT.into(),
-                REL_RUST_UNIT_RETURN.into(),
-                REL_RUST_MACRO_CALL.into(),
-                REL_RUST_STRUCT_DEF.into(),
-                REL_RUST_CONST.into(),
-                REL_RUST_DEF.into(),
-                REL_RUST_MOD.into(),
-                REL_RUST_MOD_STEM.into(),
-                REL_RUST_ATTR_OWNER.into(),
-                REL_RUST_CALL_ARG.into(),
-                REL_RUST_METHOD_CHAIN.into(),
-                REL_RUST_PATH_REF.into(),
+                REL_UNSAFE_SITE.into(),
+                REL_GLOB_EXPORT.into(),
+                REL_UNIT_RETURN.into(),
+                REL_MACRO_CALL.into(),
+                REL_STRUCT_DEF.into(),
+                REL_CONST_DEF.into(),
+                REL_SYMBOL_DECL.into(),
+                REL_MODULE_DECL.into(),
+                REL_MODULE_STEM.into(),
+                REL_ATTR_OWNER.into(),
+                REL_CALL_ARG.into(),
+                REL_METHOD_CHAIN.into(),
+                REL_METHOD_CHAIN_LINK.into(),
+                REL_PATH_REF.into(),
             ]),
         }
     }
@@ -85,7 +86,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "17"
+        "19"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -140,24 +141,31 @@ impl Extractor for RustExtractor {
 
         let test_path = is_test_path(input.rel_path);
         let contexts = crate::source::TestContexts::new(input.rel_path, facts);
+        // syn::parse_file removes the BOM and shebang before tokenizing.
+        let source = input
+            .source
+            .strip_prefix('\u{feff}')
+            .unwrap_or(input.source);
         let mut visitor = RustVisitor {
             rel_path: input.rel_path,
+            source: &source[syntax.shebang.as_ref().map_or(0, String::len)..],
             sites: crate::source::CallSites::new(facts),
-            needs_attr_owner: facts.wants_any(&[REL_RUST_ATTR_OWNER]),
+            needs_method_receiver: facts.wants_any(&[REL_METHOD_CHAIN_LINK]),
+            needs_attr_owner: facts.wants_any(&[REL_ATTR_OWNER]),
             needs_attr_details: facts.wants_any(&[REL_ATTR, REL_SUPPRESSION, REL_IGNORED_TEST]),
-            inline_mod_dir: facts.wants_any(&[REL_RUST_MOD_STEM]).then(String::new),
+            inline_mod_dir: facts.wants_any(&[REL_MODULE_STEM]).then(String::new),
             needs_test_context: contexts.wants(Sites::ALL)
                 || facts.wants_any(&[
                     REL_CALL,
                     REL_METHOD_CALL,
                     REL_LOOP_CALL,
                     REL_IMPORT_TYPE,
-                    REL_RUST_MACRO_CALL,
-                    REL_RUST_CONST,
-                    REL_RUST_DEF,
-                    REL_RUST_MOD,
-                    REL_RUST_CALL_ARG,
-                    REL_RUST_METHOD_CHAIN,
+                    REL_MACRO_CALL,
+                    REL_CONST_DEF,
+                    REL_SYMBOL_DECL,
+                    REL_MODULE_DECL,
+                    REL_CALL_ARG,
+                    REL_METHOD_CHAIN,
                 ]),
             contexts,
             imports: (!test_path && facts.wants(REL_IMPORT_TYPE)).then(ImportContexts::default),
@@ -201,7 +209,9 @@ struct ImportContexts {
 
 struct RustVisitor<'a, 'n> {
     rel_path: &'a str,
+    source: &'a str,
     facts: &'a mut FactSink<'n>,
+    needs_method_receiver: bool,
     needs_attr_owner: bool,
     needs_attr_details: bool,
     needs_test_context: bool,
@@ -240,7 +250,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         for attr in attrs {
             let (line, col) = Self::line_col(attr.pound_token.span);
             if let Some((owner_line, owner_col)) = owner {
-                self.facts.push(REL_RUST_ATTR_OWNER, || {
+                self.facts.push(REL_ATTR_OWNER, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
@@ -321,7 +331,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         if self.needs_test_context {
             self.context.restrict(attrs);
         }
-        if !self.facts.wants(REL_RUST_PATH_REF) {
+        if !self.facts.wants(REL_PATH_REF) {
             return saved;
         }
         for attr in attrs {
@@ -344,12 +354,12 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
     }
 
     fn push_path_ref(&mut self, span: Span, path: &str, context: &str, is_borrowed: bool) {
-        if !self.facts.wants(REL_RUST_PATH_REF) {
+        if !self.facts.wants(REL_PATH_REF) {
             return;
         }
         let (line, col) = Self::line_col(span);
         let cfg = self.cfg_guard_string();
-        self.facts.push(REL_RUST_PATH_REF, || {
+        self.facts.push(REL_PATH_REF, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -395,9 +405,9 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         });
     }
 
-    fn push_rust_def(&mut self, span: Span, name: &str, kind: &str, vis: &syn::Visibility) {
+    fn push_symbol_decl(&mut self, span: Span, name: &str, kind: &str, vis: &syn::Visibility) {
         let (line, col) = Self::line_col(span);
-        self.facts.push(REL_RUST_DEF, || {
+        self.facts.push(REL_SYMBOL_DECL, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -410,94 +420,60 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         });
     }
 
-    fn classify_arg(&self, expr: &syn::Expr) -> (&'static str, String) {
+    fn arg_path(expr: &syn::Expr) -> Option<String> {
         match expr {
-            syn::Expr::Paren(p) => self.classify_arg(&p.expr),
-            syn::Expr::Group(g) => self.classify_arg(&g.expr),
-            syn::Expr::Lit(expr_lit) => match &expr_lit.lit {
-                syn::Lit::Str(s) => ("string", s.value()),
-                syn::Lit::Int(i) => ("int", i.base10_digits().to_owned()),
-                syn::Lit::Bool(b) => ("bool", if b.value { "true" } else { "false" }.to_owned()),
-                syn::Lit::Float(f) => ("expr", f.base10_digits().to_owned()),
-                syn::Lit::Char(c) => ("string", c.value().to_string()),
-                _ => ("expr", "<lit>".to_owned()),
-            },
-            syn::Expr::Path(p) => {
-                if p.path.segments.len() == 1 && p.path.leading_colon.is_none() {
-                    let ident = p.path.segments[0].ident.to_string();
-                    if let Some(expanded) = self.use_aliases.get(&ident) {
-                        ("path", expanded.clone())
-                    } else {
-                        ("ident", ident)
-                    }
-                } else {
-                    ("path", self.resolve_path(&p.path))
+            syn::Expr::Paren(p) => Self::arg_path(&p.expr),
+            syn::Expr::Group(g) => Self::arg_path(&g.expr),
+            syn::Expr::Path(p) if p.qself.is_none() => Some(path_to_string(&p.path)),
+            syn::Expr::Field(f) => {
+                let syn::Member::Named(member) = &f.member else {
+                    return None;
+                };
+                let mut path = Self::arg_path(&f.base)?;
+                path.push('.');
+                path.push_str(&member.to_string());
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
+    fn classify_arg(expr: &syn::Expr) -> Option<(&'static str, String)> {
+        match expr {
+            syn::Expr::Paren(p) => Self::classify_arg(&p.expr),
+            syn::Expr::Group(g) => Self::classify_arg(&g.expr),
+            syn::Expr::Lit(lit) => match &lit.lit {
+                syn::Lit::Str(s) => Some(("string", s.value())),
+                syn::Lit::Bool(b) => Some(("bool", b.value.to_string())),
+                syn::Lit::Int(i) if !matches!(i.suffix(), "f32" | "f64") => {
+                    let mut text = i.to_string();
+                    text.truncate(text.len() - i.suffix().len());
+                    Some(("int", text))
                 }
+                _ => None,
+            },
+            syn::Expr::Path(p) if p.qself.is_none() && p.path.get_ident().is_some() => {
+                Some(("ident", p.path.segments[0].ident.to_string()))
             }
             syn::Expr::Reference(r) => {
-                let (kind, text) = self.classify_arg(&r.expr);
-                if kind == "string" {
-                    ("string", text)
-                } else {
-                    let mut_kw = if r.mutability.is_some() { "mut " } else { "" };
-                    ("expr", format!("&{mut_kw}{text}"))
-                }
+                Self::classify_arg(&r.expr).filter(|(kind, _)| *kind == "string")
             }
-            syn::Expr::Field(f) => {
-                let base = self.classify_arg(&f.base).1;
-                let member = match &f.member {
-                    syn::Member::Named(id) => id.to_string(),
-                    syn::Member::Unnamed(idx) => idx.index.to_string(),
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
+                let ("int", text) = Self::classify_arg(&u.expr)? else {
+                    return None;
                 };
-                ("expr", format!("{base}.{member}"))
+                (!text.starts_with('-')).then(|| ("int", format!("-{text}")))
             }
-            syn::Expr::Call(c) => {
-                let callee = if let syn::Expr::Path(p) = c.func.as_ref() {
-                    self.resolve_path(&p.path)
-                } else {
-                    "<call>".to_owned()
-                };
-                ("expr", format!("{callee}(...)"))
-            }
-            syn::Expr::MethodCall(m) => (
-                "expr",
-                format!("{}.{}()", receiver_hint(&m.receiver), m.method),
-            ),
-            syn::Expr::Macro(m) => ("expr", format!("{}!(...)", path_to_string(&m.mac.path))),
-            syn::Expr::Array(a) => {
-                let elems: Vec<String> = a.elems.iter().map(|e| self.classify_arg(e).1).collect();
-                ("expr", format!("[{}]", elems.join(", ")))
-            }
-            syn::Expr::Unary(u) => {
-                let inner = self.classify_arg(&u.expr).1;
-                let op = match u.op {
-                    syn::UnOp::Not(_) => "!",
-                    syn::UnOp::Neg(_) => "-",
-                    syn::UnOp::Deref(_) => "*",
-                    _ => "",
-                };
-                ("expr", format!("{op}{inner}"))
-            }
-            _ => ("expr", "<expr>".to_owned()),
+            _ => Self::arg_path(expr).map(|path| ("path", path)),
         }
     }
 
     fn resolve_method_chain(&self, expr: &syn::Expr, method: &str) -> (String, String) {
         let mut methods = vec![method.to_owned()];
-        let mut cursor = expr;
-        loop {
-            match cursor {
-                syn::Expr::MethodCall(m) => {
-                    methods.push(m.method.to_string());
-                    cursor = &m.receiver;
-                }
-                syn::Expr::Try(t) => cursor = &t.expr,
-                syn::Expr::Paren(p) => cursor = &p.expr,
-                syn::Expr::Group(g) => cursor = &g.expr,
-                syn::Expr::Reference(r) => cursor = &r.expr,
-                syn::Expr::Await(a) => cursor = &a.base,
-                _ => break,
-            }
+        let mut cursor = chain_receiver(expr);
+        while let syn::Expr::MethodCall(m) = cursor {
+            methods.push(m.method.to_string());
+            cursor = chain_receiver(&m.receiver);
         }
         methods.reverse();
         let root = match cursor {
@@ -519,22 +495,33 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         (root, full_chain)
     }
 
-    fn emit_call_args<'b>(
+    fn emit_call_args(
         &mut self,
         line: i64,
         col: i64,
         callee: &str,
-        args: impl Iterator<Item = &'b syn::Expr>,
+        args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
+        parens: &syn::token::Paren,
     ) {
-        if !self.facts.wants(REL_RUST_CALL_ARG) {
+        if !self.facts.wants(REL_CALL_ARG) {
             return;
         }
-        for (idx, arg) in args.enumerate() {
-            let (kind, text) = self.classify_arg(arg);
+        for (idx, pair) in args.pairs().enumerate() {
+            let arg = *pair.value();
+            let (kind, text) = Self::classify_arg(arg).unwrap_or_else(|| {
+                // Use the next delimiter instead of rebuilding every nested argument's tokens.
+                let start = expr_start(arg).byte_range().start;
+                let end = pair
+                    .punct()
+                    .map_or_else(|| parens.span.close(), |p| p.span)
+                    .byte_range()
+                    .start;
+                crate::source::call_arg_expr(self.source.get(start..end).unwrap_or_default())
+            });
             // Argument rows are emitted before the expression visitor enters the argument.
             let mut context = self.context;
             context.restrict(expr_attrs(arg).unwrap_or_default());
-            self.facts.push(REL_RUST_CALL_ARG, || {
+            self.facts.push(REL_CALL_ARG, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -660,7 +647,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
                 });
                 if is_pub {
                     let (line, col) = Self::line_col(span);
-                    self.facts.push(REL_RUST_GLOB_EXPORT, || {
+                    self.facts.push(REL_GLOB_EXPORT, || {
                         vec![
                             RawValue::str(self.rel_path),
                             RawValue::int(line),
@@ -692,7 +679,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         let is_test_fn = has_test_attr(attrs);
         self.context.explicit_test |= is_test_fn;
         if let Some((vis, kind)) = definition {
-            self.push_rust_def(span, &name, kind, vis);
+            self.push_symbol_decl(span, &name, kind, vis);
         }
         let is_exported = matches!(definition, Some((syn::Visibility::Public(_), _)));
 
@@ -740,7 +727,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         }
 
         if sig.unsafety.is_some() {
-            self.facts.push(REL_RUST_UNSAFE, || {
+            self.facts.push(REL_UNSAFE_SITE, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -753,7 +740,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         if let syn::ReturnType::Type(_, ty) = &sig.output {
             if let syn::Type::Tuple(tuple) = ty.as_ref() {
                 if tuple.elems.is_empty() {
-                    self.facts.push(REL_RUST_UNIT_RETURN, || {
+                    self.facts.push(REL_UNIT_RETURN, || {
                         vec![
                             RawValue::str(self.rel_path),
                             RawValue::int(line),
@@ -842,7 +829,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let is_inline = node.content.is_some();
         self.context.explicit_test |= node.ident == "tests";
         let (line, col) = Self::line_col(start);
-        self.facts.push(REL_RUST_MOD, || {
+        self.facts.push(REL_MODULE_DECL, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -865,7 +852,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 }
                 dir.push('/');
             } else {
-                self.facts.push(REL_RUST_MOD_STEM, || {
+                self.facts.push(REL_MODULE_STEM, || {
                     vec![
                         RawValue::str(self.rel_path),
                         RawValue::int(line),
@@ -912,7 +899,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
-        self.facts.push(REL_RUST_STRUCT_DEF, || {
+        self.facts.push(REL_STRUCT_DEF, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -920,7 +907,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::str(&name),
             ]
         });
-        self.push_rust_def(start, &name, "struct", &node.vis);
+        self.push_symbol_decl(start, &name, "struct", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "type");
         }
@@ -933,7 +920,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
-        self.push_rust_def(start, &name, "enum", &node.vis);
+        self.push_symbol_decl(start, &name, "enum", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "type");
         }
@@ -946,7 +933,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let name = node.ident.to_string();
-        self.push_rust_def(start, &name, "type", &node.vis);
+        self.push_symbol_decl(start, &name, "type", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "type");
         }
@@ -960,7 +947,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
-        self.facts.push(REL_RUST_CONST, || {
+        self.facts.push(REL_CONST_DEF, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -970,7 +957,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::bool(self.context.in_test()),
             ]
         });
-        self.push_rust_def(start, &name, "const", &node.vis);
+        self.push_symbol_decl(start, &name, "const", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "const");
         }
@@ -984,7 +971,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
         let name = node.ident.to_string();
-        self.facts.push(REL_RUST_CONST, || {
+        self.facts.push(REL_CONST_DEF, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -994,7 +981,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 RawValue::bool(self.context.in_test()),
             ]
         });
-        self.push_rust_def(start, &name, "static", &node.vis);
+        self.push_symbol_decl(start, &name, "static", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "const");
         }
@@ -1012,7 +999,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         self.record_attrs(&node.attrs, Some(start), None);
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         let (line, col) = Self::line_col(start);
-        self.facts.push(REL_RUST_CONST, || {
+        self.facts.push(REL_CONST_DEF, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -1040,7 +1027,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let saved_cfg = self.push_cfg_guards(&node.attrs);
         if node.unsafety.is_some() {
             let (line, col) = Self::line_col(start);
-            self.facts.push(REL_RUST_UNSAFE, || {
+            self.facts.push(REL_UNSAFE_SITE, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -1068,7 +1055,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let name = node.ident.to_string();
         if node.unsafety.is_some() {
             let (line, col) = Self::line_col(start);
-            self.facts.push(REL_RUST_UNSAFE, || {
+            self.facts.push(REL_UNSAFE_SITE, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -1077,7 +1064,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 ]
             });
         }
-        self.push_rust_def(start, &name, "trait", &node.vis);
+        self.push_symbol_decl(start, &name, "trait", &node.vis);
         if matches!(node.vis, syn::Visibility::Public(_)) {
             self.push_export(start, &name, "type");
         }
@@ -1141,7 +1128,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     }
 
     fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
-        if self.facts.wants(REL_RUST_PATH_REF) {
+        if self.facts.wants(REL_PATH_REF) {
             let (resolved, _) = self.resolve_path_with_flag(&node.path);
             let context = if self.in_fn_param { "fn_param" } else { "type" };
             self.push_path_ref(
@@ -1155,7 +1142,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        if self.facts.wants(REL_RUST_PATH_REF) {
+        if self.facts.wants(REL_PATH_REF) {
             let (resolved, was_expanded) = self.resolve_path_with_flag(&node.path);
             if was_expanded || node.path.segments.len() > 1 {
                 self.push_path_ref(path_start(&node.path), &resolved, "expr_path", false);
@@ -1255,7 +1242,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
         let start = item_start(&node.attrs, None, &[], node.unsafe_token.span);
         let (line, col) = Self::line_col(start);
-        self.facts.push(REL_RUST_UNSAFE, || {
+        self.facts.push(REL_UNSAFE_SITE, || {
             vec![
                 RawValue::str(self.rel_path),
                 RawValue::int(line),
@@ -1279,7 +1266,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
         let any_needed = self.sites.enabled
             || self.contexts.wants(Sites::CALLS)
-            || [REL_CALL, REL_CALL_EDGE, REL_LOOP_CALL, REL_RUST_CALL_ARG]
+            || [REL_CALL, REL_CALL_EDGE, REL_LOOP_CALL, REL_CALL_ARG]
                 .into_iter()
                 .any(|rel| self.facts.wants(rel));
         if let (true, syn::Expr::Path(expr_path)) = (any_needed, node.func.as_ref()) {
@@ -1330,7 +1317,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                     ]
                 });
             }
-            self.emit_call_args(line, col, &callee, node.args.iter());
+            self.emit_call_args(line, col, &callee, &node.args, &node.paren_token);
         }
         visit::visit_expr_call(self, node);
     }
@@ -1359,9 +1346,9 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 ]
             });
         }
-        if self.facts.wants(REL_RUST_METHOD_CHAIN) {
+        if self.facts.wants(REL_METHOD_CHAIN) {
             let (root, full_chain) = self.resolve_method_chain(&node.receiver, &method);
-            self.facts.push(REL_RUST_METHOD_CHAIN, || {
+            self.facts.push(REL_METHOD_CHAIN, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(method_line),
@@ -1373,7 +1360,27 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 ]
             });
         }
-        self.emit_call_args(method_line, method_col, &method, node.args.iter());
+        if self.needs_method_receiver {
+            if let syn::Expr::MethodCall(receiver) = chain_receiver(&node.receiver) {
+                let (line, col) = Self::line_col(receiver.method.span());
+                self.facts.push(REL_METHOD_CHAIN_LINK, || {
+                    vec![
+                        RawValue::str(self.rel_path),
+                        RawValue::int(method_line),
+                        RawValue::int(method_col),
+                        RawValue::int(line),
+                        RawValue::int(col),
+                    ]
+                });
+            }
+        }
+        self.emit_call_args(
+            method_line,
+            method_col,
+            &method,
+            &node.args,
+            &node.paren_token,
+        );
         self.sites
             .push(self.facts, self.rel_path, (line, col), &method);
         if let Some(caller) = &self.current_fn {
@@ -1418,10 +1425,10 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if self.facts.wants(REL_RUST_MACRO_CALL) {
+        if self.facts.wants(REL_MACRO_CALL) {
             let name = path_to_string(&node.path);
             let (line, col) = Self::line_col(path_start(&node.path));
-            self.facts.push(REL_RUST_MACRO_CALL, || {
+            self.facts.push(REL_MACRO_CALL, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
@@ -1580,6 +1587,19 @@ fn is_rust_closure_expr(expr: &syn::Expr) -> bool {
         syn::Expr::Paren(p) => is_rust_closure_expr(&p.expr),
         syn::Expr::Group(g) => is_rust_closure_expr(&g.expr),
         _ => false,
+    }
+}
+
+fn chain_receiver(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        expr = match expr {
+            syn::Expr::Try(t) => &t.expr,
+            syn::Expr::Paren(p) => &p.expr,
+            syn::Expr::Group(g) => &g.expr,
+            syn::Expr::Reference(r) => &r.expr,
+            syn::Expr::Await(a) => &a.base,
+            _ => return expr,
+        };
     }
 }
 

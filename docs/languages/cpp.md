@@ -1,6 +1,6 @@
 # C++ Guide
 
-Lawgiver inspects C++ source and header files with the built-in `cpp-ts` Tree-sitter extractor. C++ has full coverage across all 18 cross-language code relations, including C++20 `co_await` detection inside loops and shared `.h` header handling.
+Lawgiver inspects C++ source and header files with the built-in `cpp-ts` Tree-sitter extractor. It supports C++20 `co_await` detection inside loops and shared `.h` header handling.
 
 ## Extractor Summary
 
@@ -10,7 +10,7 @@ Lawgiver inspects C++ source and header files with the built-in `cpp-ts` Tree-si
 | Domain | `code` |
 | `@lang` tag | `cpp` |
 | Extensions | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` (`.h` matches both `c` and `cpp`) |
-| Cross-language coverage | 18 of 18 (`missingIn`: none) |
+| Cross-language gaps (`missingIn`) | `import_type`, `call_arg` |
 | Language-specific relations | None (uses cross-language code relations) |
 
 ## Supported Capabilities

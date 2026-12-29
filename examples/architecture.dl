@@ -27,7 +27,7 @@ violation(File, 1, 1, Spec) :-
 @lang ts
 
 violation(File, Line, Col, Access) :-
-    ts_global_access(File, Line, Col, Access),
+    global_object_member(File, Line, Col, Access),
     matches(Access, "^window\\.(api|electronAPI)$"),
     !contains(File, "bridge"),
     !contains(File, "preload").
@@ -51,7 +51,7 @@ violation(File, Line, Col, Callee) :-
 @lang rust
 
 violation(File, Line, Col, Target) :-
-    rust_glob_export(File, Line, Col, Target).
+    glob_export(File, Line, Col, Target).
 
 @law arch/single-owner-state-write
 @severity error
@@ -99,7 +99,7 @@ violation(File, Line, Col, Name) :-
 @lang rust
 
 violation(File, Line, Col, Name) :-
-    rust_struct_def(File, Line, Col, Name),
+    struct_def(File, Line, Col, Name),
     matches(Name, "^(ConfigSchema|StateRecord)$"),
     !contains(File, "schema").
 
@@ -121,7 +121,7 @@ violation(File, Line, Col, Name) :-
 @lang ts
 
 violation(File, Line, Col, Val) :-
-    ts_jsx_attr(File, Line, Col, "Button", "className", Val),
+    jsx_attr(File, Line, Col, "Button", "className", Val),
     matches(Val, "(^|\\s)(bg-|px-|py-|rounded-|text-)").
 
 @law arch/domain-dependencies
@@ -142,7 +142,7 @@ violation(File, Line, 1, Dep) :-
 @fix "Call saveSettings from src/settings/store.ts."
 
 violation(File, Line, Col, Path) :-
-    ts_call_arg(File, Line, Col, "fs.writeFileSync", 0, "string", Path, false),
+    call_arg(File, Line, Col, "fs.writeFileSync", 0, "string", Path, false),
     Path == "settings.json",
     File != "src/settings/store.ts".
 
@@ -153,7 +153,7 @@ violation(File, Line, Col, Path) :-
 @fix "Import FORMAT_VERSION from crate::format."
 
 violation(File, Line, Col, Name) :-
-    rust_const(File, Line, Col, Name, _, false),
+    const_def(File, Line, Col, Name, _, false),
     Name == "FORMAT_VERSION",
     starts_with(File, "src/"),
     File != "src/format.rs".

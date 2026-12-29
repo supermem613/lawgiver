@@ -121,8 +121,8 @@ test.skip("broken", () => {});
     let has_rel = |rel: &str| facts.iter().any(|f| f.relation == rel);
     assert!(has_rel(REL_IMPORT));
     assert!(has_rel(REL_SUPPRESSION));
-    assert!(has_rel(REL_TS_GLOBAL_ACCESS));
-    assert!(has_rel(REL_TS_JSX_ATTR));
+    assert!(has_rel(REL_GLOBAL_OBJECT_MEMBER));
+    assert!(has_rel(REL_JSX_ATTR));
     assert!(has_rel(REL_IGNORED_TEST));
     assert!(facts.iter().any(|f| {
         f.relation == REL_CALL && matches!(f.args.get(3), Some(RawValue::Str(s)) if s == "fetch")
@@ -345,7 +345,7 @@ fn extracts_dynamic_literal_import_and_ts_call_args() {
     let call_args: Vec<(i64, &str, &str)> = facts
         .iter()
         .filter(|f| {
-            f.relation == REL_TS_CALL_ARG
+            f.relation == REL_CALL_ARG
                 && f.args.get(3) == Some(&RawValue::Str("fs.writeFileSync".into()))
         })
         .filter_map(|f| match (f.args.get(4), f.args.get(5), f.args.get(6)) {
