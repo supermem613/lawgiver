@@ -13,6 +13,34 @@ pub fn unused() {}
 expect_lines = [2]
 
 [[case]]
+name = "flags conditional lint paths, not predicate, argument, or documentation text"
+law = "correctness/no-lint-suppression"
+file = "src/lib.rs"
+code = """
+#![cfg_attr(feature = "allow", doc = "expect(unused)")]
+#[cfg_attr(test,
+    allow(dead_code),
+    cfg_attr(feature = "ci",
+        expect(unused_variables)),
+    other::allow(dead_code), derive(Debug))]
+pub struct Value;
+"""
+expect_lines = [3, 5]
+expect_count = 2
+
+[[case]]
+name = "recognizes raw identifiers in conditional lint directives"
+law = "correctness/no-lint-suppression"
+file = "src/lib.rs"
+code = """
+#[r#cfg_attr(all(), r#allow(unused_variables))]
+pub fn run(x: i32) {}
+#[cfg_attr(all(), r#cfg_attr(all(), allow(unused_variables)))]
+pub fn check(y: i32) {}
+"""
+expect_lines = [1, 3]
+
+[[case]]
 name = "allows clean code without suppression"
 law = "correctness/no-lint-suppression"
 file = "src/lib.rs"

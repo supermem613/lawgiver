@@ -75,6 +75,7 @@ pub const REL_SYMBOL_DECL: &str = "symbol_decl";
 pub const REL_MODULE_DECL: &str = "module_decl";
 pub const REL_MODULE_STEM: &str = "module_stem";
 pub const REL_ATTR_OWNER: &str = "attr_owner";
+pub const REL_CONDITIONAL_ATTR: &str = "conditional_attr";
 pub const REL_CALL_ARG: &str = "call_arg";
 pub const REL_METHOD_CHAIN: &str = "method_chain";
 pub const REL_METHOD_CHAIN_LINK: &str = "method_chain_link";
@@ -1181,6 +1182,22 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("OwnerCol", ColumnType::Int),
         ],
         description: "Links a Rust `attr` site to its item's declaration site, excluding crate attributes",
+    },
+    RelationSpec {
+        name: REL_CONDITIONAL_ATTR,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("AttrLine", ColumnType::Int),
+            col("AttrCol", ColumnType::Int),
+            col("Name", ColumnType::Str),
+        ],
+        description: "Rust attribute path inside `cfg_attr` with its outer attribute site, without evaluating the condition",
     },
     RelationSpec {
         name: REL_CALL_ARG,

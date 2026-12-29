@@ -9,6 +9,10 @@
 violation(File, Line, Col, Text) :-
     suppression(File, Line, Col, Text).
 
+violation(File, Line, Col, Name) :-
+    conditional_attr(File, Line, Col, _, _, Name),
+    matches(Name, "^(allow|expect)$").
+
 @law correctness/max-fn-params
 @severity warning
 @message "Function declares more than 5 parameters."

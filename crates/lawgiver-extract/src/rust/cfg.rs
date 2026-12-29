@@ -1,6 +1,60 @@
+use proc_macro2::Span;
 use syn::ext::IdentExt;
 use syn::parse::ParseStream;
 use syn::{parenthesized, Attribute, Ident, LitStr, Token};
+
+fn is_cfg_attr(name: &Ident) -> bool {
+    name == "cfg_attr" || name == "r#cfg_attr"
+}
+
+pub(super) fn conditional_paths(attr: &Attribute) -> Vec<(Span, String)> {
+    if !attr.path().get_ident().is_some_and(is_cfg_attr) {
+        return Vec::new();
+    }
+    // Do not emit a partial list if a later payload fails to parse.
+    attr.parse_args_with(|input: ParseStream<'_>| {
+        let mut paths = Vec::new();
+        collect_paths(input, &mut paths)?;
+        Ok(paths)
+    })
+    .unwrap_or_default()
+}
+
+fn collect_paths(input: ParseStream<'_>, paths: &mut Vec<(Span, String)>) -> syn::Result<()> {
+    // The first argument is a condition, not an attribute. Only cfg_attr
+    // introduces another list of attributes. Other arguments stay opaque.
+    if input.peek(syn::LitBool) {
+        input.parse::<syn::LitBool>()?;
+    } else {
+        input.parse::<syn::Meta>()?;
+    }
+    input.parse::<Token![,]>()?;
+    while !input.is_empty() {
+        if input.peek(syn::Ident)
+            && input.peek2(syn::token::Paren)
+            && is_cfg_attr(&input.fork().parse::<Ident>()?)
+        {
+            input.parse::<Ident>()?;
+            let nested;
+            parenthesized!(nested in input);
+            collect_paths(&nested, paths)?;
+        } else {
+            let meta = input.parse::<syn::Meta>()?;
+            let path = meta.path();
+            let name = path
+                .segments
+                .iter()
+                .map(|s| s.ident.unraw().to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            paths.push((super::path_start(path), name));
+        }
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+        }
+    }
+    Ok(())
+}
 
 // Each mask records which builds can produce that outcome. Unknown options can
 // produce either outcome in either build. Negation swaps the two masks.

@@ -141,6 +141,52 @@ a.write(true).field.open(x);
 }
 
 #[test]
+fn conditional_attr_links_payload_paths_to_the_outer_attribute() {
+    let ext = RustExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: r#"#![cfg_attr(feature = "mockall::automock", doc = "test_retry::retry")]
+  #[cfg_attr(all(test, feature = "a"),
+    test_retry::retry(2), cfg_attr(test,
+      mockall::automock, expect(dead_code),),
+    derive(Clone, Debug))]
+fn run() {}
+#[allow(unused)]
+fn direct() {}
+"#,
+        content_hash: "h",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let paths: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == "conditional_attr")
+        .collect();
+    let expected = [
+        (1, 44, 1, 1, "doc"),
+        (3, 5, 2, 3, "test_retry::retry"),
+        (4, 7, 2, 3, "mockall::automock"),
+        (4, 26, 2, 3, "expect"),
+        (5, 5, 2, 3, "derive"),
+    ]
+    .map(|(line, col, attr_line, attr_col, name)| {
+        RawFact::new(
+            "conditional_attr",
+            vec![
+                RawValue::str(input.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::int(attr_line),
+                RawValue::int(attr_col),
+                RawValue::str(name),
+            ],
+        )
+    });
+    assert_eq!(paths, expected.iter().collect::<Vec<_>>());
+    assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
 fn attr_owner_links_only_the_attached_item() {
     let ext = RustExtractor::new();
     let input = ExtractInput {

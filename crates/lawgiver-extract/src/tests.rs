@@ -425,6 +425,7 @@ mod child;
 #[allow(dead_code)]
 const LIMIT: usize = 10;
 
+#[cfg_attr(test, derive(Debug))]
 pub struct Sample {
 pub value: usize,
 }

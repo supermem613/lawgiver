@@ -10,12 +10,12 @@ use std::collections::{HashMap, HashSet};
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSites as Sites};
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_ATTR, REL_ATTR_OWNER, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_ARG,
-    REL_CALL_EDGE, REL_CALL_SITE, REL_COMMENT, REL_CONST_DEF, REL_DEF, REL_EXPORT, REL_FILE,
-    REL_FN_META, REL_GLOB_EXPORT, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORT_SYMBOL, REL_IMPORT_TYPE,
-    REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_MACRO_CALL, REL_METHOD_CALL,
-    REL_METHOD_CHAIN, REL_METHOD_CHAIN_LINK, REL_MODULE_DECL, REL_MODULE_STEM, REL_PATH_REF,
-    REL_STRING_LIT, REL_STRUCT_DEF, REL_SUPPRESSION, REL_SYMBOL_DECL, REL_TEST_FN, REL_UNIT_RETURN,
-    REL_UNSAFE_SITE,
+    REL_CALL_EDGE, REL_CALL_SITE, REL_COMMENT, REL_CONDITIONAL_ATTR, REL_CONST_DEF, REL_DEF,
+    REL_EXPORT, REL_FILE, REL_FN_META, REL_GLOB_EXPORT, REL_IGNORED_TEST, REL_IMPORT,
+    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
+    REL_MACRO_CALL, REL_METHOD_CALL, REL_METHOD_CHAIN, REL_METHOD_CHAIN_LINK, REL_MODULE_DECL,
+    REL_MODULE_STEM, REL_PATH_REF, REL_STRING_LIT, REL_STRUCT_DEF, REL_SUPPRESSION,
+    REL_SYMBOL_DECL, REL_TEST_FN, REL_UNIT_RETURN, REL_UNSAFE_SITE,
 };
 use lawgiver_core::CoreError;
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -65,6 +65,7 @@ impl RustExtractor {
                 REL_MODULE_DECL.into(),
                 REL_MODULE_STEM.into(),
                 REL_ATTR_OWNER.into(),
+                REL_CONDITIONAL_ATTR.into(),
                 REL_CALL_ARG.into(),
                 REL_METHOD_CHAIN.into(),
                 REL_METHOD_CHAIN_LINK.into(),
@@ -86,7 +87,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "19"
+        "20"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -152,6 +153,7 @@ impl Extractor for RustExtractor {
             sites: crate::source::CallSites::new(facts),
             needs_method_receiver: facts.wants_any(&[REL_METHOD_CHAIN_LINK]),
             needs_attr_owner: facts.wants_any(&[REL_ATTR_OWNER]),
+            needs_conditional_attr: facts.wants_any(&[REL_CONDITIONAL_ATTR]),
             needs_attr_details: facts.wants_any(&[REL_ATTR, REL_SUPPRESSION, REL_IGNORED_TEST]),
             inline_mod_dir: facts.wants_any(&[REL_MODULE_STEM]).then(String::new),
             needs_test_context: contexts.wants(Sites::ALL)
@@ -213,6 +215,7 @@ struct RustVisitor<'a, 'n> {
     facts: &'a mut FactSink<'n>,
     needs_method_receiver: bool,
     needs_attr_owner: bool,
+    needs_conditional_attr: bool,
     needs_attr_details: bool,
     needs_test_context: bool,
     contexts: crate::source::TestContexts<'a>,
@@ -243,7 +246,9 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         owner: Option<Span>,
         fn_name: Option<&str>,
     ) {
-        if attrs.is_empty() || !(self.needs_attr_owner || self.needs_attr_details) {
+        if attrs.is_empty()
+            || !(self.needs_attr_owner || self.needs_attr_details || self.needs_conditional_attr)
+        {
             return;
         }
         let owner = owner.filter(|_| self.needs_attr_owner).map(Self::line_col);
@@ -262,6 +267,21 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
             }
             if self.needs_attr_details {
                 self.record_attr_details(attr, (line, col), fn_name);
+            }
+            if self.needs_conditional_attr {
+                for (span, name) in cfg::conditional_paths(attr) {
+                    let (inner_line, inner_col) = Self::line_col(span);
+                    self.facts.push(REL_CONDITIONAL_ATTR, || {
+                        vec![
+                            RawValue::str(self.rel_path),
+                            RawValue::int(inner_line),
+                            RawValue::int(inner_col),
+                            RawValue::int(line),
+                            RawValue::int(col),
+                            RawValue::str(name),
+                        ]
+                    });
+                }
             }
         }
     }

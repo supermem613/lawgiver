@@ -214,6 +214,7 @@ These relations currently have one producer language or format:
 | `module_decl(File, Line, Col, Name, IsInline, InTest)` | `code` | `rust` | `str, int, int, str, bool, bool` | Rust `mod` item declaration (inline or external file) with test-context flag |
 | `module_stem(File, Line, Col, Stem)` | `code` | `rust` | `str, int, int, str` | External module name with its enclosing inline module directories, before its own `#[path]` override |
 | `attr_owner(File, AttrLine, AttrCol, OwnerLine, OwnerCol)` | `code` | `rust` | `str, int, int, int, int` | Links a Rust `attr` site to the item that owns it. Crate attributes have no item owner. |
+| `conditional_attr(File, Line, Col, AttrLine, AttrCol, Name)` | `code` | `rust` | `str, int, int, int, int, str` | Attribute path inside a Rust `cfg_attr`, linked to the outer attribute site |
 | `method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
 | `method_chain_link(File, Line, Col, ReceiverLine, ReceiverCol)` | `code` | `rust` | `str, int, int, int, int` | Links a method to the [preceding method](#rust-method-receivers) in the same receiver chain |
 | `path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `code` | `rust` | `str, int, int, str, str, bool, str` | Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard |
@@ -247,6 +248,10 @@ test_module_path(File, Line, Col, Path) :-
 ```
 
 The owner position matches the existing declaration fact. For modules it starts at the first outer attribute if present. For functions it starts at the signature. An inner attribute belongs to its enclosing item, not the next declaration. The relation covers item attributes emitted by `attr`, without expanding macros or `cfg_attr`. Laws that do not request it incur no ownership rows.
+
+`conditional_attr` reports each attribute that a `cfg_attr` could apply, without evaluating the condition. For `#[cfg_attr(test, cfg_attr(unix, tool::check), doc = "allow")]`, the two names are `tool::check` and `doc`. The extractor skips the conditions, nested wrappers and argument contents. It removes `r#` from path segments. It does not resolve aliases or expand macros.
+
+`Line` and `Col` locate the nested path. `AttrLine` and `AttrCol` locate the outermost `#` for joins with `attr` or `attr_owner`. The relation covers the same sites as Rust `attr`, including crate attributes. Only laws that request it parse the payloads. The direct `attr`, `suppression` and `ignored_test` facts do not change.
 
 `module_stem` uses the same declaration position as `module_decl`. In `mod outer { #[path = "real.rs"] mod inner; }`, the stem is `outer/inner`. Resolve `real.rs` against that stem to get `outer/real.rs`. An enclosing inline module's `#[path]` replaces its directory name. Raw identifiers omit `r#` in the stem. The stem does not include the containing file's directory or infer a crate root. See `rust/mod-file-must-exist` in `examples/rust-guards.dl` for the `lib.rs` case.
 
