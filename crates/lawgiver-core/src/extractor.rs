@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use crate::facts::{
-    RawFact, RawValue, RelationDomain, REL_CALL, REL_DEF, REL_METHOD_CALL, REL_STRING_LIT,
+    FactDatabase, FactValue, RawFact, RawValue, RelationDomain, REL_CALL, REL_DEF, REL_METHOD_CALL,
+    REL_STRING_LIT,
 };
 use crate::CoreError;
 
@@ -100,17 +101,14 @@ pub struct FactSink<'n> {
     // `needed` can test path globs for every law, so ask it once per relation.
     decided: Vec<(String, bool)>,
     facts: Vec<RawFact>,
+    direct: Option<(&'n mut FactDatabase, Vec<FactValue>)>,
 }
 
 impl<'n> FactSink<'n> {
     pub fn new(needed: &'n dyn Fn(&str) -> bool) -> Self {
         Self {
             needed: Some(needed),
-            keep_row: None,
-            keep_callee: None,
-            test_context_sites: TestContextSites::ALL,
-            decided: Vec::new(),
-            facts: Vec::new(),
+            ..Self::all()
         }
     }
 
@@ -123,7 +121,15 @@ impl<'n> FactSink<'n> {
             test_context_sites: TestContextSites::ALL,
             decided: Vec::new(),
             facts: Vec::new(),
+            direct: None,
         }
+    }
+
+    /// Append subsequent retained rows to `db` instead of buffering them for `into_facts`.
+    /// As with `FactDatabase::push_raw_unsorted`, finalize the database before querying.
+    pub fn with_database(mut self, db: &'n mut FactDatabase) -> Self {
+        self.direct = Some((db, Vec::new()));
+        self
     }
 
     /// Also drops each row of a needed relation for which `keep_row` returns false.
@@ -205,7 +211,11 @@ impl<'n> FactSink<'n> {
     #[inline(always)]
     fn keep(&mut self, relation: &str, row: Vec<RawValue>) {
         if self.keep_row.is_none_or(|keep| keep(relation, &row)) {
-            self.facts.push(RawFact::new(relation, row));
+            if let Some((db, scratch)) = &mut self.direct {
+                db.push_parts_unsorted(relation, &row, scratch);
+            } else {
+                self.facts.push(RawFact::new(relation, row));
+            }
         }
     }
 

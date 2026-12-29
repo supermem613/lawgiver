@@ -60,7 +60,7 @@ pub(crate) fn assert_needed_facts_match_full_extraction(
             }];
             let plan = crate::ExtractionPlan::new(Some(&demand));
             let file = plan.for_file(ext, input.rel_path);
-            let selected = file.extract(ext, input).unwrap();
+            let selected = file.extract(ext, input, None).unwrap();
             let expected: Vec<_> = full
                 .iter()
                 .filter(|f| f.relation == REL_FILE || needed(&f.relation))
@@ -1701,6 +1701,40 @@ fn relation_path_filters_prune_unmatched_files_and_relations() {
 }
 
 #[test]
+fn direct_emission_keeps_filtered_source_rows_without_a_raw_copy() {
+    let ext = RustExtractor::new();
+    let input = ExtractInput {
+        rel_path: "api.rs",
+        abs_path: Path::new("api.rs"),
+        source: "fn run() { let x = 1; keep(x); skip(); }",
+        content_hash: "",
+    };
+    let demand = [LawDemand {
+        relations: ["source_read".into(), "call".into()].into(),
+        callee_filter: Some(crate::RelationPathFilter {
+            fingerprint: "keep".into(),
+            matcher: std::sync::Arc::new(|name| name == "keep"),
+        }),
+        ..LawDemand::default()
+    }];
+    let plan = crate::ExtractionPlan::new(Some(&demand));
+    let file = plan.for_file(&ext, input.rel_path);
+    let mut rows = crate::FactDatabase::new();
+    let raw = file.extract(&ext, &input, Some(&mut rows)).unwrap();
+    rows.finalize();
+    assert_eq!(
+        (raw.len(), rows.relation_names()),
+        (0, vec!["call", "file", "source_read"])
+    );
+    let calls = rows.relation("call").unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls.iter().next().unwrap()[3].display(&rows.interner),
+        "keep"
+    );
+}
+
+#[test]
 fn source_demand_skips_collection_and_separates_fact_families() {
     let mut sink = FactSink::new(&|relation| relation == "call");
     let emits = [
@@ -1921,6 +1955,9 @@ fn source_links_follow_unchanged_callers_and_partial_scans_abstain() {
         .any(|r| r[0].as_str(&linked.db.interner) == Some("child.rs")
             && r[2].as_str(&linked.db.interner) == Some("lib.rs")));
     let partial = scan(&[root.path().join("lib.rs")]);
+    let hit = scan(&[root.path().join("lib.rs")]);
+    assert_eq!(hit.cache_stats.hits, 1);
+    assert_eq!(db_signature(&hit.db), db_signature(&partial.db));
     assert_eq!(
         partial
             .db
@@ -2287,7 +2324,10 @@ fn merge_result_does_not_depend_on_arrival_order() {
         let (sender, receiver) = std::sync::mpsc::channel();
         for &index in order {
             sender
-                .send((index, file(index).map(FileRows::new)))
+                .send((
+                    index,
+                    file(index).map(|f| FileRows::new(f, crate::FactDatabase::new())),
+                ))
                 .expect("receiver is alive");
         }
         drop(sender);

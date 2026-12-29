@@ -51,6 +51,7 @@ use lawgiver_core::facts::{
     REL_DIR_ENTRY_COUNT, REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE,
     REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE,
     REL_REPO_FILE, REL_SCC, REL_SOURCE_COVERAGE, REL_SOURCE_REFERENCE, REL_TEST_CONTEXT,
+    SOURCE_RELATIONS,
 };
 use lawgiver_core::graph::{compute_dir_entry_counts, compute_import_graph, PathAliasRule};
 use lawgiver_core::intern::StringInterner;
@@ -488,6 +489,7 @@ impl FilePlan<'_> {
         &self,
         extractor: &dyn Extractor,
         input: &ExtractInput<'_>,
+        rows: Option<&mut FactDatabase>,
     ) -> Result<Vec<RawFact>, CoreError> {
         // File identity also drives @lang filtering and incremental snapshot accounting.
         let needed = |rel: &str| self.all || rel == REL_FILE || self.relations.contains(&rel);
@@ -500,6 +502,11 @@ impl FilePlan<'_> {
         if let Some(filters) = &self.callees {
             keep = |callee: &str| filters.iter().any(|filter| (filter.matcher)(callee));
             facts = facts.with_callee_filter(&keep);
+        }
+        if let Some(rows) = rows {
+            if self.all || self.relations.iter().any(|r| SOURCE_RELATIONS.contains(r)) {
+                facts = facts.with_database(rows);
+            }
         }
         extractor.extract(input, &mut facts)?;
         Ok(facts.into_facts())
@@ -1326,9 +1333,11 @@ impl ExtractorRegistry {
                 .enumerate()
                 .par_bridge()
                 .try_for_each_with(sender, |sender, (index, candidate)| {
-                    let file_facts = self.extract_single_candidate(candidate, &single_ctx)?;
+                    let mut rows = FactDatabase::new();
+                    let file_facts =
+                        self.extract_single_candidate(candidate, &single_ctx, Some(&mut rows))?;
                     // A send fails only if the merge panicked, and the join below reports that.
-                    let _ = sender.send((index, file_facts.map(FileRows::new)));
+                    let _ = sender.send((index, file_facts.map(|f| FileRows::new(f, rows))));
                     Ok(())
                 });
             let merged = match merge_handle.join() {
@@ -1610,7 +1619,7 @@ impl ExtractorRegistry {
                 .par_iter()
                 .map(|&idx| {
                     let candidate = &walk.files[idx];
-                    self.extract_single_candidate(candidate, &single_ctx)
+                    self.extract_single_candidate(candidate, &single_ctx, None)
                 })
                 .collect();
             if let Some(t) = tc {
@@ -1913,6 +1922,7 @@ impl ExtractorRegistry {
         &self,
         candidate: &CandidateFile,
         ctx: &SingleFileExtractCtx<'_>,
+        rows: Option<&mut FactDatabase>,
     ) -> Result<Option<FileFacts>, CoreError> {
         let cache = ctx.cache;
         let options = ctx.options;
@@ -2009,7 +2019,9 @@ impl ExtractorRegistry {
             source: &source,
             content_hash: &content_hash,
         };
-        let facts = file.extract(extractor.as_ref(), &input)?;
+        // Per-file cache entries and incremental patches need the complete raw bundle.
+        let rows = if use_per_file_cache { None } else { rows };
+        let facts = file.extract(extractor.as_ref(), &input, rows)?;
         let file_facts = FileFacts {
             path: rel_path.clone(),
             language: extractor.language().to_owned(),
@@ -2192,7 +2204,7 @@ impl ExtractorRegistry {
                     source,
                     content_hash: &content_hash,
                 };
-                for fact in &file.extract(extractor.as_ref(), &input)? {
+                for fact in &file.extract(extractor.as_ref(), &input, None)? {
                     db.insert_raw(fact);
                 }
             }
@@ -2448,9 +2460,10 @@ struct FileRows {
 }
 
 impl FileRows {
-    fn new(file_facts: FileFacts) -> Self {
-        let mut rows = FactDatabase::new();
-        rows.push_file_facts_unsorted(&file_facts, &mut Vec::with_capacity(8));
+    fn new(file_facts: FileFacts, mut rows: FactDatabase) -> Self {
+        if !file_facts.facts.is_empty() {
+            rows.push_file_facts_unsorted(&file_facts, &mut Vec::with_capacity(8));
+        }
         Self {
             language: file_facts.language,
             rows,

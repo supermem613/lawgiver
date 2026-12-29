@@ -2955,13 +2955,22 @@ impl FactDatabase {
 
     /// Appends a raw fact without sorting. Call `finalize` (or sort `relations_mut`) before querying.
     pub fn push_raw_unsorted(&mut self, fact: &RawFact, scratch: &mut Vec<FactValue>) {
-        self.intern_raw_into(&fact.args, scratch);
-        if let Some(rel) = self.relations.get_mut(fact.relation.as_str()) {
+        self.push_parts_unsorted(&fact.relation, &fact.args, scratch);
+    }
+
+    pub(crate) fn push_parts_unsorted(
+        &mut self,
+        relation: &str,
+        args: &[RawValue],
+        scratch: &mut Vec<FactValue>,
+    ) {
+        self.intern_raw_into(args, scratch);
+        if let Some(rel) = self.relations.get_mut(relation) {
             rel.push_unsorted(scratch);
         } else {
             let mut rel = FactRelation::new();
             rel.push_unsorted(scratch);
-            self.relations.insert(fact.relation.clone(), rel);
+            self.relations.insert(relation.to_owned(), rel);
         }
     }
 
