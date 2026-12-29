@@ -87,7 +87,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "20"
+        "21"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -177,6 +177,7 @@ impl Extractor for RustExtractor {
             loop_depth: 0,
             callback_loop_depth: 0,
             iterator_callback: false,
+            immediate_body: false,
             use_aliases: HashMap::new(),
             cfg_guards: Vec::new(),
             borrowed_depth: 0,
@@ -226,6 +227,7 @@ struct RustVisitor<'a, 'n> {
     loop_depth: i64,
     callback_loop_depth: i64,
     iterator_callback: bool,
+    immediate_body: bool,
     use_aliases: HashMap<String, String>,
     cfg_guards: Vec<String>,
     borrowed_depth: usize,
@@ -235,6 +237,13 @@ struct RustVisitor<'a, 'n> {
 }
 
 impl<'a, 'n> RustVisitor<'a, 'n> {
+    fn without_outer_loops(&mut self, walk: impl FnOnce(&mut Self)) {
+        let outer = (self.loop_depth, self.callback_loop_depth);
+        (self.loop_depth, self.callback_loop_depth) = (0, 0);
+        walk(self);
+        (self.loop_depth, self.callback_loop_depth) = outer;
+    }
+
     fn line_col(span: Span) -> (i64, i64) {
         let start = span.start();
         (start.line as i64, (start.column + 1) as i64)
@@ -1102,7 +1111,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             Some((&node.vis, "fn")),
             body_lines,
         );
-        self.visit_block(&node.block);
+        self.without_outer_loops(|v| v.visit_block(&node.block));
         self.current_fn = prev_fn;
         self.sites.owner = prev_owner;
         self.restore_cfg(saved_cfg);
@@ -1118,7 +1127,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             Some((&node.vis, "method")),
             body_lines,
         );
-        self.visit_block(&node.block);
+        self.without_outer_loops(|v| v.visit_block(&node.block));
         self.current_fn = prev_fn;
         self.sites.owner = prev_owner;
         self.restore_cfg(saved_cfg);
@@ -1134,7 +1143,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
         let (prev_fn, prev_owner) =
             self.record_fn_signature(&node.sig, &node.attrs, node.sig.span(), None, body_lines);
         if let Some(block) = &node.default {
-            self.visit_block(block);
+            self.without_outer_loops(|v| v.visit_block(block));
         }
         self.current_fn = prev_fn;
         self.sites.owner = prev_owner;
@@ -1256,7 +1265,20 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 ]
             });
         }
+        // Creating a future does not run it. Only a direct await enters its body here.
+        self.immediate_body = matches!(
+            ungroup_expr(&node.base),
+            syn::Expr::Async(_) | syn::Expr::Call(_)
+        );
         visit::visit_expr_await(self, node);
+    }
+
+    fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
+        if std::mem::take(&mut self.immediate_body) {
+            visit::visit_expr_async(self, node);
+        } else {
+            self.without_outer_loops(|v| visit::visit_expr_async(v, node));
+        }
     }
 
     fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
@@ -1276,10 +1298,15 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         let previous = self.sites.owner;
         // Only the direct iterator argument inherits the owner, not a closure it creates.
-        if !std::mem::take(&mut self.iterator_callback) || node.asyncness.is_some() {
+        let iterator = std::mem::take(&mut self.iterator_callback);
+        if !iterator || node.asyncness.is_some() {
             self.sites.owner = None;
         }
-        visit::visit_expr_closure(self, node);
+        if std::mem::take(&mut self.immediate_body) || (iterator && node.asyncness.is_none()) {
+            visit::visit_expr_closure(self, node);
+        } else {
+            self.without_outer_loops(|v| visit::visit_expr_closure(v, node));
+        }
         self.sites.owner = previous;
     }
 
@@ -1339,6 +1366,9 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
             }
             self.emit_call_args(line, col, &callee, &node.args, &node.paren_token);
         }
+        let awaited = self.immediate_body;
+        self.immediate_body = (self.loop_depth != 0 || self.callback_loop_depth != 0)
+            && matches!(ungroup_expr(&node.func), syn::Expr::Closure(f) if f.asyncness.is_none() || awaited);
         visit::visit_expr_call(self, node);
     }
 
@@ -1430,7 +1460,7 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
                 self.visit_angle_bracketed_generic_arguments(turbofish);
             }
             for arg in &node.args {
-                if is_rust_closure_expr(arg) {
+                if matches!(ungroup_expr(arg), syn::Expr::Closure(_)) {
                     self.callback_loop_depth += 1;
                     self.iterator_callback = true;
                     self.visit_expr(arg);
@@ -1601,12 +1631,13 @@ fn is_rust_iterator_method(method: &str) -> bool {
     )
 }
 
-fn is_rust_closure_expr(expr: &syn::Expr) -> bool {
-    match expr {
-        syn::Expr::Closure(_) => true,
-        syn::Expr::Paren(p) => is_rust_closure_expr(&p.expr),
-        syn::Expr::Group(g) => is_rust_closure_expr(&g.expr),
-        _ => false,
+fn ungroup_expr(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        expr = match expr {
+            syn::Expr::Paren(p) => &p.expr,
+            syn::Expr::Group(g) => &g.expr,
+            _ => return expr,
+        };
     }
 }
 

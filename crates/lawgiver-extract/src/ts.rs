@@ -90,7 +90,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "16"
+        "17"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -179,6 +179,7 @@ impl Extractor for TsExtractor {
             sites,
             contexts,
             bound_site: None,
+            immediate_function: None,
             loop_depth: 0,
             callback_loop_depth: 0,
             in_export: false,
@@ -215,6 +216,7 @@ struct TsVisitor<'a, 'n> {
     sites: crate::source::CallSites,
     contexts: crate::source::TestContexts<'a>,
     bound_site: Option<(u32, crate::source::Pos)>,
+    immediate_function: Option<u32>,
     loop_depth: i64,
     callback_loop_depth: i64,
     in_export: bool,
@@ -293,6 +295,25 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
         self.bound_site
             .filter(|(offset, _)| *offset == start)
             .map(|(_, at)| at)
+    }
+
+    fn with_function_loops(&mut self, immediate: bool, walk: impl FnOnce(&mut Self)) {
+        let outer = (self.loop_depth, self.callback_loop_depth);
+        // Only the callee or iterator argument runs here, not functions it returns.
+        if !immediate {
+            (self.loop_depth, self.callback_loop_depth) = (0, 0);
+        }
+        walk(self);
+        (self.loop_depth, self.callback_loop_depth) = outer;
+    }
+
+    fn with_callee(&mut self, callee: &Expression<'_>, walk: impl FnOnce(&mut Self)) {
+        let previous = self.immediate_function;
+        if self.loop_depth != 0 || self.callback_loop_depth != 0 {
+            self.immediate_function = ts_callback(callee).map(|(start, _)| start);
+        }
+        walk(self);
+        self.immediate_function = previous;
     }
 
     fn push_process_spawn(&mut self, offset: u32) {
@@ -785,7 +806,8 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         }
         // Nested functions inside an exported function are not themselves exported.
         self.in_export = false;
-        walk::walk_function(self, node, flags);
+        let immediate = !node.generator && self.immediate_function == Some(node.span.start);
+        self.with_function_loops(immediate, |v| walk::walk_function(v, node, flags));
         self.in_export = prev_export;
         self.current_fn = prev;
         self.sites.owner = prev_owner;
@@ -816,7 +838,8 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'b>) {
         let previous = self.sites.owner;
         self.sites.owner = self.bound_owner(node.span.start);
-        walk::walk_arrow_function_expression(self, node);
+        let immediate = self.immediate_function == Some(node.span.start);
+        self.with_function_loops(immediate, |v| walk::walk_arrow_function_expression(v, node));
         self.sites.owner = previous;
     }
 
@@ -958,7 +981,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
             });
             self.push_loop_call(line, col, &callee);
         }
-        walk::walk_new_expression(self, node);
+        self.with_callee(&node.callee, |v| walk::walk_new_expression(v, node));
     }
 
     fn visit_call_expression(&mut self, node: &CallExpression<'b>) {
@@ -969,7 +992,12 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         self.push_process_spawn(node.span.start);
         let mut is_iterator_call = false;
         match &node.callee {
-            _ if !self.needs_calls => {}
+            callee if !self.needs_calls => {
+                // Statement depth must not depend on whether a law also requests calls.
+                is_iterator_call = self.loop_depth != 0
+                    && named_member(callee)
+                        .is_some_and(|(_, method)| is_ts_iterator_method(method));
+            }
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
                 self.contexts
@@ -1005,7 +1033,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
             }
             callee => {
                 let Some((object, method)) = named_member(callee) else {
-                    return walk::walk_call_expression(self, node);
+                    return self.with_callee(callee, |v| walk::walk_call_expression(v, node));
                 };
                 is_iterator_call = is_ts_iterator_method(method);
                 let mut full = expr_chain(object);
@@ -1053,21 +1081,23 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                 self.visit_ts_type_parameter_instantiation(type_params);
             }
             for arg in &node.arguments {
-                if let Some((start, is_async)) = arg.as_expression().and_then(ts_callback) {
+                if let Some((start, inherit_owner)) = arg.as_expression().and_then(ts_callback) {
                     let previous = self.bound_site;
-                    if !is_async {
+                    if inherit_owner {
                         self.bound_site = self.sites.owner.map(|at| (start, at));
                     }
+                    let outer = self.immediate_function.replace(start);
                     self.callback_loop_depth += 1;
                     self.visit_argument(arg);
                     self.callback_loop_depth -= 1;
+                    self.immediate_function = outer;
                     self.bound_site = previous;
                 } else {
                     self.visit_argument(arg);
                 }
             }
         } else {
-            walk::walk_call_expression(self, node);
+            self.with_callee(&node.callee, |v| walk::walk_call_expression(v, node));
         }
     }
 
@@ -1221,12 +1251,17 @@ fn is_ts_iterator_method(method: &str) -> bool {
 }
 
 fn ts_callback(expr: &Expression<'_>) -> Option<(u32, bool)> {
-    match expr {
-        Expression::ArrowFunctionExpression(f) => Some((f.span.start, f.r#async)),
-        Expression::FunctionExpression(f) => Some((f.span.start, f.r#async)),
-        Expression::ParenthesizedExpression(paren) => ts_callback(&paren.expression),
-        _ => None,
-    }
+    let (start, is_async) = match expr.get_inner_expression() {
+        Expression::ArrowFunctionExpression(f) => (f.span.start, f.r#async),
+        Expression::FunctionExpression(f) => (f.span.start, f.r#async),
+        _ => return None,
+    };
+    // Type assertions do not defer execution. Keep call-site ownership limited to bare callbacks.
+    let bare = matches!(
+        expr.without_parentheses(),
+        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+    );
+    Some((start, bare && !is_async))
 }
 
 fn is_ts_test_path(rel_path: &str) -> bool {

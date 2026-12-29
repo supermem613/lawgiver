@@ -38,7 +38,7 @@ impl Extractor for CExtractor {
     }
 
     fn version(&self) -> &str {
-        "7"
+        "8"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -112,7 +112,7 @@ impl Extractor for CppExtractor {
     }
 
     fn version(&self) -> &str {
-        "7"
+        "8"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -204,9 +204,7 @@ fn extract_c_like(
 fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
     match node.kind() {
         "lambda_expression" => {
-            let previous = ctx.sites.owner.take();
-            walk_children(node, ctx, walk_c_like);
-            ctx.sites.owner = previous;
+            super::walk_lambda(node, ctx, walk_c_like);
             return;
         }
         "preproc_include" => {
@@ -314,7 +312,7 @@ fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                     }
                     let prev_fn = ctx.current_fn.replace(test_name);
                     let prev_owner = ctx.sites.owner.replace(super::pos(node));
-                    walk_children(node, ctx, walk_c_like);
+                    super::walk_function(node, ctx, walk_c_like);
                     ctx.in_test = prev_in_test;
                     ctx.current_fn = prev_fn;
                     ctx.sites.owner = prev_owner;
@@ -341,7 +339,7 @@ fn walk_c_like(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                 }
                 let prev_fn = ctx.current_fn.replace(name);
                 let prev_owner = ctx.sites.owner.replace(super::pos(node));
-                walk_children(node, ctx, walk_c_like);
+                super::walk_function(node, ctx, walk_c_like);
                 ctx.in_test = prev_in_test;
                 ctx.current_fn = prev_fn;
                 ctx.sites.owner = prev_owner;

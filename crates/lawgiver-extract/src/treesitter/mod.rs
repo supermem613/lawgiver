@@ -437,6 +437,53 @@ pub(super) fn split_name_args(raw: &str) -> (&str, &str) {
     }
 }
 
+fn immediately_invoked(mut node: Node<'_>) -> bool {
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "parenthesized_expression" | "cast_expression" => node = parent,
+            "call_expression" | "invocation_expression" => {
+                return parent.child_by_field_name("function") == Some(node);
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
+fn walk_lambda(
+    node: Node<'_>,
+    ctx: &mut WalkCtx<'_, '_>,
+    visit: fn(Node<'_>, &mut WalkCtx<'_, '_>),
+) {
+    let previous = ctx.sites.owner.take();
+    if ctx.loop_depth == 0 || immediately_invoked(node) {
+        walk_children(node, ctx, visit);
+    } else {
+        // C++ evaluates capture initializers when creating the lambda, not when calling it.
+        let outer = ctx.loop_depth;
+        walk_children(node, ctx, |child, ctx| {
+            ctx.loop_depth = if child.kind() == "lambda_capture_specifier" {
+                outer
+            } else {
+                0
+            };
+            visit(child, ctx);
+        });
+        ctx.loop_depth = outer;
+    }
+    ctx.sites.owner = previous;
+}
+
+fn walk_function(
+    node: Node<'_>,
+    ctx: &mut WalkCtx<'_, '_>,
+    visit: fn(Node<'_>, &mut WalkCtx<'_, '_>),
+) {
+    let outer = std::mem::take(&mut ctx.loop_depth);
+    walk_children(node, ctx, visit);
+    ctx.loop_depth = outer;
+}
+
 pub(super) fn walk_children<F>(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>, visit: F)
 where
     F: Fn(Node<'_>, &mut WalkCtx<'_, '_>),

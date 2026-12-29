@@ -341,6 +341,207 @@ fn test_context_restores_production_scope_and_deduplicates_shared_sites() {
 }
 
 #[test]
+fn loop_depth_stops_at_deferred_functions() {
+    let samples: [(&dyn Extractor, &str, &str); 6] = [
+        (
+            &TsExtractor::new(),
+            "a.ts",
+            "while (ok) {
+                function later() { work(); }
+                const job = () => { work(); while (ok) work(); };
+                (() => work())();
+                work();
+            }",
+        ),
+        (
+            &TsExtractor::new(),
+            "a.js",
+            "xs.map(function (x) {
+                const later = () => work();
+                const job = () => { work(); while (ok) work(); };
+                (function () { work(); })();
+                work();
+                return () => work();
+            });",
+        ),
+        (
+            &RustExtractor::new(),
+            "a.rs",
+            "fn run() { while ok {
+                fn later() { work(); }
+                let job = || { work(); while ok { work(); } };
+                (|| work())();
+                work();
+            } }",
+        ),
+        (
+            &CppExtractor::new(),
+            "a.cpp",
+            "void run() { while (ok) {
+                struct Later { void run() { work(); } };
+                auto job = [] { work(); while (ok) work(); };
+                [] { work(); }();
+                work();
+            } }",
+        ),
+        (
+            &CSharpExtractor::new(),
+            "a.cs",
+            "class App { void Run() { while (ok) {
+                void Later() { work(); }
+                Action job = () => { work(); while (ok) work(); };
+                ((Action)(() => work()))();
+                work();
+            } } }",
+        ),
+        (
+            &ScalaExtractor::new(),
+            "a.scala",
+            "object App { def run() = { while (ok) {
+                def later() = work()
+                val job = () => { work(); while (ok) work() }
+                (() => work())()
+                work()
+            } } }",
+        ),
+    ];
+    for (ext, rel_path, source) in samples {
+        let input = ExtractInput {
+            rel_path,
+            abs_path: Path::new(rel_path),
+            source,
+            content_hash: "test",
+        };
+        let facts = ext.extract_all(&input).unwrap();
+        let depths: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == "loop_call" && f.args[3] == RawValue::str("work"))
+            .map(|f| (f.args[1].clone(), f.args[4].clone()))
+            .collect();
+        assert_eq!(
+            depths,
+            [3, 4, 5].map(|line| (RawValue::int(line), RawValue::int(1))),
+            "{rel_path}"
+        );
+    }
+}
+
+#[test]
+fn loop_depth_distinguishes_construction_from_execution() {
+    let samples: [(&dyn Extractor, &str, &str); 3] = [
+        (
+            &CppExtractor::new(),
+            "a.cpp",
+            "void run() { while (ok) {
+                auto later = [x = work()] { work(); };
+                consume([] { work(); });
+            } }",
+        ),
+        (
+            &RustExtractor::new(),
+            "a.rs",
+            "async fn run() { while ok {
+                (async { work(); }).await;
+                let later = async move { work().await; };
+                let jobs = xs.iter().map(|x| move || work());
+                let future = (async || work())();
+            } }",
+        ),
+        (
+            &TsExtractor::new(),
+            "a.ts",
+            "while (ok) {
+                ((() => work()) as Function)();
+                const jobs = xs.map(x => () => work());
+                const iter = (function* () { yield work(); })();
+            }",
+        ),
+    ];
+    for (ext, rel_path, source) in samples {
+        let input = ExtractInput {
+            rel_path,
+            abs_path: Path::new(rel_path),
+            source,
+            content_hash: "test",
+        };
+        let facts = ext.extract_all(&input).unwrap();
+        let calls: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == "loop_call" && f.args[3] == RawValue::str("work"))
+            .map(|f| (&f.args[1], &f.args[2]))
+            .collect();
+        let col = source.lines().nth(1).unwrap().find("work").unwrap() as i64 + 1;
+        assert_eq!(
+            calls,
+            [(&RawValue::int(2), &RawValue::int(col))],
+            "{rel_path}"
+        );
+    }
+}
+
+#[test]
+fn loop_depth_preserves_immediate_calls_under_selective_demand() {
+    let samples: [(&dyn Extractor, &str, &str); 2] = [
+        (
+            &TsExtractor::new(),
+            "a.ts",
+            "async function run() { while (ok) {
+                const job = async () => { await wait(); while (ok) await wait(); };
+                xs.forEach(((x) => { while (ok) work(); }) as (x: string) => void);
+                new (function () { work(); })();
+                await wait();
+            } }",
+        ),
+        (
+            &RustExtractor::new(),
+            "a.rs",
+            "async fn run() { while ok {
+                let job = async { wait().await; while ok { wait().await; } };
+                xs.iter().for_each(|x| { while ok { work(); } });
+                (async || work())().await;
+                wait().await;
+            } }",
+        ),
+    ];
+    for (ext, rel_path, source) in samples {
+        let input = ExtractInput {
+            rel_path,
+            abs_path: Path::new(rel_path),
+            source,
+            content_hash: "test",
+        };
+        let facts = ext.extract_all(&input).unwrap();
+        let depths = |relation: &str, depth: usize| {
+            facts
+                .iter()
+                .filter(|f| {
+                    f.relation == relation
+                        && (relation != "loop_call" || f.args[3] == RawValue::str("work"))
+                })
+                .map(|f| (f.args[1].clone(), f.args[depth].clone()))
+                .collect::<Vec<_>>()
+        };
+        let site = |line, depth| (RawValue::int(line), RawValue::int(depth));
+        assert_eq!(
+            depths("loop_call", 4),
+            [site(3, 3), site(4, 1)],
+            "{rel_path}"
+        );
+        assert_eq!(
+            depths("loop_stmt", 3),
+            [site(1, 1), site(2, 1), site(3, 2)],
+            "{rel_path}"
+        );
+        let mut awaits = vec![site(2, 1), site(5, 1)];
+        if rel_path == "a.rs" {
+            awaits.insert(1, site(4, 1));
+        }
+        assert_eq!(depths("await_in_loop", 3), awaits, "{rel_path}");
+        assert_needed_facts_match_full_extraction(ext, &input, &facts);
+    }
+}
+
+#[test]
 fn call_sites_use_the_enclosing_definition_only_when_requested() {
     let samples: [(&dyn Extractor, &str, &str, i64); 6] = [
         (&RustExtractor::new(), "a.rs", "fn run() {\n  work();\n}", 1),

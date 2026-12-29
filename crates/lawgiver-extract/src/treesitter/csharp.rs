@@ -34,7 +34,7 @@ impl Extractor for CSharpExtractor {
     }
 
     fn version(&self) -> &str {
-        "7"
+        "8"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -90,9 +90,7 @@ impl Extractor for CSharpExtractor {
 fn walk_csharp(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
     match node.kind() {
         "lambda_expression" | "anonymous_method_expression" => {
-            let previous = ctx.sites.owner.take();
-            walk_children(node, ctx, walk_csharp);
-            ctx.sites.owner = previous;
+            super::walk_lambda(node, ctx, walk_csharp);
             return;
         }
         "using_directive" => {
@@ -220,7 +218,7 @@ fn walk_csharp(node: Node<'_>, ctx: &mut WalkCtx<'_, '_>) {
                     }
                     let prev_fn = ctx.current_fn.replace(name);
                     let prev_owner = ctx.sites.owner.replace(super::pos(name_node));
-                    walk_children(node, ctx, walk_csharp);
+                    super::walk_function(node, ctx, walk_csharp);
                     ctx.in_test = prev_in_test;
                     ctx.current_fn = prev_fn;
                     ctx.sites.owner = prev_owner;
