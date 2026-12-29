@@ -5,6 +5,9 @@ use lawgiver_core::facts::{
     REL_TEXT_LINE,
 };
 use lawgiver_core::CoreError;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Range;
 
 pub struct TextExtractor {
     extensions: Vec<String>,
@@ -43,7 +46,7 @@ impl Extractor for TextExtractor {
     }
 
     fn version(&self) -> &str {
-        "3"
+        "4"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -85,6 +88,7 @@ impl Extractor for TextExtractor {
         };
 
         let body_start = parse_frontmatter(input.rel_path, &lines, facts);
+        let wants_links = facts.wants(REL_MD_LINK);
 
         let mut current_heading = String::new();
         let mut fence_state: Option<FenceState> = None;
@@ -160,6 +164,20 @@ impl Extractor for TextExtractor {
                 continue;
             }
 
+            if wants_links && raw_line.contains(['[', '@']) {
+                for (label, target, resolved) in extract_local_links(input.rel_path, raw_line) {
+                    facts.push(REL_MD_LINK, || {
+                        vec![
+                            RawValue::str(input.rel_path),
+                            RawValue::int(line_no),
+                            RawValue::str(&label),
+                            RawValue::str(&target),
+                            RawValue::str(&resolved),
+                        ]
+                    });
+                }
+            }
+
             if trimmed.starts_with('#') {
                 flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
                 if facts.wants(REL_MD_CODE_SPAN) {
@@ -168,7 +186,7 @@ impl Extractor for TextExtractor {
                             vec![
                                 RawValue::str(input.rel_path),
                                 RawValue::int(line_no),
-                                RawValue::str(&span),
+                                RawValue::str(span),
                             ]
                         });
                     }
@@ -210,21 +228,7 @@ impl Extractor for TextExtractor {
                         vec![
                             RawValue::str(input.rel_path),
                             RawValue::int(line_no),
-                            RawValue::str(&span),
-                        ]
-                    });
-                }
-            }
-
-            if facts.wants(REL_MD_LINK) {
-                for (label, target, resolved) in extract_local_links(input.rel_path, raw_line) {
-                    facts.push(REL_MD_LINK, || {
-                        vec![
-                            RawValue::str(input.rel_path),
-                            RawValue::int(line_no),
-                            RawValue::str(&label),
-                            RawValue::str(&target),
-                            RawValue::str(&resolved),
+                            RawValue::str(span),
                         ]
                     });
                 }
@@ -614,60 +618,58 @@ fn parse_yaml_inline_list(raw: &str) -> Result<Vec<String>, String> {
     Ok(items)
 }
 
-fn extract_inline_code_spans(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let start = i;
-            while i < bytes.len() && bytes[i] == b'`' {
-                i += 1;
-            }
-            let tick_len = i - start;
-            let content_start = i;
-            let mut found_end = None;
-            while i < bytes.len() {
-                if bytes[i] == b'`' {
-                    let close_start = i;
-                    while i < bytes.len() && bytes[i] == b'`' {
-                        i += 1;
-                    }
-                    if i - close_start == tick_len {
-                        found_end = Some(close_start);
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if let Some(end) = found_end {
-                let span = line[content_start..end].trim();
-                if !span.is_empty() {
-                    out.push(span.to_owned());
-                }
-            } else {
-                break;
-            }
-        } else {
-            i += 1;
+fn extract_inline_code_spans(line: &str) -> impl Iterator<Item = &str> {
+    let mut runs = backtick_runs(line);
+    std::iter::from_fn(move || {
+        let open = runs.next()?;
+        let close = runs.find(|run| run.len() == open.len())?;
+        Some(line[open.end..close.start].trim())
+    })
+    .filter(|span| !span.is_empty())
+}
+
+fn backtick_runs(line: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut end = 0;
+    std::iter::from_fn(move || {
+        let start = end + line[end..].find('`')?;
+        end = line.len() - line[start..].trim_start_matches('`').len();
+        Some(start..end)
+    })
+}
+
+fn mask_link_code(line: &str) -> Cow<'_, [u8]> {
+    let mut masked = Cow::Borrowed(line.as_bytes());
+    if !line.contains('`') {
+        return masked;
+    }
+
+    // Skip unmatched openers without rescanning the rest of the line for each one.
+    let mut last = HashMap::new();
+    for run in backtick_runs(line) {
+        last.insert(run.len(), run.start);
+    }
+    let mut runs = backtick_runs(line);
+    while let Some(open) = runs.find(|run| run.start != last[&run.len()]) {
+        if let Some(close) = runs.find(|run| run.len() == open.len()) {
+            // Link offsets index the original UTF-8 line. Mask one byte per source byte.
+            masked.to_mut()[open.start..close.end].fill(b' ');
         }
     }
-    out
+    masked
 }
 
 fn extract_local_links(source_rel_path: &str, line: &str) -> Vec<(String, String, String)> {
-    let masked = mask_inline_code(line);
-    let bytes = masked.as_bytes();
+    let masked = mask_link_code(line);
+    let bytes = masked.as_ref();
     let mut out = Vec::new();
 
     // 1. Standard Markdown links: [label](target)
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'[' {
-            if let Some(close_bracket) = find_byte(&masked, b']', i + 1) {
+            if let Some(close_bracket) = find_byte(bytes, b']', i + 1) {
                 if close_bracket + 1 < bytes.len() && bytes[close_bracket + 1] == b'(' {
-                    if let Some(close_paren) = find_link_paren_end(&masked, close_bracket + 2) {
+                    if let Some(close_paren) = find_link_paren_end(bytes, close_bracket + 2) {
                         let label = line[i + 1..close_bracket].trim();
                         let raw_target = line[close_bracket + 2..close_paren].trim();
                         if let Some((clean_target, resolved)) =
@@ -723,16 +725,15 @@ fn extract_local_links(source_rel_path: &str, line: &str) -> Vec<(String, String
     out
 }
 
-fn find_byte(s: &str, needle: u8, start: usize) -> Option<usize> {
-    s.as_bytes()
+fn find_byte(bytes: &[u8], needle: u8, start: usize) -> Option<usize> {
+    bytes
         .iter()
         .enumerate()
         .skip(start)
         .find_map(|(i, &b)| if b == needle { Some(i) } else { None })
 }
 
-fn find_link_paren_end(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
+fn find_link_paren_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = start;
     while i < bytes.len() {
@@ -819,7 +820,7 @@ fn apply_path_segment<'a>(parts: &mut Vec<&'a str>, seg: &'a str) {
     }
 }
 
-fn mask_inline_code(line: &str) -> String {
+fn strip_inline_code(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut in_tick = false;
     for ch in line.chars() {
@@ -833,10 +834,6 @@ fn mask_inline_code(line: &str) -> String {
         }
     }
     out
-}
-
-fn strip_inline_code(line: &str) -> String {
-    mask_inline_code(line)
 }
 
 fn collapse_whitespace(s: &str) -> String {
@@ -893,6 +890,26 @@ mod tests {
         assert!(lines
             .iter()
             .all(|(_, text)| !text.contains("code fence line")));
+    }
+
+    #[test]
+    fn heading_links_keep_source_offsets_and_skip_inline_examples() {
+        let facts = extract(
+            "docs/guide.md",
+            "## `\u{03bb}` [use `\u{03bb}`](./api.md#usage) and `` `x` [sample](skip.md) ``\n",
+        );
+        let links: Vec<_> = facts.iter().filter(|f| f.relation == REL_MD_LINK).collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].args,
+            vec![
+                RawValue::str("docs/guide.md"),
+                RawValue::int(1),
+                RawValue::str("use `\u{03bb}`"),
+                RawValue::str("./api.md"),
+                RawValue::str("docs/api.md"),
+            ]
+        );
     }
 
     #[test]

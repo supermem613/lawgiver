@@ -62,6 +62,21 @@ expect_lines = [2, 3]
 files = { "docs/guide.md" = "# Guide\nSee [missing](./nope.md) for details.\nAlso @docs/gone.md\n", "docs/live.md" = "# Live\n" }
 
 [[case]]
+name = "no_broken_links_checks_heading_targets_outside_code"
+law = "skills/no-broken-links"
+expect_sites = [{ file = "docs/guide.md", line = 1, column = 1, symbol = "./gone.md" }]
+[case.files]
+"docs/guide.md" = '''
+# [missing](./gone.md#setup) and [live](./live.md)
+## `[example](ignored.md)` and [web](https://example.com) and [anchor](#setup)
+### `` literal `[sample](ignored.md)`
+```md
+# [sample](ignored.md)
+```
+'''
+"docs/live.md" = "# Live\n"
+
+[[case]]
 name = "no_broken_links_allows_live_targets_and_external_urls"
 law = "skills/no-broken-links"
 expect = "pass"
