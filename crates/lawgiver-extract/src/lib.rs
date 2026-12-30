@@ -2051,7 +2051,7 @@ impl ExtractorRegistry {
         hasher.update(b"lawgiver-workspace-snapshot-v1\0");
         if need_scc {
             // Snapshots store the resolved graph, not just the per-file import facts.
-            hasher.update(b"import-graph-v4\0");
+            hasher.update(b"import-graph-v5\0");
         }
         hasher.update(&CACHE_SCHEMA_VERSION.to_le_bytes());
         hasher.update(&(options.max_file_bytes).to_le_bytes());
@@ -3017,21 +3017,13 @@ impl TsAliases {
 }
 
 fn join_rel_prefix(base: &str, rel: &str) -> String {
-    let mut parts: Vec<&str> = base
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let normalized_rel = rel.replace('\\', "/");
-    for seg in normalized_rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
+    // Keep parent segments until the graph can check the complete, substituted target.
+    let rel = rel.replace('\\', "/");
+    if base.is_empty() {
+        rel
+    } else {
+        format!("{base}/{rel}")
     }
-    parts.join("/")
 }
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet, CoreError> {

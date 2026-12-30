@@ -1185,6 +1185,57 @@ fn extensionless_imports_skip_explicit_only_and_native_targets() {
 }
 
 #[test]
+fn imports_above_root_do_not_resolve_to_local_files_or_hide_alias_fallbacks() {
+    let config = r#"{"compilerOptions":{"paths":{
+        "@panel": ["../common/leaf", "./src/ui/panel"],
+        "@outside": ["../src/ui/panel"],
+        "@*": ["./fallback/*"]
+    }}}"#;
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files(&[
+            ("tsconfig.json", config),
+            ("common/start.ts", "import '../../src/ui/panel.js';"),
+            ("src/ui/panel.ts", "import '../../common/start';"),
+            ("common/leaf.ts", ""),
+            ("app.ts", "import '@panel';"),
+            ("other.ts", "import '@outside';"),
+            ("fallback/outside.ts", ""),
+        ])
+        .unwrap();
+    assert_eq!(
+        (
+            resolved_edges(&db),
+            db.relation("import_cycle").map_or(0, |rows| rows.len())
+        ),
+        (
+            [
+                ("app.ts", "src/ui/panel.ts"),
+                ("src/ui/panel.ts", "common/start.ts"),
+            ]
+            .into(),
+            0
+        )
+    );
+}
+
+#[test]
+fn tsconfig_paths_normalizes_parent_segments_after_wildcard_expansion() {
+    let config = r#"{"compilerOptions":{"paths":{"@pkg/*":["./src/*/../panel"]}}}"#;
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files(&[
+            ("tsconfig.json", config),
+            ("common/start.ts", "import '@pkg/a/b';"),
+            ("src/panel.ts", ""),
+            ("src/a/panel.ts", ""),
+        ])
+        .unwrap();
+    assert_eq!(
+        resolved_edges(&db),
+        [("common/start.ts", "src/a/panel.ts")].into()
+    );
+}
+
+#[test]
 fn tsconfig_paths_selects_one_pattern_before_probing_targets() {
     let config = r#"{"compilerOptions":{"paths":{
         "@ui/*/button": ["./legacy/*/button"],

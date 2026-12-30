@@ -389,7 +389,7 @@ fn resolve_import_target(
 
     let base_dir = from_file.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
     if clean_spec.starts_with("./") || clean_spec.starts_with("../") {
-        let candidate = normalize_rel_join(base_dir, clean_spec);
+        let candidate = normalize_rel_join(base_dir, clean_spec)?;
         return match_known_file(&candidate, known_files, js_ts);
     }
 
@@ -401,7 +401,7 @@ fn resolve_import_target(
                     normalize_rel_join("", &format!("{pre}{capture}{post}"))
                 }
                 _ => normalize_rel_join("", target),
-            };
+            }?;
             match_known_file(&path, known_files, js_ts)
         });
         if hit.is_some() || js_ts {
@@ -422,7 +422,7 @@ fn resolve_import_target(
     }
 
     if !base_dir.is_empty() {
-        let sibling = normalize_rel_join(base_dir, clean_spec);
+        let sibling = normalize_rel_join(base_dir, clean_spec)?;
         if let Some(hit) = match_known_file(&sibling, known_files, js_ts) {
             return Some(hit);
         }
@@ -534,7 +534,7 @@ fn is_js_ts_path(path: &str) -> bool {
     )
 }
 
-fn normalize_rel_join(base_dir: &str, rel: &str) -> String {
+fn normalize_rel_join(base_dir: &str, rel: &str) -> Option<String> {
     let mut parts: Vec<&str> = if base_dir.is_empty() {
         Vec::new()
     } else {
@@ -544,12 +544,12 @@ fn normalize_rel_join(base_dir: &str, rel: &str) -> String {
         match seg {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                parts.pop()?;
             }
             other => parts.push(other),
         }
     }
-    parts.join("/")
+    Some(parts.join("/"))
 }
 
 fn match_known_file(
