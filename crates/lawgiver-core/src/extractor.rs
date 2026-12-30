@@ -31,10 +31,12 @@ pub trait Extractor: Send + Sync {
     }
 
     fn matches_path(&self, rel_path: &str) -> bool {
-        let lower = rel_path.to_ascii_lowercase();
-        self.extensions()
-            .iter()
-            .any(|ext| lower.ends_with(&ext.to_ascii_lowercase()))
+        self.extensions().iter().any(|ext| {
+            let start = rel_path.len().saturating_sub(ext.len());
+            rel_path
+                .get(start..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(ext))
+        })
     }
 
     /// Pushes the facts of one file into `facts`, which keeps only the needed relations.
