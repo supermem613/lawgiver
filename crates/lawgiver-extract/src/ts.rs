@@ -17,8 +17,8 @@ use oxc_ast::ast::{
     ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
     JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement, MemberExpression,
     MethodDefinition, NewExpression, PropertyDefinition, Statement, StringLiteral,
-    TSEnumMemberName, TSInterfaceDeclaration, TSTypeAliasDeclaration, TSTypeParameter,
-    UnaryOperator, VariableDeclarator, WhileStatement,
+    TSEnumMemberName, TSImportEqualsDeclaration, TSInterfaceDeclaration, TSModuleReference,
+    TSTypeAliasDeclaration, TSTypeParameter, UnaryOperator, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -90,7 +90,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "17"
+        "18"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -329,6 +329,24 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
                 ]
             });
         }
+    }
+
+    fn push_namespace_import(&mut self, spec: &str, kind: ImportOrExportKind) {
+        if kind == ImportOrExportKind::Type {
+            self.type_only_imports.insert(spec.to_owned());
+        } else {
+            self.value_imports.insert(spec.to_owned());
+        }
+        self.facts.push(REL_IMPORT, || {
+            vec![RawValue::str(self.rel_path), RawValue::str(spec)]
+        });
+        self.facts.push(REL_IMPORT_SYMBOL, || {
+            vec![
+                RawValue::str(self.rel_path),
+                RawValue::str(spec),
+                RawValue::str("*"),
+            ]
+        });
     }
 
     fn push_export(&mut self, offset: u32, name: &str, kind: &str) {
@@ -634,6 +652,13 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         walk::walk_import_declaration(self, node);
     }
 
+    fn visit_ts_import_equals_declaration(&mut self, node: &TSImportEqualsDeclaration<'b>) {
+        if let TSModuleReference::ExternalModuleReference(module) = &node.module_reference {
+            self.push_namespace_import(module.expression.value.as_str(), node.import_kind);
+        }
+        walk::walk_ts_import_equals_declaration(self, node);
+    }
+
     fn visit_import_expression(&mut self, node: &ImportExpression<'b>) {
         if let Some(spec) = static_string_expr(&node.source) {
             self.value_imports.insert(spec.to_owned());
@@ -746,22 +771,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     }
 
     fn visit_export_all_declaration(&mut self, node: &ExportAllDeclaration<'b>) {
-        let spec = node.source.value.as_str();
-        if node.export_kind == ImportOrExportKind::Type {
-            self.type_only_imports.insert(spec.to_owned());
-        } else {
-            self.value_imports.insert(spec.to_owned());
-        }
-        self.facts.push(REL_IMPORT, || {
-            vec![RawValue::str(self.rel_path), RawValue::str(spec)]
-        });
-        self.facts.push(REL_IMPORT_SYMBOL, || {
-            vec![
-                RawValue::str(self.rel_path),
-                RawValue::str(spec),
-                RawValue::str("*"),
-            ]
-        });
+        self.push_namespace_import(node.source.value.as_str(), node.export_kind);
         let name = node
             .exported
             .as_ref()

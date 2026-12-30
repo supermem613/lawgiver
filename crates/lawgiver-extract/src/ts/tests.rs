@@ -506,6 +506,49 @@ fn extracts_dynamic_literal_import_and_ts_call_args() {
 }
 
 #[test]
+fn import_equals_tracks_external_modules_and_preserves_runtime_imports() {
+    let ext = TsExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/app.ts",
+        abs_path: Path::new("src/app.ts"),
+        source: r#"
+import type Types = require('./types');
+import type { Shape } from './panel';
+export import Panel = require('./panel');
+import Local = Palette.Colors;
+function load(require: (name: string) => void) { require('./other'); }
+"#,
+        content_hash: "test",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let imports: BTreeSet<_> = facts
+        .iter()
+        .filter_map(|f| match (f.relation.as_str(), f.args.as_slice()) {
+            (REL_IMPORT | REL_IMPORT_TYPE, [_, RawValue::Str(spec)]) => {
+                Some((f.relation.as_str(), spec.as_str(), ""))
+            }
+            (REL_IMPORT_SYMBOL, [_, RawValue::Str(spec), RawValue::Str(symbol)]) => {
+                Some((REL_IMPORT_SYMBOL, spec.as_str(), symbol.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        imports,
+        [
+            (REL_IMPORT, "./types", ""),
+            (REL_IMPORT_TYPE, "./types", ""),
+            (REL_IMPORT_SYMBOL, "./types", "*"),
+            (REL_IMPORT, "./panel", ""),
+            (REL_IMPORT_SYMBOL, "./panel", "Shape"),
+            (REL_IMPORT_SYMBOL, "./panel", "*"),
+        ]
+        .into()
+    );
+    crate::tests::assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
 fn emits_import_type_only_for_pure_type_imports() {
     let ext = TsExtractor::new();
     let content = r#"
