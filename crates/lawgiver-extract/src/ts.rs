@@ -10,16 +10,17 @@ use lawgiver_core::CoreError;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionExpression, AwaitExpression, BindingIdentifier, BindingPatternKind,
+    Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
+    AssignmentTargetPropertyIdentifier, AwaitExpression, BindingIdentifier, BindingPatternKind,
     CallExpression, Class, Declaration, DoWhileStatement, ExportAllDeclaration,
     ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportNamedDeclaration, Expression,
     ForInStatement, ForOfStatement, ForStatement, FormalParameters, Function, FunctionBody,
     ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
     JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement, MemberExpression,
-    MethodDefinition, NewExpression, PropertyDefinition, Statement, StringLiteral,
-    TSEnumMemberName, TSImportEqualsDeclaration, TSImportType, TSInterfaceDeclaration, TSLiteral,
-    TSModuleReference, TSType, TSTypeAliasDeclaration, TSTypeParameter, UnaryOperator,
-    VariableDeclarator, WhileStatement,
+    MethodDefinition, NewExpression, PropertyDefinition, SimpleAssignmentTarget, Statement,
+    StringLiteral, TSEnumMemberName, TSImportEqualsDeclaration, TSImportType,
+    TSInterfaceDeclaration, TSLiteral, TSModuleReference, TSType, TSTypeAliasDeclaration,
+    TSTypeParameter, UnaryOperator, VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -93,7 +94,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "20"
+        "21"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -152,8 +153,11 @@ impl Extractor for TsExtractor {
             BTreeMap::new()
         };
 
-        let imports = if parsed.errors.is_empty() && facts.wants_any(&[REL_IMPORTED_CALL]) {
-            ImportedCalls::new(&parsed.module_record)
+        let named = facts.wants(REL_IMPORTED_CALL);
+        let commonjs =
+            facts.wants_any(&[REL_IMPORT, REL_IMPORT_TYPE]) && may_contain_require(input.source);
+        let imports = if parsed.errors.is_empty() && (named || commonjs) {
+            ImportedCalls::new(&parsed.module_record, named, commonjs)
         } else {
             None
         };
@@ -194,8 +198,8 @@ impl Extractor for TsExtractor {
             needs_members,
         };
         visitor.visit_program(&parsed.program);
-        if let Some(imports) = visitor.imports {
-            imports.emit(visitor.facts, input.rel_path, visitor.in_test);
+        if let Some(imports) = visitor.imports.take() {
+            imports.emit(&mut visitor);
         }
         for spec in visitor.type_only_imports {
             if !visitor.value_imports.contains(&spec) {
@@ -334,6 +338,13 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
         }
     }
 
+    fn push_runtime_import(&mut self, spec: &str) {
+        self.value_imports.insert(spec.to_owned());
+        self.facts.push(REL_IMPORT, || {
+            vec![RawValue::str(self.rel_path), RawValue::str(spec)]
+        });
+    }
+
     fn push_namespace_import(&mut self, spec: &str, kind: ImportOrExportKind) {
         if kind == ImportOrExportKind::Type {
             self.type_only_imports.insert(spec.to_owned());
@@ -446,6 +457,11 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
             ]
         });
     }
+}
+
+fn may_contain_require(source: &str) -> bool {
+    // Oxc decodes Unicode escapes in identifiers.
+    source.contains("require") || source.contains("\\u")
 }
 
 fn static_string_expr<'a>(expr: &Expression<'a>) -> Option<&'a str> {
@@ -563,6 +579,46 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         }
     }
 
+    fn visit_assignment_expression(&mut self, node: &AssignmentExpression<'b>) {
+        // The value is read before writing an identifier or unpacking a pattern.
+        let writes_loader = match &node.left {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => id.name == "require",
+            AssignmentTarget::ObjectAssignmentTarget(_)
+            | AssignmentTarget::ArrayAssignmentTarget(_) => {
+                may_contain_require(node.left.span().source_text(self.source))
+            }
+            _ => false,
+        };
+        if writes_loader {
+            self.visit_expression(&node.right);
+            self.visit_assignment_target(&node.left);
+        } else {
+            walk::walk_assignment_expression(self, node);
+        }
+    }
+
+    fn visit_simple_assignment_target(&mut self, node: &SimpleAssignmentTarget<'b>) {
+        if let Some(imports) = &mut self.imports {
+            if matches!(node, SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if id.name == "require")
+            {
+                imports.write_require();
+            }
+        }
+        walk::walk_simple_assignment_target(self, node);
+    }
+
+    fn visit_assignment_target_property_identifier(
+        &mut self,
+        node: &AssignmentTargetPropertyIdentifier<'b>,
+    ) {
+        if let Some(imports) = &mut self.imports {
+            if node.binding.name == "require" {
+                imports.write_require();
+            }
+        }
+        walk::walk_assignment_target_property_identifier(self, node);
+    }
+
     fn visit_ts_type_parameter(&mut self, node: &TSTypeParameter<'b>) {
         if let Some(imports) = &mut self.imports {
             imports.type_name(&node.name);
@@ -652,12 +708,20 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                 });
             }
         }
+        // ModuleRecord already distinguishes value imports from type-only aliases.
+        let imports = self.imports.take();
         walk::walk_import_declaration(self, node);
+        self.imports = imports;
     }
 
     fn visit_ts_import_equals_declaration(&mut self, node: &TSImportEqualsDeclaration<'b>) {
         if let TSModuleReference::ExternalModuleReference(module) = &node.module_reference {
             self.push_namespace_import(module.expression.value.as_str(), node.import_kind);
+        }
+        if node.import_kind == ImportOrExportKind::Type {
+            if let Some(imports) = &mut self.imports {
+                imports.type_name(&node.id);
+            }
         }
         walk::walk_ts_import_equals_declaration(self, node);
     }
@@ -683,10 +747,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_import_expression(&mut self, node: &ImportExpression<'b>) {
         if let Some(spec) = static_string_expr(&node.source) {
-            self.value_imports.insert(spec.to_owned());
-            self.facts.push(REL_IMPORT, || {
-                vec![RawValue::str(self.rel_path), RawValue::str(spec)]
-            });
+            self.push_runtime_import(spec);
         }
         walk::walk_import_expression(self, node);
     }
@@ -1019,7 +1080,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     fn visit_call_expression(&mut self, node: &CallExpression<'b>) {
         let (line, col) = self.offset_line_col(node.span.start);
         if let Some(imports) = &mut self.imports {
-            imports.call(&node.callee, (line, col));
+            imports.call(node, (line, col));
         }
         self.push_process_spawn(node.span.start);
         let mut is_iterator_call = false;

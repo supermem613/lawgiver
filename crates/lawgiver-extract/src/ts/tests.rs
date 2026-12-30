@@ -549,6 +549,101 @@ function load(require: (name: string) => void) { require('./other'); }
 }
 
 #[test]
+fn commonjs_require_tracks_only_static_calls_to_the_loader() {
+    let ext = TsExtractor::new();
+    let input = ExtractInput {
+        rel_path: "common/start.cjs",
+        abs_path: Path::new("common/start.cjs"),
+        source: r#"
+const { readFile } = require('node:fs');
+function local(require) { require = stub; require('./param'); }
+{ const deferred = () => require('./block'); let require = stub; }
+function hoisted() { require('./var'); if (ok) { var require; } }
+try {} catch (require) { require('./catch'); }
+host.require = stub;
+host.require('./member');
+require.resolve('./resolve');
+require(name);
+require(`./${name}`);
+require('./extra', other);
+const text = "require('./text')";
+module.exports = require(`./panel`);
+require = stub;
+require('./reassigned');
+"#,
+        content_hash: "test",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let imports: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == REL_IMPORT)
+        .map(|f| f.args[1].clone())
+        .collect();
+    assert_eq!(imports, ["node:fs", "./panel"].map(RawValue::str));
+    crate::tests::assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
+fn commonjs_require_distinguishes_imported_values_from_types() {
+    let ext = TsExtractor::new();
+    let input = ExtractInput {
+        rel_path: "app.ts",
+        abs_path: Path::new("app.ts"),
+        source: "import { load as require } from 'lib'; require('./not-a-module');",
+        content_hash: "test",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let specs = |facts: &[RawFact], relation: &str, index: usize| {
+        facts
+            .iter()
+            .filter(|f| f.relation == relation)
+            .map(|f| f.args[index].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(specs(&facts, REL_IMPORT, 1), [RawValue::str("lib")]);
+    assert_eq!(specs(&facts, REL_IMPORTED_CALL, 3), [RawValue::str("lib")]);
+    crate::tests::assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+
+    for source in [
+        "import type { require } from 'types'; require('./panel');",
+        "import type require = require('types'); require('./panel');",
+    ] {
+        let input = ExtractInput { source, ..input };
+        let facts = ext.extract_all(&input).unwrap();
+        assert_eq!(
+            specs(&facts, REL_IMPORT, 1),
+            ["types", "./panel"].map(RawValue::str),
+            "{source}"
+        );
+        assert_eq!(specs(&facts, REL_IMPORT_TYPE, 1), [RawValue::str("types")]);
+        crate::tests::assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+    }
+}
+
+#[test]
+fn commonjs_require_reads_the_loader_before_replacing_it() {
+    for source in [
+        "require = require('./loader'); require('./other');",
+        "({ require } = require('./loader')); require('./other');",
+    ] {
+        let facts = TsExtractor::new()
+            .extract_all(&ExtractInput {
+                rel_path: "start.cjs",
+                abs_path: Path::new("start.cjs"),
+                source,
+                content_hash: "test",
+            })
+            .unwrap();
+        let imports: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == REL_IMPORT)
+            .map(|f| f.args[1].clone())
+            .collect();
+        assert_eq!(imports, [RawValue::str("./loader")], "{source}");
+    }
+}
+
+#[test]
 fn emits_import_type_only_for_pure_type_imports() {
     let ext = TsExtractor::new();
     let content = r#"
@@ -560,6 +655,8 @@ import { run } from './both';
 export type { E } from './reexport-type';
 type Module = typeof import(`./template`);
 type Value = import('./mixed').Value;
+type Panel = import('./panel').Panel;
+const panel = require('./panel');
 const text = "import('./text').Type";
 "#;
     let input = ExtractInput {
