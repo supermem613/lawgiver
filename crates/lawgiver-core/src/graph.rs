@@ -110,7 +110,15 @@ pub fn compute_import_graph(
                 }
                 (target_sym, Some(path))
             }
-            None => (to, None),
+            None => {
+                // An unresolved alias can spell a real file. Do not restore that edge by name.
+                if let FactValue::Sym(id) = to {
+                    if !aliases.is_empty() && known_files.contains(db.interner.resolve(id)) {
+                        continue;
+                    }
+                }
+                (to, None)
+            }
         };
         let is_rust_parent_child = match (from, resolved_path.as_deref()) {
             (FactValue::Sym(from_id), Some(to_path)) => {
@@ -332,58 +340,28 @@ fn strongconnect(
 
 fn sort_alias_rules(aliases: &[PathAliasRule]) -> Vec<&PathAliasRule> {
     let mut rules: Vec<&PathAliasRule> = aliases.iter().collect();
-    // Match TypeScript's tsconfig paths precedence: exact patterns before wildcard patterns,
-    // then longest non-wildcard prefix/suffix first.
-    rules.sort_by(|a, b| {
-        let a_wild = a.pattern.contains('*');
-        let b_wild = b.pattern.contains('*');
-        a_wild
-            .cmp(&b_wild)
-            .then_with(|| {
-                let a_lit = a.pattern.len().saturating_sub(usize::from(a_wild));
-                let b_lit = b.pattern.len().saturating_sub(usize::from(b_wild));
-                b_lit.cmp(&a_lit)
-            })
-            .then_with(|| a.pattern.cmp(&b.pattern))
-    });
+    // Exact keys sort first. TypeScript breaks equal prefix lengths by declaration order.
+    rules.sort_by_key(|rule| rule.pattern.find('*').map(std::cmp::Reverse));
     rules
 }
 
-fn resolve_alias_target(
-    spec: &str,
-    known_files: &BTreeSet<String>,
-    aliases: &[&PathAliasRule],
-) -> Option<String> {
+fn select_alias<'a, 's>(
+    spec: &'s str,
+    aliases: &[&'a PathAliasRule],
+) -> Option<(&'a PathAliasRule, Option<&'s str>)> {
     for rule in aliases {
         if let Some((prefix, suffix)) = rule.pattern.split_once('*') {
-            // Only single-wildcard tsconfig patterns are valid; skip multi-star patterns.
             if suffix.contains('*') {
                 continue;
             }
-            if spec.starts_with(prefix)
-                && spec.ends_with(suffix)
-                && spec.len() >= prefix.len() + suffix.len()
+            if let Some(capture) = spec
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(suffix))
             {
-                let wildcard = &spec[prefix.len()..spec.len() - suffix.len()];
-                for target in &rule.targets {
-                    let substituted = if let Some((t_pre, t_suf)) = target.split_once('*') {
-                        format!("{t_pre}{wildcard}{t_suf}")
-                    } else {
-                        target.clone()
-                    };
-                    let normalized = normalize_rel_join("", &substituted);
-                    if let Some(hit) = match_known_file(&normalized, known_files) {
-                        return Some(hit);
-                    }
-                }
+                return Some((rule, Some(capture)));
             }
         } else if spec == rule.pattern {
-            for target in &rule.targets {
-                let normalized = normalize_rel_join("", target);
-                if let Some(hit) = match_known_file(&normalized, known_files) {
-                    return Some(hit);
-                }
-            }
+            return Some((rule, None));
         }
     }
     None
@@ -404,7 +382,8 @@ fn resolve_import_target(
     if clean_spec.is_empty() {
         return None;
     }
-    if known_files.contains(clean_spec) {
+    let direct = known_files.contains(clean_spec);
+    if direct && (aliases.is_empty() || !is_js_ts_path(from_file)) {
         return Some(clean_spec.to_string());
     }
 
@@ -414,8 +393,22 @@ fn resolve_import_target(
         return match_known_file(&candidate, known_files);
     }
 
-    if let Some(hit) = resolve_alias_target(clean_spec, known_files, aliases) {
-        return Some(hit);
+    if let Some((rule, wildcard)) = select_alias(clean_spec, aliases) {
+        // Missing files permit fallback within this key, never to another key.
+        let hit = rule.targets.iter().find_map(|target| {
+            let path = match (wildcard, target.split_once('*')) {
+                (Some(capture), Some((pre, post))) => {
+                    normalize_rel_join("", &format!("{pre}{capture}{post}"))
+                }
+                _ => normalize_rel_join("", target),
+            };
+            match_known_file(&path, known_files)
+        });
+        if hit.is_some() || is_js_ts_path(from_file) {
+            return hit;
+        }
+    } else if direct {
+        return Some(clean_spec.to_string());
     }
 
     // In JS/TS, bare specifiers (e.g. `import ... from "sonner"`) refer to external

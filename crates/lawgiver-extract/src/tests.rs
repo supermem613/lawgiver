@@ -1107,6 +1107,155 @@ fn component_demand_keeps_cross_language_edges_without_building_cycle_rows() {
     );
 }
 
+fn resolved_edges(db: &lawgiver_core::facts::FactDatabase) -> BTreeSet<(&str, &str)> {
+    db.relation("import_resolved")
+        .into_iter()
+        .flat_map(|edges| edges.iter())
+        .map(|row| {
+            let (FactValue::Sym(from), FactValue::Sym(to)) = (row[0], row[1]) else {
+                panic!("expected import edge")
+            };
+            (db.interner.resolve(from), db.interner.resolve(to))
+        })
+        .collect()
+}
+
+#[test]
+fn tsconfig_paths_selects_one_pattern_before_probing_targets() {
+    let config = r#"{"compilerOptions":{"paths":{
+        "@ui/*/button": ["./legacy/*/button"],
+        "@ui/list/*": ["./missing/*", "./current/*"],
+        "@ui/list/icon": ["./missing/icon"],
+        "@ui/*": ["./fallback/*"]
+    }}}"#;
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files(&[
+            ("tsconfig.json", config),
+            (
+                "app.ts",
+                "import '@ui/list/button'; import '@ui/list/icon'; import '@ui/list/title';",
+            ),
+            ("current/button.ts", ""),
+            ("current/icon.ts", ""),
+            ("legacy/list/button.ts", ""),
+            ("fallback/list/title.ts", ""),
+        ])
+        .unwrap();
+    assert_eq!(
+        resolved_edges(&db),
+        [("app.ts", "current/button.ts")].into()
+    );
+}
+
+#[test]
+fn tsconfig_paths_breaks_prefix_ties_in_declaration_order() {
+    let registry = ExtractorRegistry::with_builtins();
+    for (patterns, expected) in [
+        (
+            r#""@ui/*/tab":["./specific"], "@ui/*":["./general"]"#,
+            "specific.ts",
+        ),
+        (
+            r#""@ui/*":["./general"], "@ui/*/tab":["./specific"]"#,
+            "general.ts",
+        ),
+    ] {
+        let config = format!(r#"{{"compilerOptions":{{"paths":{{{patterns}}}}}}}"#);
+        let db = registry
+            .extract_memory_files(&[
+                ("tsconfig.json", &config),
+                ("app.ts", "import '@ui/list/tab';"),
+                ("general.ts", ""),
+                ("specific.ts", ""),
+            ])
+            .unwrap();
+        assert_eq!(resolved_edges(&db), [("app.ts", expected)].into());
+    }
+}
+
+#[test]
+fn tsconfig_paths_takes_precedence_over_coincidental_file_names() {
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files(&[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{
+                    "alias.ts": ["./actual.ts"],
+                    "missing.ts": ["./absent.ts"]
+                }}}"#,
+            ),
+            ("app.ts", "import 'alias.ts'; import 'missing.ts';"),
+            ("alias.ts", "import './app';"),
+            ("missing.ts", "import './app';"),
+            ("actual.ts", ""),
+        ])
+        .unwrap();
+    assert_eq!(
+        resolved_edges(&db),
+        [
+            ("app.ts", "actual.ts"),
+            ("alias.ts", "app.ts"),
+            ("missing.ts", "app.ts"),
+        ]
+        .into()
+    );
+    assert!(db.relation("import_cycle").is_none_or(|r| r.is_empty()));
+}
+
+#[test]
+fn tsconfig_paths_miss_does_not_hide_native_module_resolution() {
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files(&[
+            ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":"."}}"#),
+            ("src/lib.rs", "use crate::model::Item;"),
+            ("src/model.rs", "pub struct Item;"),
+        ])
+        .unwrap();
+    assert_eq!(resolved_edges(&db), [("src/lib.rs", "src/model.rs")].into());
+}
+
+#[test]
+fn tsconfig_paths_inherits_options_before_applying_base_url() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::create_dir(root.join("mapped")).unwrap();
+    std::fs::write(
+        root.join("config/base.json"),
+        r#"{"compilerOptions":{"paths":{"*":["./mapped/*"],"old":["./legacy"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("app.ts"), "import 'widget'; import 'old';").unwrap();
+    std::fs::write(root.join("config/legacy.ts"), "").unwrap();
+    std::fs::write(root.join("mapped/widget.ts"), "").unwrap();
+    let registry = ExtractorRegistry::with_builtins();
+    for options in [
+        r#"{"baseUrl":"."}"#,
+        r#"{"paths":{"widget":["./mapped/widget"]}}"#,
+    ] {
+        std::fs::write(
+            root.join("tsconfig.json"),
+            format!(r#"{{"extends":"./config/base.json","compilerOptions":{options}}}"#),
+        )
+        .unwrap();
+        let out = registry
+            .extract_paths(
+                root,
+                &[],
+                None,
+                &ExtractOptions {
+                    use_cache: false,
+                    ..ExtractOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            resolved_edges(&out.db),
+            [("app.ts", "mapped/widget.ts")].into()
+        );
+    }
+}
+
 #[test]
 fn extracts_tsconfig_aliases_and_import_resolved_in_workspace() {
     use lawgiver_core::facts::{FactValue, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED};

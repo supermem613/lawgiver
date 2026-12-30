@@ -2049,6 +2049,10 @@ impl ExtractorRegistry {
     ) -> String {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"lawgiver-workspace-snapshot-v1\0");
+        if need_scc {
+            // Snapshots store the resolved graph, not just the per-file import facts.
+            hasher.update(b"import-graph-v2\0");
+        }
         hasher.update(&CACHE_SCHEMA_VERSION.to_le_bytes());
         hasher.update(&(options.max_file_bytes).to_le_bytes());
         hasher.update(&[
@@ -2211,10 +2215,11 @@ impl ExtractorRegistry {
         }
         self.link_sources(&mut db, &plan, &[], true);
         if graph {
-            let aliases = tsconfig_src
-                .map(|(_, src)| parse_tsconfig_aliases(src, ""))
-                .unwrap_or_default();
-            compute_import_graph(&mut db, &aliases, |rel| plan.needs(rel));
+            let mut aliases = TsAliases::default();
+            if let Some((_, src)) = tsconfig_src {
+                aliases.inherit(src, "");
+            }
+            compute_import_graph(&mut db, &aliases.into_rules(), |rel| plan.needs(rel));
         }
         if dirs {
             let dir_refs: Vec<(&str, &str)> = files_with_lang
@@ -2861,20 +2866,20 @@ fn decode_workspace_snapshot_body(
 }
 
 fn load_tsconfig_aliases_from_disk(repo_root: &Path) -> (Vec<PathAliasRule>, Vec<String>) {
-    let mut rules = Vec::new();
+    let mut aliases = TsAliases::default();
     let mut visited = BTreeSet::new();
     load_tsconfig_chain(
         repo_root,
         Path::new("tsconfig.json"),
         0,
         &mut visited,
-        &mut rules,
+        &mut aliases,
     );
     let visited_rels = visited
         .into_iter()
         .map(|p| normalize_rel_path(&p))
         .collect();
-    (rules, visited_rels)
+    (aliases.into_rules(), visited_rels)
 }
 
 fn load_tsconfig_chain(
@@ -2882,7 +2887,7 @@ fn load_tsconfig_chain(
     rel_config: &Path,
     depth: usize,
     visited: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<PathAliasRule>,
+    aliases: &mut TsAliases,
 ) {
     if depth >= 4 || !visited.insert(rel_config.to_path_buf()) {
         return;
@@ -2895,77 +2900,120 @@ fn load_tsconfig_chain(
         .parent()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    let mut local_rules = parse_tsconfig_aliases(&raw, &config_dir);
-    out.append(&mut local_rules);
-
-    // Follow single-file local `"extends": "./tsconfig.base.json"` when present.
-    if let Ok(cleaned) = crate::jsonc::strip_jsonc(&raw) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-            if let Some(extends) = val.get("extends").and_then(|v| v.as_str()) {
-                if extends.starts_with("./") || extends.starts_with("../") {
-                    let parent = rel_config.parent().unwrap_or_else(|| Path::new(""));
-                    let mut next = parent.join(extends);
-                    if next.extension().is_none() {
-                        next.set_extension("json");
-                    }
-                    load_tsconfig_chain(repo_root, &next, depth + 1, visited, out);
-                }
+    if let Some(extends) = aliases.inherit(&raw, &config_dir) {
+        if extends.starts_with("./") || extends.starts_with("../") {
+            let parent = rel_config.parent().unwrap_or_else(|| Path::new(""));
+            let mut next = parent.join(extends);
+            if next.extension().is_none() {
+                next.set_extension("json");
             }
+            load_tsconfig_chain(repo_root, &next, depth + 1, visited, aliases);
         }
     }
 }
 
-fn parse_tsconfig_aliases(source: &str, config_dir: &str) -> Vec<PathAliasRule> {
-    let Ok(cleaned) = crate::jsonc::strip_jsonc(source) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
-        return Vec::new();
-    };
-    let Some(opts) = val.get("compilerOptions").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
+#[derive(Deserialize)]
+struct TsConfig {
+    #[serde(default, rename = "compilerOptions")]
+    options: TsCompilerOptions,
+    extends: Option<serde_json::Value>,
+}
 
-    let base_url = opts.get("baseUrl").and_then(|v| v.as_str());
-    let base_prefix = match base_url {
-        Some(url) => join_rel_prefix(config_dir, url),
-        None => config_dir.trim_matches('/').to_owned(),
-    };
+#[derive(Default, Deserialize)]
+struct TsCompilerOptions {
+    #[serde(rename = "baseUrl")]
+    base_url: Option<String>,
+    paths: Option<OrderedPaths>,
+}
 
-    let mut rules = Vec::new();
-    if let Some(paths) = opts.get("paths").and_then(|v| v.as_object()) {
-        for (pattern, targets_val) in paths {
-            let Some(arr) = targets_val.as_array() else {
-                continue;
-            };
-            let targets: Vec<String> = arr
-                .iter()
-                .filter_map(|item| item.as_str())
-                .map(|target| join_rel_prefix(&base_prefix, target))
-                .filter(|t| !t.is_empty())
-                .collect();
-            if !targets.is_empty() {
-                rules.push(PathAliasRule {
-                    pattern: pattern.clone(),
-                    targets,
-                });
+// A serde_json::Value object can sort keys, losing the tie-breaker for equal prefixes.
+#[derive(Deserialize)]
+struct OrderedPaths(#[serde(deserialize_with = "ordered_paths")] Vec<(String, serde_json::Value)>);
+
+fn ordered_paths<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, serde_json::Value)>, D::Error> {
+    struct Paths;
+
+    impl<'de> serde::de::Visitor<'de> for Paths {
+        type Value = Vec<(String, serde_json::Value)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a TypeScript paths object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut paths = Vec::new();
+            while let Some(entry) = map.next_entry()? {
+                paths.push(entry);
             }
+            Ok(paths)
         }
     }
 
-    if base_url.is_some() {
-        let target = if base_prefix.is_empty() {
-            "*".to_owned()
-        } else {
-            format!("{base_prefix}/*")
-        };
-        rules.push(PathAliasRule {
-            pattern: "*".to_owned(),
-            targets: vec![target],
-        });
+    deserializer.deserialize_map(Paths)
+}
+
+#[derive(Default)]
+struct TsAliases {
+    base_url: Option<String>,
+    paths: Option<(String, OrderedPaths)>,
+}
+
+impl TsAliases {
+    fn inherit(&mut self, source: &str, config_dir: &str) -> Option<String> {
+        let cleaned = crate::jsonc::strip_jsonc(source).ok()?;
+        let config = serde_json::from_str::<TsConfig>(&cleaned).ok()?;
+        // Visit the child first. A paths object replaces the entire parent map,
+        // but baseUrl is inherited independently and applies to the winning map.
+        if self.base_url.is_none() {
+            self.base_url = config
+                .options
+                .base_url
+                .map(|url| join_rel_prefix(config_dir, &url));
+        }
+        if self.paths.is_none() {
+            self.paths = config
+                .options
+                .paths
+                .map(|paths| (config_dir.to_owned(), paths));
+        }
+        match config.extends {
+            Some(serde_json::Value::String(path)) => Some(path),
+            _ => None,
+        }
     }
 
-    rules
+    fn into_rules(self) -> Vec<PathAliasRule> {
+        let mut rules = Vec::new();
+        if let Some((dir, OrderedPaths(paths))) = self.paths {
+            let base = self.base_url.as_deref().unwrap_or(&dir);
+            for (pattern, targets_val) in paths {
+                let Some(arr) = targets_val.as_array() else {
+                    continue;
+                };
+                let targets: Vec<String> = arr
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(|target| join_rel_prefix(base, target))
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if !targets.is_empty() {
+                    rules.push(PathAliasRule { pattern, targets });
+                }
+            }
+        }
+        if let Some(base) = self.base_url {
+            rules.push(PathAliasRule {
+                pattern: "*".to_owned(),
+                targets: vec![join_rel_prefix(&base, "*")],
+            });
+        }
+        rules
+    }
 }
 
 fn join_rel_prefix(base: &str, rel: &str) -> String {
