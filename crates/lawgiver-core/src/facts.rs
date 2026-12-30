@@ -472,7 +472,7 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         kind: RelationKind::Primitive,
         language: None,
         columns: &[col("File", ColumnType::Str), col("Spec", ColumnType::Str)],
-        description: "Compile-time-only type import path (`import type` / `export type`); included in `import_resolved` but excluded from runtime `import_cycle`",
+        description: "Compile-time-only import path, including TypeScript `import type`, `export type`, and inline import types. Included in `import_resolved` but excluded from runtime `import_cycle`",
     },
     RelationSpec {
         name: REL_IMPORT_SYMBOL,

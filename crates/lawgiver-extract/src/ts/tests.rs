@@ -558,15 +558,17 @@ import { type C, val } from './mixed';
 import type { D } from './both';
 import { run } from './both';
 export type { E } from './reexport-type';
+type Module = typeof import(`./template`);
+type Value = import('./mixed').Value;
+const text = "import('./text').Type";
 "#;
-    let facts = ext
-        .extract_all(&ExtractInput {
-            rel_path: "src/app.ts",
-            abs_path: Path::new("src/app.ts"),
-            source: content,
-            content_hash: "h",
-        })
-        .expect("extract");
+    let input = ExtractInput {
+        rel_path: "src/app.ts",
+        abs_path: Path::new("src/app.ts"),
+        source: content,
+        content_hash: "h",
+    };
+    let facts = ext.extract_all(&input).expect("extract");
 
     let type_only: Vec<&str> = facts
         .iter()
@@ -578,8 +580,14 @@ export type { E } from './reexport-type';
         .collect();
     assert_eq!(
         type_only,
-        vec!["./inline-type-only", "./reexport-type", "./type-only"]
+        vec![
+            "./inline-type-only",
+            "./reexport-type",
+            "./template",
+            "./type-only"
+        ]
     );
+    crate::tests::assert_needed_facts_match_full_extraction(&ext, &input, &facts);
 }
 
 #[test]

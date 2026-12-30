@@ -1121,6 +1121,44 @@ fn resolved_edges(db: &lawgiver_core::facts::FactDatabase) -> BTreeSet<(&str, &s
 }
 
 #[test]
+fn inline_import_types_resolve_without_creating_runtime_cycles() {
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files(&[
+            (
+                "app.ts",
+                "type View = import('./box').Box<typeof import('./panel')>;\n\
+                 type Data = import('./data').Data;\n\
+                 import './data';",
+            ),
+            (
+                "box.ts",
+                "import './app'; export type Box<T> = { value: T };",
+            ),
+            ("panel.ts", "import './app'; export const panel = 1;"),
+            ("data.ts", "import './app'; export type Data = string;"),
+        ])
+        .unwrap();
+    assert_eq!(
+        (
+            resolved_edges(&db),
+            db.relation("import_cycle").map_or(0, |rows| rows.len())
+        ),
+        (
+            [
+                ("app.ts", "box.ts"),
+                ("app.ts", "panel.ts"),
+                ("app.ts", "data.ts"),
+                ("box.ts", "app.ts"),
+                ("panel.ts", "app.ts"),
+                ("data.ts", "app.ts"),
+            ]
+            .into(),
+            2
+        )
+    );
+}
+
+#[test]
 fn typescript_module_extensions_resolve_explicit_imports_and_type_only_edges() {
     let registry = ExtractorRegistry::with_builtins();
     for (back_edge, cycles) in [

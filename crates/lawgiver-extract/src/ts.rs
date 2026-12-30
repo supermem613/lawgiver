@@ -17,8 +17,9 @@ use oxc_ast::ast::{
     ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
     JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement, MemberExpression,
     MethodDefinition, NewExpression, PropertyDefinition, Statement, StringLiteral,
-    TSEnumMemberName, TSImportEqualsDeclaration, TSInterfaceDeclaration, TSModuleReference,
-    TSTypeAliasDeclaration, TSTypeParameter, UnaryOperator, VariableDeclarator, WhileStatement,
+    TSEnumMemberName, TSImportEqualsDeclaration, TSImportType, TSInterfaceDeclaration, TSLiteral,
+    TSModuleReference, TSType, TSTypeAliasDeclaration, TSTypeParameter, UnaryOperator,
+    VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -92,7 +93,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "19"
+        "20"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -659,6 +660,25 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
             self.push_namespace_import(module.expression.value.as_str(), node.import_kind);
         }
         walk::walk_ts_import_equals_declaration(self, node);
+    }
+
+    fn visit_ts_import_type(&mut self, node: &TSImportType<'b>) {
+        if let TSType::TSLiteralType(literal) = &node.parameter {
+            let spec = match &literal.literal {
+                TSLiteral::StringLiteral(s) => Some(s.value),
+                TSLiteral::TemplateLiteral(t) if t.is_no_substitution_template() => t.quasi(),
+                _ => None,
+            };
+            if let Some(spec) = spec {
+                if self.facts.wants(REL_IMPORT_TYPE) {
+                    self.type_only_imports.insert(spec.as_str().to_owned());
+                }
+                self.facts.push(REL_IMPORT, || {
+                    vec![RawValue::str(self.rel_path), RawValue::str(spec.as_str())]
+                });
+            }
+        }
+        walk::walk_ts_import_type(self, node);
     }
 
     fn visit_import_expression(&mut self, node: &ImportExpression<'b>) {
