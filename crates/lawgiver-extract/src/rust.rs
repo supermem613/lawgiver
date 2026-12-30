@@ -6,13 +6,14 @@ mod spans;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSites as Sites};
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_ATTR, REL_ATTR_OWNER, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_ARG,
-    REL_CALL_EDGE, REL_CALL_SITE, REL_COMMENT, REL_CONDITIONAL_ATTR, REL_CONST_DEF, REL_DEF,
-    REL_EXPORT, REL_FILE, REL_FN_META, REL_GLOB_EXPORT, REL_IGNORED_TEST, REL_IMPORT,
-    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
+    REL_CALL_EDGE, REL_CALL_SITE, REL_CFG_REQUIREMENT, REL_COMMENT, REL_CONDITIONAL_ATTR,
+    REL_CONST_DEF, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META, REL_GLOB_EXPORT, REL_IGNORED_TEST,
+    REL_IMPORT, REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
     REL_MACRO_CALL, REL_METHOD_CALL, REL_METHOD_CHAIN, REL_METHOD_CHAIN_LINK, REL_MODULE_DECL,
     REL_MODULE_STEM, REL_PATH_REF, REL_STRING_LIT, REL_STRUCT_DEF, REL_SUPPRESSION,
     REL_SYMBOL_DECL, REL_TEST_FN, REL_UNIT_RETURN, REL_UNSAFE_SITE,
@@ -70,6 +71,7 @@ impl RustExtractor {
                 REL_METHOD_CHAIN.into(),
                 REL_METHOD_CHAIN_LINK.into(),
                 REL_PATH_REF.into(),
+                REL_CFG_REQUIREMENT.into(),
             ]),
         }
     }
@@ -87,7 +89,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "21"
+        "22"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -154,6 +156,8 @@ impl Extractor for RustExtractor {
             needs_method_receiver: facts.wants_any(&[REL_METHOD_CHAIN_LINK]),
             needs_attr_owner: facts.wants_any(&[REL_ATTR_OWNER]),
             needs_conditional_attr: facts.wants_any(&[REL_CONDITIONAL_ATTR]),
+            needs_path_ref: facts.wants_any(&[REL_PATH_REF]),
+            cfg_requirements: facts.wants_any(&[REL_CFG_REQUIREMENT]).then(Vec::new),
             needs_attr_details: facts.wants_any(&[REL_ATTR, REL_SUPPRESSION, REL_IGNORED_TEST]),
             inline_mod_dir: facts.wants_any(&[REL_MODULE_STEM]).then(String::new),
             needs_test_context: contexts.wants(Sites::ALL)
@@ -217,6 +221,7 @@ struct RustVisitor<'a, 'n> {
     needs_method_receiver: bool,
     needs_attr_owner: bool,
     needs_conditional_attr: bool,
+    needs_path_ref: bool,
     needs_attr_details: bool,
     needs_test_context: bool,
     contexts: crate::source::TestContexts<'a>,
@@ -230,6 +235,7 @@ struct RustVisitor<'a, 'n> {
     immediate_body: bool,
     use_aliases: HashMap<String, String>,
     cfg_guards: Vec<String>,
+    cfg_requirements: Option<Vec<cfg::Requirement>>,
     borrowed_depth: usize,
     in_fn_param: bool,
     inline_mod_depth: usize,
@@ -339,28 +345,32 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
     }
 
     fn resolve_path_with_flag(&self, path: &syn::Path) -> (String, bool) {
-        let raw = path_to_string(path);
-        let (first, rest) = raw.split_once("::").unwrap_or((&raw, ""));
-        if let Some(expanded) = self.use_aliases.get(first) {
-            let full = if rest.is_empty() {
-                expanded.clone()
-            } else {
-                format!("{expanded}::{rest}")
-            };
-            return (full, true);
+        let mut segments = path.segments.iter();
+        let Some(first) = segments.next() else {
+            return (String::new(), false);
+        };
+        let name = first.ident.to_string();
+        let alias = self.use_aliases.get(&name);
+        let mut resolved = alias.cloned().unwrap_or(name);
+        for segment in segments {
+            write!(resolved, "::{}", segment.ident).expect("writing to a String cannot fail");
         }
-        (raw, false)
+        (resolved, alias.is_some())
     }
 
-    fn push_cfg_guards(&mut self, attrs: &[syn::Attribute]) -> (usize, cfg::Context) {
-        let saved = (self.cfg_guards.len(), self.context);
+    fn push_cfg_guards(&mut self, attrs: &[syn::Attribute]) -> (usize, usize, cfg::Context) {
+        let saved = (
+            self.cfg_guards.len(),
+            self.cfg_requirements.as_ref().map_or(0, Vec::len),
+            self.context,
+        );
         if attrs.is_empty() {
             return saved;
         }
-        if self.needs_test_context {
-            self.context.restrict(attrs);
+        if self.needs_test_context || self.cfg_requirements.is_some() {
+            self.context.restrict(attrs, self.cfg_requirements.as_mut());
         }
-        if !self.facts.wants(REL_PATH_REF) {
+        if !self.needs_path_ref {
             return saved;
         }
         for attr in attrs {
@@ -373,21 +383,46 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         saved
     }
 
-    fn restore_cfg(&mut self, (len, context): (usize, cfg::Context)) {
+    fn restore_cfg(&mut self, (len, required, context): (usize, usize, cfg::Context)) {
         self.cfg_guards.truncate(len);
+        if let Some(terms) = &mut self.cfg_requirements {
+            terms.truncate(required);
+        }
         self.context = context;
     }
 
-    fn cfg_guard_string(&self) -> String {
-        self.cfg_guards.join(",")
+    fn needs_path_site(&self) -> bool {
+        self.needs_path_ref
+            || self
+                .cfg_requirements
+                .as_ref()
+                .is_some_and(|terms| !terms.is_empty())
     }
 
-    fn push_path_ref(&mut self, span: Span, path: &str, context: &str, is_borrowed: bool) {
-        if !self.facts.wants(REL_PATH_REF) {
+    fn push_path_ref(
+        &mut self,
+        span: Span,
+        path: impl Into<String>,
+        context: &str,
+        is_borrowed: bool,
+    ) {
+        if !self.needs_path_site() {
             return;
         }
         let (line, col) = Self::line_col(span);
-        let cfg = self.cfg_guard_string();
+        if let Some(terms) = &self.cfg_requirements {
+            for (option, enabled) in terms {
+                self.facts.push(REL_CFG_REQUIREMENT, || {
+                    vec![
+                        RawValue::str(self.rel_path),
+                        RawValue::int(line),
+                        RawValue::int(col),
+                        RawValue::str(option),
+                        RawValue::bool(*enabled),
+                    ]
+                });
+            }
+        }
         self.facts.push(REL_PATH_REF, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -396,7 +431,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
                 RawValue::str(path),
                 RawValue::str(context),
                 RawValue::bool(is_borrowed),
-                RawValue::str(cfg),
+                RawValue::str(self.cfg_guards.join(",")),
             ]
         });
     }
@@ -549,7 +584,7 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
             });
             // Argument rows are emitted before the expression visitor enters the argument.
             let mut context = self.context;
-            context.restrict(expr_attrs(arg).unwrap_or_default());
+            context.restrict(expr_attrs(arg).unwrap_or_default(), None);
             self.facts.push(REL_CALL_ARG, || {
                 vec![
                     RawValue::str(self.rel_path),
@@ -1157,12 +1192,11 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     }
 
     fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
-        if self.facts.wants(REL_PATH_REF) {
-            let (resolved, _) = self.resolve_path_with_flag(&node.path);
+        if self.needs_path_site() {
             let context = if self.in_fn_param { "fn_param" } else { "type" };
             self.push_path_ref(
                 path_start(&node.path),
-                &resolved,
+                self.resolve_path(&node.path),
                 context,
                 self.borrowed_depth > 0,
             );
@@ -1171,19 +1205,23 @@ impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        if self.facts.wants(REL_PATH_REF) {
+        if self.needs_path_site() {
             let (resolved, was_expanded) = self.resolve_path_with_flag(&node.path);
             if was_expanded || node.path.segments.len() > 1 {
-                self.push_path_ref(path_start(&node.path), &resolved, "expr_path", false);
+                self.push_path_ref(path_start(&node.path), resolved, "expr_path", false);
             }
         }
         visit::visit_expr_path(self, node);
     }
 
     fn visit_expr(&mut self, node: &'ast syn::Expr) {
-        let saved_cfg = self.push_cfg_guards(expr_attrs(node).unwrap_or_default());
-        visit::visit_expr(self, node);
-        self.restore_cfg(saved_cfg);
+        if let Some(attrs) = expr_attrs(node).filter(|attrs| !attrs.is_empty()) {
+            let saved_cfg = self.push_cfg_guards(attrs);
+            visit::visit_expr(self, node);
+            self.restore_cfg(saved_cfg);
+        } else {
+            visit::visit_expr(self, node);
+        }
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {

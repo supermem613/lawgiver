@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use proc_macro2::Span;
 use syn::ext::IdentExt;
 use syn::parse::ParseStream;
@@ -56,96 +58,92 @@ fn collect_paths(input: ParseStream<'_>, paths: &mut Vec<(Span, String)>) -> syn
     Ok(())
 }
 
-// Each mask records which builds can produce that outcome. Unknown options can
-// produce either outcome in either build. Negation swaps the two masks.
+// Builds that can satisfy the predicate. Unknown options allow both builds.
 const PRODUCTION: u8 = 1;
 const TEST: u8 = 2;
 const BOTH: u8 = PRODUCTION | TEST;
 
-#[derive(Clone, Copy)]
-struct Predicate {
-    yes: u8,
-    no: u8,
-}
+pub(super) type Requirement = (String, bool);
 
-impl Predicate {
-    const TRUE: Self = Self { yes: BOTH, no: 0 };
-    const FALSE: Self = Self { yes: 0, no: BOTH };
-    const UNKNOWN: Self = Self {
-        yes: BOTH,
-        no: BOTH,
-    };
-
-    fn and(self, other: Self) -> Self {
-        Self {
-            yes: self.yes & other.yes,
-            no: self.no | other.no,
-        }
-    }
-
-    fn or(self, other: Self) -> Self {
-        Self {
-            yes: self.yes | other.yes,
-            no: self.no & other.no,
-        }
-    }
-}
-
-fn predicate(input: ParseStream<'_>) -> syn::Result<Predicate> {
+fn predicate<const TRACK: bool>(
+    input: ParseStream<'_>,
+    positive: bool,
+    terms: &mut Vec<Requirement>,
+) -> syn::Result<u8> {
     let name = input.call(Ident::parse_any)?;
     if input.peek(Token![=]) {
         input.parse::<Token![=]>()?;
-        input.parse::<LitStr>()?;
-        return Ok(Predicate::UNKNOWN);
+        let value = input.parse::<LitStr>()?;
+        if TRACK {
+            terms.push((format!("{}={}", name.unraw(), value.value()), positive));
+        }
+        return Ok(BOTH);
     }
     if !input.peek(syn::token::Paren) {
-        return Ok(if name == "test" || name == "r#test" {
-            Predicate {
-                yes: TEST,
-                no: PRODUCTION,
-            }
-        } else if name == "true" {
-            Predicate::TRUE
-        } else if name == "false" {
-            Predicate::FALSE
-        } else {
-            Predicate::UNKNOWN
-        });
+        if name == "true" || name == "false" {
+            return Ok(if (name == "true") == positive {
+                BOTH
+            } else {
+                0
+            });
+        }
+        if TRACK {
+            terms.push((name.unraw().to_string(), positive));
+        }
+        if name == "test" || name == "r#test" {
+            return Ok(if positive { TEST } else { PRODUCTION });
+        }
+        return Ok(BOTH);
     }
     let args;
     parenthesized!(args in input);
+    let name = name.unraw();
     if name == "not" {
-        let p = single(&args)?;
-        return Ok(Predicate {
-            yes: p.no,
-            no: p.yes,
-        });
+        return single::<TRACK>(&args, !positive, terms);
     }
-    let all = name == "all";
-    if !all && name != "any" {
-        return Err(args.error("unknown cfg operator"));
-    }
-    let mut result = if all {
-        Predicate::TRUE
+    // Push negation down to the leaves so that only alternatives need a merge.
+    let all = if name == "all" {
+        positive
+    } else if name == "any" {
+        !positive
     } else {
-        Predicate::FALSE
+        return Err(args.error("unknown cfg operator"));
     };
+    let mut builds = if all { BOTH } else { 0 };
+    let mut common: Option<Vec<Requirement>> = None;
     while !args.is_empty() {
-        let next = predicate(&args)?;
-        result = if all {
-            result.and(next)
+        if TRACK && !all {
+            let mut branch = Vec::new();
+            let next = predicate::<TRACK>(&args, positive, &mut branch)?;
+            if next != 0 {
+                if let Some(shared) = &mut common {
+                    let options: HashSet<_> = branch.into_iter().collect();
+                    shared.retain(|term| options.contains(term));
+                } else {
+                    common = Some(branch);
+                }
+            }
+            builds |= next;
         } else {
-            result.or(next)
-        };
+            let next = predicate::<TRACK>(&args, positive, terms)?;
+            builds = if all { builds & next } else { builds | next };
+        }
         if !args.is_empty() {
             args.parse::<Token![,]>()?;
         }
     }
-    Ok(result)
+    if let Some(shared) = common {
+        terms.extend(shared);
+    }
+    Ok(builds)
 }
 
-fn single(input: ParseStream<'_>) -> syn::Result<Predicate> {
-    let result = predicate(input)?;
+fn single<const TRACK: bool>(
+    input: ParseStream<'_>,
+    positive: bool,
+    terms: &mut Vec<Requirement>,
+) -> syn::Result<u8> {
+    let result = predicate::<TRACK>(input, positive, terms)?;
     input.parse::<Option<Token![,]>>()?;
     if !input.is_empty() {
         return Err(input.error("expected one cfg predicate"));
@@ -171,11 +169,24 @@ impl Context {
         self.explicit_test || self.builds == TEST
     }
 
-    pub fn restrict(&mut self, attrs: &[Attribute]) {
+    pub fn restrict(&mut self, attrs: &[Attribute], mut terms: Option<&mut Vec<Requirement>>) {
         for attr in attrs {
-            if attr.path().is_ident("cfg") {
-                if let Ok(value) = attr.parse_args_with(single) {
-                    self.builds &= value.yes;
+            if attr.path().is_ident("cfg") || attr.path().is_ident("r#cfg") {
+                let parsed = if let Some(out) = terms.as_deref_mut() {
+                    let start = out.len();
+                    let parsed = attr
+                        .parse_args_with(|input: ParseStream<'_>| single::<true>(input, true, out));
+                    if parsed.is_err() {
+                        out.truncate(start);
+                    }
+                    parsed
+                } else {
+                    attr.parse_args_with(|input: ParseStream<'_>| {
+                        single::<false>(input, true, &mut Vec::new())
+                    })
+                };
+                if let Ok(builds) = parsed {
+                    self.builds &= builds;
                 }
             }
         }

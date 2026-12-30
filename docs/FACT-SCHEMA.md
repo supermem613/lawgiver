@@ -218,10 +218,19 @@ These relations currently have one producer language or format:
 | `method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `code` | `rust` | `str, int, int, str, str, str, bool` | Full Rust method-call receiver chain preserving resolved root expression and intermediate methods |
 | `method_chain_link(File, Line, Col, ReceiverLine, ReceiverCol)` | `code` | `rust` | `str, int, int, int, int` | Links a method to the [preceding method](#rust-method-receivers) in the same receiver chain |
 | `path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `code` | `rust` | `str, int, int, str, str, bool, str` | Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard |
+| `cfg_requirement(File, Line, Col, Option, Enabled)` | `code` | `rust` | `str, int, int, str, bool` | Rust `cfg` option (`name` or `key=value`) required on or off by enclosing guards at a `path_ref` site |
 | `imported_call(File, Line, Col, Spec, Imported, Local, Member, InTest)` | `code` | `ts` | `str, int, int, str, str, str, str, bool` | Direct call or single static member call on a named value import. `Member` is empty for a direct call. |
 | `jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | Quoted JSX values, braced string literals, and templates without substitutions retain their string value. Other expressions use `<expr>`. Spreads do not produce attribute rows. |
 | `global_object_member(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Direct member of `window` or `globalThis`, including literal identifier keys in brackets |
 | `process_spawn(File, Line, Col, Module, Api)` | `code` | `ts` | `str, int, int, str, str` | Statically resolved Node child_process call fact for `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync`, or `fork` |
+
+## Rust cfg requirements
+
+Join `cfg_requirement` to `path_ref` by file, line and column. Use it instead of searching `CfgGuard` for a required option. That string preserves the original flattened format, not the grouping of nested predicates.
+
+`Option` is a flag name or a key and decoded string value separated by the first `=`. `Enabled` is `true` for a required option and `false` for an excluded option. For example, `#[cfg(not(any(a, not(b))))]` requires `a` off and `b` on. No row means the extractor did not prove a requirement.
+
+Enclosing `#[cfg]` attributes and `all` combine requirements. `any` keeps only requirements common to its alternatives. `not` reverses the polarity and exchanges `all` with `any`. This is a structural check within one file. It does not expand macros or `cfg_attr`, follow external modules, infer equivalent targets, or solve correlations between separate predicates.
 
 ## Rust method receivers
 

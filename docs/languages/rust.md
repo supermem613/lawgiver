@@ -45,6 +45,7 @@ Every standard code relation is populated for `.rs` files:
 | `method_chain(File, Line, Col, Root, Method, FullChain, InTest)` | `str, int, int, str, str, str, bool` | Inspects fluent method chains linked to their resolved root call and full chain (for example `std::process::Command::new.arg.output`) |
 | `method_chain_link(File, Line, Col, ReceiverLine, ReceiverCol)` | `str, int, int, int, int` | Links [adjacent methods](../FACT-SCHEMA.md#rust-method-receivers) so a law can join their `call_arg` rows by source site |
 | `path_ref(File, Line, Col, Path, Context, IsBorrowed, CfgGuard)` | `str, int, int, str, str, bool, str` | Gives the alias-expanded path, use context, borrow state and enclosing `cfg` guards |
+| `cfg_requirement(File, Line, Col, Option, Enabled)` | `str, int, int, str, bool` | Gives the [required or excluded options](../FACT-SCHEMA.md#rust-cfg-requirements) at a `path_ref` site |
 
 `rust-syn` also walks macro token streams (`format!`, `println!`, `vec!`, etc.) to emit `string_lit` facts for string literals inside macro invocations.
 

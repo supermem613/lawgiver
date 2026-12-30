@@ -80,6 +80,7 @@ pub const REL_CALL_ARG: &str = "call_arg";
 pub const REL_METHOD_CHAIN: &str = "method_chain";
 pub const REL_METHOD_CHAIN_LINK: &str = "method_chain_link";
 pub const REL_PATH_REF: &str = "path_ref";
+pub const REL_CFG_REQUIREMENT: &str = "cfg_requirement";
 pub const REL_IMPORTED_CALL: &str = "imported_call";
 pub const REL_JSX_ATTR: &str = "jsx_attr";
 pub const REL_GLOBAL_OBJECT_MEMBER: &str = "global_object_member";
@@ -1265,6 +1266,21 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("CfgGuard", ColumnType::Str),
         ],
         description: "Alias-expanded Rust path reference (`use`, `fn_param`, `type`, `expr_path`) with borrow state and enclosing `#[cfg(...)]` guard",
+    },
+    RelationSpec {
+        name: REL_CFG_REQUIREMENT,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("rust"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Option", ColumnType::Str),
+            col("Enabled", ColumnType::Bool),
+        ],
+        description: "Rust `cfg` option (`name` or `key=value`) required on or off by enclosing guards at a `path_ref` site",
     },
     // Language-specific code relations: TypeScript / JSX
     RelationSpec {

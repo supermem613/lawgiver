@@ -784,6 +784,48 @@ fn demo() {
 }
 
 #[test]
+fn cfg_requirements_follow_path_sites_even_without_path_ref_demand() {
+    let ext = RustExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: r##"#[cfg(not(any(a, not(b))))]
+mod outer {
+    #[cfg(any(all(feature = r#"x,y"#, c), all(d, feature = "x,y")))]
+    use api::Item;
+    fn run(arg: api::Ty) { api::call(); }
+}
+#[cfg(any(b, d))]
+fn other() { api::other(); }"##,
+        content_hash: "cfg",
+    };
+    let facts = ext.extract_all(&input).expect("extract");
+    let rows: Vec<_> = facts
+        .iter()
+        .filter(|fact| fact.relation == "cfg_requirement")
+        .map(|fact| match fact.args.as_slice() {
+            [_, RawValue::Int(line), RawValue::Int(col), RawValue::Str(option), RawValue::Bool(enabled)] => {
+                (*line, *col, option.as_str(), *enabled)
+            }
+            _ => panic!("unexpected cfg requirement: {fact:?}"),
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (4, 14, "a", false),
+            (4, 14, "b", true),
+            (4, 14, "feature=x,y", true),
+            (5, 17, "a", false),
+            (5, 17, "b", true),
+            (5, 28, "a", false),
+            (5, 28, "b", true),
+        ]
+    );
+    assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
 fn cfg_guard_propagates_through_match_and_if_expressions() {
     let ext = RustExtractor::new();
     let src = r#"

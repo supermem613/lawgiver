@@ -236,6 +236,38 @@ fn bad() {
 expect_lines = [3, 10]
 
 [[case]]
+name = "requires Windows on every alternative, not just in the flattened guard"
+law = "rust/windows-api-must-be-cfg-gated"
+file = "src/platform.rs"
+code = '''
+#[cfg(any(all(windows, feature = "gui"), all(windows, feature = "cli")))]
+use windows_sys::Win32::Foundation::HANDLE;
+#[cfg(any(all(windows, feature = "gui"), windows, feature = "cli"))]
+use windows_sys::Win32::Foundation::HWND;
+#[cfg(not(all(debug_assertions, windows, feature = "gui")))]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(not(any(not(windows), feature = "cli")))]
+use std::os::windows::ffi::OsStringExt;
+#[cfg(not(not(target_os = "windows")))]
+fn open() { windows_sys::open(); }
+'''
+expect_lines = [4, 6]
+
+[[case]]
+name = "raw cfg identifiers keep their meaning across nested scopes"
+law = "rust/windows-api-must-be-cfg-gated"
+file = "src/platform.rs"
+code = '''
+#[r#cfg(r#all(feature = "gui", r#not(r#any(not(r#windows), test))))]
+mod gui {
+    use std::os::windows::ffi::OsStrExt;
+}
+#[cfg(r#any(windows, feature = "cli"))]
+use std::os::windows::ffi::OsStringExt;
+'''
+expect_lines = [6]
+
+[[case]]
 name = "flags owned serde_json::Value parameter and allows borrowed &Value"
 law = "rust/no-owned-json-value-params"
 file = "src/api.rs"

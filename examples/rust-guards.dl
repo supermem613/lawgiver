@@ -89,9 +89,11 @@ violation(File, Line, Col, Val) :-
 @lang rust
 
 violation(File, Line, Col, Path) :-
-    path_ref(File, Line, Col, Path, _, _, Cfg),
+    path_ref(File, Line, Col, Path, _, _, _),
     matches(Path, "^(windows_sys|std::os::windows)(::|$)"),
-    !matches(Cfg, "(^|,)(windows|target_os=windows|target_family=windows)(,|$)").
+    !cfg_requirement(File, Line, Col, "windows", true),
+    !cfg_requirement(File, Line, Col, "target_os=windows", true),
+    !cfg_requirement(File, Line, Col, "target_family=windows", true).
 
 @law rust/no-owned-json-value-params
 @severity error
