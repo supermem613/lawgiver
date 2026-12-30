@@ -100,6 +100,20 @@ code = "function api() {} module.exports = {api};"
 expect = "pass"
 
 [[case]]
+name = "TypeScript module extensions keep unexported functions private without import or export syntax"
+law = "dead-code/unused-private-fn"
+expect_sites = [
+    { file = "a.mts", line = 1, column = 10, symbol = "unusedA" },
+    { file = "b.cts", line = 1, column = 10, symbol = "unusedB" },
+]
+[case.files]
+"a.mts" = "function unusedA(): void {}"
+"b.cts" = "function unusedB(): void {}"
+"api.mts" = "export function api(): void {}"
+"entry.cts" = "function run(): void {} export = run;"
+"script.ts" = "function globalFn(): void {}"
+
+[[case]]
 name = "public and protected members"
 law = "dead-code/unused-private-fn"
 file = "lib.hpp"

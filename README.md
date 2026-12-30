@@ -313,7 +313,7 @@ Each starter pack in [examples/](examples/) pairs a `.dl` file with a sibling `*
 | Language / Domain | Guide | Extractor | Extensions | Key Capabilities |
 |---|---|---|---|---|
 | Rust | [docs/languages/rust.md](docs/languages/rust.md) | `rust-syn` | `.rs` | `call_arg`, `method_chain`, `method_chain_link`, `unsafe_site`, `glob_export`, `unit_return`, `macro_call`, `struct_def`, `const_def` |
-| TypeScript & JavaScript | [docs/languages/typescript.md](docs/languages/typescript.md) | `ts-oxc` | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | `call_arg`, relative import cycles, `await_in_loop`, `jsx_attr`, `global_object_member` |
+| TypeScript & JavaScript | [docs/languages/typescript.md](docs/languages/typescript.md) | `ts-oxc` | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` | `call_arg`, relative import cycles, `await_in_loop`, `jsx_attr`, `global_object_member` |
 | C | [docs/languages/c.md](docs/languages/c.md) | `c-ts` (+ `cpp-ts` for `.h`) | `.c`, `.h` | `#include` cycles, `NOLINT` and `#pragma` suppressions, `DISABLED_*` tests |
 | C++ | [docs/languages/cpp.md](docs/languages/cpp.md) | `cpp-ts` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` | C++20 `co_await` in loops, shared `.h` dual-tagging, GoogleTest/Catch2 tests |
 | C# | [docs/languages/csharp.md](docs/languages/csharp.md) | `csharp-ts` | `.cs` | `async`/`await` in loops, xUnit/NUnit/MSTest skips, `#pragma` and `[SuppressMessage]` |

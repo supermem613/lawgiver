@@ -47,6 +47,8 @@ impl TsExtractor {
                 ".jsx".into(),
                 ".mjs".into(),
                 ".cjs".into(),
+                ".mts".into(),
+                ".cts".into(),
             ],
             emits: crate::source::with_relations(vec![
                 REL_FILE.into(),
@@ -90,7 +92,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "18"
+        "19"
     }
 
     fn domain(&self) -> RelationDomain {

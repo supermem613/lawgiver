@@ -1,6 +1,6 @@
 # TypeScript and JavaScript Guide
 
-Lawgiver inspects TypeScript and JavaScript files with the built-in `ts-oxc` extractor, backed by the OXC parser. One extractor covers `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` under the `@lang ts` tag.
+Lawgiver uses the built-in `ts-oxc` extractor and the OXC parser for TypeScript and JavaScript under `@lang ts`. It treats `.mts`, `.cts`, `.mjs`, and `.cjs` files as modules even without an `import` or `export` statement.
 
 ## Extractor Summary
 
@@ -9,7 +9,7 @@ Lawgiver inspects TypeScript and JavaScript files with the built-in `ts-oxc` ext
 | Extractor | `ts-oxc` |
 | Domain | `code` |
 | `@lang` tag | `ts` |
-| Extensions | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` |
+| Extensions | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` |
 | Cross-language gaps (`missingIn`) | `attr`, `test_fn` |
 | Language-specific relations | `imported_call`, `jsx_attr`, `global_object_member`, `process_spawn` |
 
@@ -20,6 +20,7 @@ Lawgiver inspects TypeScript and JavaScript files with the built-in `ts-oxc` ext
 - **Definitions and exports**: `def`, `export` (`fn`, `type`, `const`, `default`, `reexport`), `fn_meta` (async flag, export visibility, parameter count, body line count).
 - **Calls and reachability**: `call`, `call_arg`, `method_call`, `call_edge`.
 - **Imports and cycles**: `import`, `import_symbol` (`*` for namespace imports like `import * as foo`), plus relative module cycle detection via `import_cycle` and `scc`.
+  An explicit `.mjs` or `.cjs` import can resolve to `.mts` or `.cts`, respectively. Extensionless imports do not select these files. Type-only imports count for boundaries but not for runtime cycles.
 - **Loops and async hot paths**: `loop_stmt`, `loop_call`, `await_in_loop` (sequential `await` inside `for`, `while`, `do`, or `for...of`).
 - **Comments and literals**: `comment`, `string_lit`.
 - **Normalized hygiene facts**: `suppression` (`eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`), `ignored_test` (`it.skip`, `test.skip`, `describe.skip`, `xit`, `xtest`, `xdescribe`).

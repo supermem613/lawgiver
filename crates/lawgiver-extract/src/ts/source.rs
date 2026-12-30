@@ -14,7 +14,10 @@ pub(super) fn collect(program: &Program<'_>, file: &str, lines: &[usize], demand
         unit: Unit::default(),
         owner: None,
         in_body: false,
-        module: file.ends_with(".mjs") || file.ends_with(".cjs"),
+        module: matches!(
+            file.rsplit_once('.'),
+            Some((_, "mjs" | "cjs" | "mts" | "cts"))
+        ),
         exporting: false,
         aliases: HashSet::new(),
         eval_count: 0,

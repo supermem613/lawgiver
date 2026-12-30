@@ -59,7 +59,7 @@ Every tuple element has one of three types:
 | Extractor | Domain | Language | Extensions | Gaps in Domain (`missingIn`) |
 |---|---|---|---|---|
 | `rust-syn` | `code` | `rust` | `.rs` | None |
-| `ts-oxc` | `code` | `ts` | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | `attr`, `test_fn` |
+| `ts-oxc` | `code` | `ts` | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` | `attr`, `test_fn` |
 | `c-ts` | `code` | `c` | `.c` | `import_type`, `await_in_loop`, `call_arg` |
 | `cpp-ts` | `code` | `cpp` | `.cpp`, `.cxx`, `.cc`, `.hpp`, `.hxx`, `.hh`, `.h` (`.h` matches both `c` and `cpp`) | `import_type`, `call_arg` |
 | `csharp-ts` | `code` | `csharp` | `.cs` | `import_type`, `call_arg` |
