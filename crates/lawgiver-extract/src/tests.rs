@@ -1207,6 +1207,34 @@ fn tsconfig_paths_breaks_prefix_ties_in_declaration_order() {
 }
 
 #[test]
+fn bare_js_ts_packages_do_not_link_to_identically_named_workspace_files() {
+    let registry = ExtractorRegistry::with_builtins();
+    for (entry, config) in [
+        ("app.ts", "{}"),
+        (
+            "app.js",
+            r#"{"compilerOptions":{"paths":{"@app/*":["./src/*"]}}}"#,
+        ),
+    ] {
+        let db = registry
+            .extract_memory_files(&[
+                ("tsconfig.json", config),
+                (entry, "import 'src/panel.js';"),
+                ("src/panel.js", "import '../app';"),
+            ])
+            .unwrap();
+        assert_eq!(
+            (
+                resolved_edges(&db),
+                db.relation("import_cycle").map_or(0, |rows| rows.len())
+            ),
+            ([("src/panel.js", entry)].into(), 0),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
 fn tsconfig_paths_takes_precedence_over_coincidental_file_names() {
     let db = ExtractorRegistry::with_builtins()
         .extract_memory_files(&[

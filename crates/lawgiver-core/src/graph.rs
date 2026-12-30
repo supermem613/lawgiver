@@ -111,9 +111,9 @@ pub fn compute_import_graph(
                 (target_sym, Some(path))
             }
             None => {
-                // An unresolved alias can spell a real file. Do not restore that edge by name.
+                // A package or unresolved alias can spell a real file. Do not restore that edge by name.
                 if let FactValue::Sym(id) = to {
-                    if !aliases.is_empty() && known_files.contains(db.interner.resolve(id)) {
+                    if known_files.contains(db.interner.resolve(id)) {
                         continue;
                     }
                 }
@@ -383,8 +383,7 @@ fn resolve_import_target(
         return None;
     }
     let js_ts = is_js_ts_path(from_file);
-    let direct = known_files.contains(clean_spec);
-    if direct && (aliases.is_empty() || !js_ts) {
+    if !js_ts && known_files.contains(clean_spec) {
         return Some(clean_spec.to_string());
     }
 
@@ -408,8 +407,6 @@ fn resolve_import_target(
         if hit.is_some() || js_ts {
             return hit;
         }
-    } else if direct {
-        return Some(clean_spec.to_string());
     }
 
     // In JS/TS, bare specifiers (e.g. `import ... from "sonner"`) refer to external
