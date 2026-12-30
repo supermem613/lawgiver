@@ -382,15 +382,16 @@ fn resolve_import_target(
     if clean_spec.is_empty() {
         return None;
     }
+    let js_ts = is_js_ts_path(from_file);
     let direct = known_files.contains(clean_spec);
-    if direct && (aliases.is_empty() || !is_js_ts_path(from_file)) {
+    if direct && (aliases.is_empty() || !js_ts) {
         return Some(clean_spec.to_string());
     }
 
     let base_dir = from_file.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
     if clean_spec.starts_with("./") || clean_spec.starts_with("../") {
         let candidate = normalize_rel_join(base_dir, clean_spec);
-        return match_known_file(&candidate, known_files);
+        return match_known_file(&candidate, known_files, js_ts);
     }
 
     if let Some((rule, wildcard)) = select_alias(clean_spec, aliases) {
@@ -402,9 +403,9 @@ fn resolve_import_target(
                 }
                 _ => normalize_rel_join("", target),
             };
-            match_known_file(&path, known_files)
+            match_known_file(&path, known_files, js_ts)
         });
-        if hit.is_some() || is_js_ts_path(from_file) {
+        if hit.is_some() || js_ts {
             return hit;
         }
     } else if direct {
@@ -415,7 +416,7 @@ fn resolve_import_target(
     // packages unless matched by an explicit tsconfig path alias or baseUrl above.
     // Only non-JS/TS languages (such as C/C++ `#include "foo.h"`) resolve bare names
     // relative to the importing file's directory.
-    if is_js_ts_path(from_file) {
+    if js_ts {
         return None;
     }
 
@@ -425,12 +426,12 @@ fn resolve_import_target(
 
     if !base_dir.is_empty() {
         let sibling = normalize_rel_join(base_dir, clean_spec);
-        if let Some(hit) = match_known_file(&sibling, known_files) {
+        if let Some(hit) = match_known_file(&sibling, known_files, js_ts) {
             return Some(hit);
         }
     }
 
-    match_known_file(clean_spec, known_files)
+    match_known_file(clean_spec, known_files, js_ts)
 }
 
 fn is_rust_path(path: &str) -> bool {
@@ -554,7 +555,11 @@ fn normalize_rel_join(base_dir: &str, rel: &str) -> String {
     parts.join("/")
 }
 
-fn match_known_file(candidate: &str, known_files: &BTreeSet<String>) -> Option<String> {
+fn match_known_file(
+    candidate: &str,
+    known_files: &BTreeSet<String>,
+    js_ts: bool,
+) -> Option<String> {
     if known_files.contains(candidate) {
         return Some(candidate.to_string());
     }
@@ -574,27 +579,49 @@ fn match_known_file(candidate: &str, known_files: &BTreeSet<String>) -> Option<S
             }
         }
     }
-    const EXTS: &[&str] = &[
-        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".c", ".h", ".cpp",
-        ".hpp", ".hxx", ".cxx", ".cs", ".scala",
-    ];
-    for ext in EXTS {
-        let with_ext = format!("{candidate}{ext}");
-        if known_files.contains(&with_ext) {
-            return Some(with_ext);
-        }
-    }
-    const INDEXES: &[&str] = &[
-        "/index.ts",
-        "/index.tsx",
-        "/index.js",
-        "/index.jsx",
-        "/mod.rs",
-    ];
-    for idx in INDEXES {
-        let with_idx = format!("{candidate}{idx}");
-        if known_files.contains(&with_idx) {
-            return Some(with_idx);
+    // TypeScript requires an explicit extension for ESM and CommonJS variants.
+    // Guessing one here can hide the next target in a paths mapping.
+    let suffixes: &[&str] = if js_ts {
+        &[
+            ".ts",
+            ".tsx",
+            ".js",
+            ".jsx",
+            "/index.ts",
+            "/index.tsx",
+            "/index.js",
+            "/index.jsx",
+        ]
+    } else {
+        &[
+            ".ts",
+            ".tsx",
+            ".mts",
+            ".cts",
+            ".js",
+            ".jsx",
+            ".mjs",
+            ".cjs",
+            ".rs",
+            ".c",
+            ".h",
+            ".cpp",
+            ".hpp",
+            ".hxx",
+            ".cxx",
+            ".cs",
+            ".scala",
+            "/index.ts",
+            "/index.tsx",
+            "/index.js",
+            "/index.jsx",
+            "/mod.rs",
+        ]
+    };
+    for suffix in suffixes {
+        let path = format!("{candidate}{suffix}");
+        if known_files.contains(&path) {
+            return Some(path);
         }
     }
     None

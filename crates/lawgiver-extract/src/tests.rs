@@ -1121,6 +1121,39 @@ fn resolved_edges(db: &lawgiver_core::facts::FactDatabase) -> BTreeSet<(&str, &s
 }
 
 #[test]
+fn extensionless_imports_skip_explicit_only_and_native_targets() {
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files(&[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@panel":["./common/panel","./ui/panel"]}}}"#,
+            ),
+            (
+                "app.ts",
+                "import '@panel'; import './worker'; import './native';",
+            ),
+            ("common/panel.mjs", ""),
+            ("ui/panel.ts", ""),
+            ("worker.cjs", ""),
+            ("native/mod.rs", ""),
+            (
+                "entry.js",
+                "import './common/panel.mjs'; import './worker.cjs';",
+            ),
+        ])
+        .unwrap();
+    assert_eq!(
+        resolved_edges(&db),
+        [
+            ("app.ts", "ui/panel.ts"),
+            ("entry.js", "common/panel.mjs"),
+            ("entry.js", "worker.cjs"),
+        ]
+        .into()
+    );
+}
+
+#[test]
 fn tsconfig_paths_selects_one_pattern_before_probing_targets() {
     let config = r#"{"compilerOptions":{"paths":{
         "@ui/*/button": ["./legacy/*/button"],
