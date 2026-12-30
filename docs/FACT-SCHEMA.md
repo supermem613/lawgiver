@@ -124,7 +124,7 @@ can make the group reachable.
 | `source_statement(File, Body, Point, Line, Col)` | `str, int, int, int, int` | `primitive` | All 6 `code` extractors | None | Statement location |
 | `source_entry(File, Body, Point)` | `str, int, int` | `primitive` | All 6 `code` extractors | None | Entry point of a nonempty body |
 | `source_successor(File, Body, From, To)` | `str, int, int, int` | `primitive` | All 6 `code` extractors | None | Possible next point within a body |
-| `import(File, Spec)` | `str, str` | `primitive` | All 6 `code` extractors | None | Module, crate, `#include`, `using`, or package import path. JavaScript and TypeScript include direct `require` calls with one string literal or template without substitutions. Local value bindings hide the loader. The extractor ignores calls after a write to the loader in traversal order. It does not follow aliases or member calls. |
+| `import(File, Spec)` | `str, str` | `primitive` | All 6 `code` extractors | None | Module, crate, `#include`, `using`, or package import path. JavaScript and TypeScript include direct calls to `require` and Node loaders created with `createRequire(import.meta.url)`. See the loader rules below. |
 | `import_type(File, Spec)` | `str, str` | `primitive` | `ts-oxc`, `rust-syn` | `c-ts`, `cpp-ts`, `csharp-ts`, `scala-ts` | Non-runtime import path (TypeScript `import type`, `export type`, inline types such as `import("./mod").T` and `typeof import("./mod")`, or inline Rust `#[cfg(test)]` imports). Included in `import_resolved` but excluded from `import_cycle`. A runtime import of the same specifier in the same TypeScript file takes precedence. |
 | `import_symbol(File, Spec, Symbol)` | `str, str, str` | `primitive` | All 6 `code` extractors | None | Imported symbol name (`*` for namespace, glob, or header imports) |
 | `export(File, Line, Col, Name, Kind)` | `str, int, int, str, str` | `primitive` | All 6 `code` extractors | None | Publicly exported symbol (`fn`, `type`, `const`, `default`, or `reexport`) |
@@ -269,6 +269,12 @@ The owner position matches the existing declaration fact. For modules it starts 
 For calls, receiver paths, and global access, `obj["name"]` and `` obj[`name`] `` have the same dotted name as `obj.name`. The key must be a string literal or a template without substitutions whose decoded value is one JavaScript identifier. Parentheses around the key are allowed. Locations refer to the original source.
 
 Lawgiver does not infer a member name from `obj[key]`, concatenate strings, or split `obj["a.b"]` into two members. A known method on an unknown receiver can still appear as `<expr>.method`. These facts describe syntax, not bindings or runtime targets.
+
+## JavaScript and TypeScript loader calls
+
+For `import`, a loader call must have one string literal or a template without substitutions. The extractor recognizes the unshadowed CommonJS `require` and Node loaders based at `import.meta.url`. Import `createRequire` from `node:module` or `module` by name, with an optional alias, or access it on a default or namespace import. Call the loader directly, as in `createRequire(import.meta.url)("./panel.cjs")`, or use a variable, as in `const load = createRequire(import.meta.url); load("./panel.cjs")`.
+
+Local value declarations hide outer bindings. The extractor follows traversal order, not runtime control flow. It ignores calls through a variable before its loader initializer or after a write. It does not follow copies of the loader, other base paths, or loader methods such as `require.resolve`.
 
 ## Calls on named imports
 

@@ -548,6 +548,124 @@ function load(require: (name: string) => void) { require('./other'); }
     crate::tests::assert_needed_facts_match_full_extraction(&ext, &input, &facts);
 }
 
+fn assert_loader_imports<const N: usize>(rel_path: &str, source: &str, expected: [&str; N]) {
+    let ext = TsExtractor::new();
+    let input = ExtractInput {
+        rel_path,
+        abs_path: Path::new(rel_path),
+        source,
+        content_hash: "test",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let imports: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == REL_IMPORT)
+        .map(|f| f.args[1].clone())
+        .collect();
+    assert_eq!(imports, expected.map(RawValue::str), "{source}");
+    crate::tests::assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
+fn create_require_tracks_only_the_visible_node_loader() {
+    assert_loader_imports(
+        "app.mjs",
+        r#"
+import { createRequire, isBuiltin } from 'node:module';
+import * as Module from 'module';
+const require = createRequire(import.meta.url);
+require('node:fs');
+function local(require) { require = stub; require('./param'); }
+{ const deferred = () => require('./late'); const require = stub; }
+function hoisted() { require('./var'); if (ok) { var require; } }
+function fake(createRequire) {
+    const require = createRequire(import.meta.url);
+    require('./fake');
+}
+{ const require = Module.createRequire(import.meta.url); require(`./inside`); }
+const elsewhere = createRequire(other.url);
+elsewhere('./wrong-base');
+require.resolve('./resolve');
+require(`./${name}`);
+require('./extra', other);
+isBuiltin('node:fs');
+require('./outside');
+"#,
+        ["node:module", "module", "node:fs", "./inside", "./outside"],
+    );
+}
+
+#[test]
+fn create_require_respects_factory_aliases_and_loader_writes() {
+    assert_loader_imports(
+        "app.ts",
+        r#"
+import { createRequire as make } from 'module';
+import { createRequire as mock } from 'test-double';
+import type { createRequire as typed } from 'node:module';
+const fake = mock(import.meta.url), erased = typed(import.meta.url);
+fake('./mock');
+erased('./type');
+function run() {
+    { var load = make(import.meta.url); }
+    load('./hoisted');
+    { let load = stub; load = other; load('./local'); }
+    let x;
+    ({ x = fallback() } = values());
+    ({ load } = load('./replacement'));
+    load('./after');
+    var other = make(import.meta.url);
+    other('./before');
+    var other = stub;
+    other('./redeclared');
+}
+const load = make(import.meta.url);
+load('./outer');
+"#,
+        [
+            "module",
+            "test-double",
+            "node:module",
+            "./hoisted",
+            "./replacement",
+            "./before",
+            "./outer",
+        ],
+    );
+}
+
+#[test]
+fn create_require_accepts_inline_loads_only_from_node() {
+    assert_loader_imports(
+        "app.mjs",
+        r#"
+import Module, { createRequire as make } from 'node:module';
+make(import.meta.url)('./direct');
+Module.createRequire(import.meta.url)(`./default`);
+function local(make) { make(import.meta.url)('./fake'); }
+make(new URL('./other/index.mjs', import.meta.url))('./wrong-base');
+make(import.meta.url)(name);
+make(import.meta.url).resolve('./resolve');
+"#,
+        ["node:module", "./direct", "./default"],
+    );
+}
+
+#[test]
+fn create_require_loop_assignments_replace_the_hoisted_loader() {
+    for head in [
+        "var load of load('./items')",
+        "var load in load('./items')",
+        "load of load('./items')",
+    ] {
+        let source = format!(
+            "import {{createRequire}} from 'module'; var load = createRequire(import.meta.url);
+             for ({head}) {{ load('./in-loop'); }} load('./after');"
+        );
+        assert_loader_imports("app.mjs", &source, ["module", "./items"]);
+    }
+}
+
 #[test]
 fn commonjs_require_tracks_only_static_calls_to_the_loader() {
     let ext = TsExtractor::new();

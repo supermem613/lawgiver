@@ -1121,6 +1121,36 @@ fn resolved_edges(db: &lawgiver_core::facts::FactDatabase) -> BTreeSet<(&str, &s
 }
 
 #[test]
+fn create_require_adds_runtime_edges_even_with_a_type_import() {
+    let db = ExtractorRegistry::with_builtins()
+        .extract_memory_files(&[
+            (
+                "common/start.mts",
+                "import { createRequire as make } from 'node:module';\n\
+                 import type { Panel } from '../src/ui/panel.cjs';\n\
+                 const load = make(import.meta.url);\n\
+                 load('../src/ui/panel.cjs');",
+            ),
+            ("src/ui/panel.cjs", "import('../../common/start.mts');"),
+        ])
+        .unwrap();
+    assert_eq!(
+        (
+            resolved_edges(&db),
+            db.relation("import_cycle").map_or(0, |rows| rows.len())
+        ),
+        (
+            [
+                ("common/start.mts", "src/ui/panel.cjs"),
+                ("src/ui/panel.cjs", "common/start.mts"),
+            ]
+            .into(),
+            2
+        )
+    );
+}
+
+#[test]
 fn commonjs_require_resolves_runtime_cycles_and_directory_imports() {
     let db = ExtractorRegistry::with_builtins()
         .extract_memory_files(&[

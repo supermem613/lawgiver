@@ -3,10 +3,10 @@ use super::{
     REL_IMPORTED_CALL,
 };
 use crate::source::Pos;
-use oxc_ast::ast::BindingIdentifier;
-use oxc_syntax::module_record::{ImportImportName, ModuleRecord};
+use oxc_ast::ast::{BindingIdentifier, BindingPatternKind, VariableDeclarator};
+use oxc_syntax::module_record::{ImportEntry, ImportImportName, ModuleRecord};
 use oxc_syntax::scope::ScopeFlags;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct NamedImport<'a> {
     spec: &'a str,
@@ -17,6 +17,7 @@ struct NamedImport<'a> {
 struct Scope<'a> {
     first_call: usize,
     first_require: usize,
+    node_scope: usize,
     var_scope: usize,
     shadows: Vec<&'a str>,
 }
@@ -24,6 +25,136 @@ struct Scope<'a> {
 enum Require<'a> {
     Load(&'a str),
     Write,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Binding {
+    Factory,
+    Module,
+    Loader,
+    Other,
+}
+
+fn node_binding(entry: &ImportEntry<'_>) -> Option<Binding> {
+    if entry.is_type || !matches!(entry.module_request.name.as_str(), "module" | "node:module") {
+        return None;
+    }
+    match &entry.import_name {
+        ImportImportName::Name(symbol) => match symbol.name.as_str() {
+            "createRequire" => Some(Binding::Factory),
+            "default" => Some(Binding::Module),
+            _ => None,
+        },
+        ImportImportName::Default(_) | ImportImportName::NamespaceObject => Some(Binding::Module),
+    }
+}
+
+enum NodeEvent<'a> {
+    Enter(Vec<&'a str>),
+    Leave(usize),
+    Create(&'a str, &'a str, Binding),
+    Load(&'a str, Binding, &'a str),
+    Write(&'a str),
+}
+
+#[derive(Default)]
+struct NodeLoaders<'a> {
+    bindings: HashMap<&'a str, Vec<Binding>>,
+    hoisted: HashSet<u32>,
+    events: Vec<NodeEvent<'a>>,
+}
+
+impl<'a> NodeLoaders<'a> {
+    fn declare(&mut self, node: &VariableDeclarator<'a>) {
+        if node.kind.is_var() && node.init.is_some() {
+            for id in node.id.get_binding_identifiers() {
+                self.events.push(NodeEvent::Write(id.name.as_str()));
+            }
+        }
+        let BindingPatternKind::BindingIdentifier(id) = &node.id.kind else {
+            return;
+        };
+        if let Some((factory, kind)) = node.init.as_ref().and_then(Self::factory) {
+            self.events
+                .push(NodeEvent::Create(id.name.as_str(), factory, kind));
+        }
+    }
+
+    fn factory(expr: &Expression<'a>) -> Option<(&'a str, Binding)> {
+        let Expression::CallExpression(call) = expr.without_parentheses() else {
+            return None;
+        };
+        let [base] = call.arguments.as_slice() else {
+            return None;
+        };
+        // Only a loader based at this file uses the workspace resolver's source directory.
+        let (object, "url") = named_member(base.as_expression()?.without_parentheses())? else {
+            return None;
+        };
+        if !matches!(object.without_parentheses(), Expression::MetaProperty(m) if m.meta.name == "import" && m.property.name == "meta")
+        {
+            return None;
+        }
+        let callee = call.callee.without_parentheses();
+        let (factory, kind) = match named_member(callee) {
+            Some((module, "createRequire")) => (module.without_parentheses(), Binding::Module),
+            _ => (callee, Binding::Factory),
+        };
+        let Expression::Identifier(factory) = factory else {
+            return None;
+        };
+        Some((factory.name.as_str(), kind))
+    }
+
+    fn load(&mut self, callee: &Expression<'a>, spec: &'a str) {
+        if let Expression::Identifier(id) = callee {
+            self.events
+                .push(NodeEvent::Load(id.name.as_str(), Binding::Loader, spec));
+        } else if let Some((factory, kind)) = Self::factory(callee) {
+            self.events.push(NodeEvent::Load(factory, kind, spec));
+        }
+    }
+
+    // Scope exit supplies the complete list of shadows, including later declarations.
+    // Replay just the binding events so a write affects only the nearest binding.
+    fn emit(mut self, visitor: &mut TsVisitor<'_, '_>) {
+        for event in &self.events {
+            match *event {
+                NodeEvent::Enter(ref names) => {
+                    for &name in names {
+                        self.bindings.entry(name).or_default().push(Binding::Other);
+                    }
+                }
+                NodeEvent::Leave(start) => {
+                    if let NodeEvent::Enter(names) = &self.events[start] {
+                        for name in names {
+                            if let Some(stack) = self.bindings.get_mut(name) {
+                                stack.pop();
+                            }
+                        }
+                    }
+                }
+                NodeEvent::Create(local, factory, kind) => {
+                    if self.bindings.get(factory).and_then(|s| s.last()) == Some(&kind) {
+                        if let Some(slot) = self.bindings.get_mut(local).and_then(|s| s.last_mut())
+                        {
+                            *slot = Binding::Loader;
+                        }
+                    }
+                }
+                NodeEvent::Write(local) => {
+                    if let Some(slot) = self.bindings.get_mut(local).and_then(|s| s.last_mut()) {
+                        *slot = Binding::Other;
+                    }
+                }
+                NodeEvent::Load(local, kind, spec) => {
+                    if self.bindings.get(local).and_then(|s| s.last()) == Some(&kind) {
+                        visitor.push_runtime_import(spec);
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Call<'a> {
@@ -36,20 +167,43 @@ pub(super) struct ImportedCalls<'a> {
     names: HashMap<&'a str, NamedImport<'a>>,
     calls: Vec<Option<Call<'a>>>,
     commonjs: bool,
+    node: Option<Box<NodeLoaders<'a>>>,
     requires: Vec<Require<'a>>,
     scopes: Vec<Scope<'a>>,
     type_binding: Option<u32>,
 }
 
 impl<'a> ImportedCalls<'a> {
-    pub(super) fn new(module: &ModuleRecord<'a>, named: bool, mut commonjs: bool) -> Option<Self> {
+    pub(super) fn has_node_factory(module: &ModuleRecord<'a>) -> bool {
+        let modules = &module.requested_modules;
+        (modules.contains_key("node:module") || modules.contains_key("module"))
+            && module
+                .import_entries
+                .iter()
+                .any(|entry| node_binding(entry).is_some())
+    }
+
+    pub(super) fn new(
+        module: &ModuleRecord<'a>,
+        named: bool,
+        mut commonjs: bool,
+        created: bool,
+    ) -> Option<Self> {
         let mut names = HashMap::new();
+        let mut node: Option<Box<NodeLoaders<'a>>> = None;
         for entry in &module.import_entries {
             if entry.is_type {
                 continue;
             }
             if entry.local_name.name == "require" {
                 commonjs = false;
+            }
+            if created {
+                if let Some(kind) = node_binding(entry) {
+                    node.get_or_insert_with(Default::default)
+                        .bindings
+                        .insert(entry.local_name.name.as_str(), vec![kind]);
+                }
             }
             if !named {
                 continue;
@@ -66,8 +220,9 @@ impl<'a> ImportedCalls<'a> {
                 },
             );
         }
-        (commonjs || !names.is_empty()).then(|| Self {
+        (commonjs || node.is_some() || !names.is_empty()).then(|| Self {
             names,
+            node,
             calls: Vec::new(),
             commonjs,
             requires: Vec::new(),
@@ -85,6 +240,11 @@ impl<'a> ImportedCalls<'a> {
         self.scopes.push(Scope {
             first_call: self.calls.len(),
             first_require: self.requires.len(),
+            node_scope: self.node.as_mut().map_or(0, |node| {
+                let start = node.events.len();
+                node.events.push(NodeEvent::Enter(Vec::new()));
+                start
+            }),
             var_scope,
             shadows: Vec::new(),
         });
@@ -99,8 +259,19 @@ impl<'a> ImportedCalls<'a> {
         if self.type_binding.take() == Some(id.span.start) {
             return;
         }
+        // A var is registered in its owner before Oxc walks the binding pattern.
+        if let Some(node) = &mut self.node {
+            if hoisted {
+                node.hoisted.insert(id.span.start);
+            } else if node.hoisted.remove(&id.span.start) {
+                return;
+            }
+        }
         let local = id.name.as_str();
-        if (self.commonjs && local == "require") || self.names.contains_key(local) {
+        if self.node.is_some()
+            || (self.commonjs && local == "require")
+            || self.names.contains_key(local)
+        {
             self.shadow(local, hoisted);
         }
     }
@@ -122,7 +293,7 @@ impl<'a> ImportedCalls<'a> {
         let Some(scope) = self.scopes.pop() else {
             return;
         };
-        for local in scope.shadows {
+        for &local in &scope.shadows {
             if self.commonjs && local == "require" {
                 self.requires.truncate(scope.first_require);
             }
@@ -136,20 +307,40 @@ impl<'a> ImportedCalls<'a> {
                 }
             }
         }
+        if let Some(node) = &mut self.node {
+            node.events[scope.node_scope] = NodeEvent::Enter(scope.shadows);
+            node.events.push(NodeEvent::Leave(scope.node_scope));
+        }
     }
 
-    pub(super) fn write_require(&mut self) {
-        if self.commonjs {
+    pub(super) fn declare_loader(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let Some(node) = &mut self.node {
+            node.declare(declarator);
+        }
+    }
+
+    pub(super) fn write(&mut self, local: &'a str) {
+        if self.commonjs && local == "require" {
             self.requires.push(Require::Write);
+        }
+        if let Some(node) = &mut self.node {
+            node.events.push(NodeEvent::Write(local));
         }
     }
 
     pub(super) fn call(&mut self, node: &CallExpression<'a>, site: Pos) {
         let callee = node.callee.without_parentheses();
-        if self.commonjs && matches!(callee, Expression::Identifier(id) if id.name == "require") {
+        let direct =
+            self.commonjs && matches!(callee, Expression::Identifier(id) if id.name == "require");
+        if direct || self.node.is_some() {
             if let [arg] = node.arguments.as_slice() {
                 if let Some(spec) = arg.as_expression().and_then(static_string_expr) {
-                    self.requires.push(Require::Load(spec));
+                    if direct {
+                        self.requires.push(Require::Load(spec));
+                    }
+                    if let Some(node) = &mut self.node {
+                        node.load(callee, spec);
+                    }
                 }
             }
         }
@@ -171,6 +362,9 @@ impl<'a> ImportedCalls<'a> {
     }
 
     pub(super) fn emit(self, visitor: &mut TsVisitor<'_, '_>) {
+        if let Some(node) = self.node {
+            node.emit(visitor);
+        }
         // Scope exit has removed writes to local bindings as well as their calls.
         for event in self.requires {
             match event {

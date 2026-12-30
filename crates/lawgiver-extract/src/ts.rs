@@ -14,11 +14,11 @@ use oxc_ast::ast::{
     AssignmentTargetPropertyIdentifier, AwaitExpression, BindingIdentifier, BindingPatternKind,
     CallExpression, Class, Declaration, DoWhileStatement, ExportAllDeclaration,
     ExportDefaultDeclaration, ExportDefaultDeclarationKind, ExportNamedDeclaration, Expression,
-    ForInStatement, ForOfStatement, ForStatement, FormalParameters, Function, FunctionBody,
-    ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ImportOrExportKind,
-    JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement, MemberExpression,
-    MethodDefinition, NewExpression, PropertyDefinition, SimpleAssignmentTarget, Statement,
-    StringLiteral, TSEnumMemberName, TSImportEqualsDeclaration, TSImportType,
+    ForInStatement, ForOfStatement, ForStatement, ForStatementLeft, FormalParameters, Function,
+    FunctionBody, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression,
+    ImportOrExportKind, JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement,
+    MemberExpression, MethodDefinition, NewExpression, PropertyDefinition, SimpleAssignmentTarget,
+    Statement, StringLiteral, TSEnumMemberName, TSImportEqualsDeclaration, TSImportType,
     TSInterfaceDeclaration, TSLiteral, TSModuleReference, TSType, TSTypeAliasDeclaration,
     TSTypeParameter, UnaryOperator, VariableDeclarator, WhileStatement,
 };
@@ -94,7 +94,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "21"
+        "22"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -154,10 +154,13 @@ impl Extractor for TsExtractor {
         };
 
         let named = facts.wants(REL_IMPORTED_CALL);
-        let commonjs =
-            facts.wants_any(&[REL_IMPORT, REL_IMPORT_TYPE]) && may_contain_require(input.source);
-        let imports = if parsed.errors.is_empty() && (named || commonjs) {
-            ImportedCalls::new(&parsed.module_record, named, commonjs)
+        let dependencies = facts.wants_any(&[REL_IMPORT, REL_IMPORT_TYPE]);
+        let commonjs = dependencies && may_contain_require(input.source);
+        // Traversal order must not depend on whether a law requests import facts.
+        let node_factory = ImportedCalls::has_node_factory(&parsed.module_record);
+        let created = dependencies && node_factory;
+        let imports = if parsed.errors.is_empty() && (named || commonjs || created) {
+            ImportedCalls::new(&parsed.module_record, named, commonjs, created)
         } else {
             None
         };
@@ -192,6 +195,7 @@ impl Extractor for TsExtractor {
             in_export: false,
             process_calls,
             imports,
+            node_factory,
             value_imports: BTreeSet::new(),
             type_only_imports: BTreeSet::new(),
             needs_calls,
@@ -229,6 +233,7 @@ struct TsVisitor<'a, 'n> {
     in_export: bool,
     process_calls: BTreeMap<u32, (String, String)>,
     imports: Option<ImportedCalls<'a>>,
+    node_factory: bool,
     value_imports: BTreeSet<String>,
     type_only_imports: BTreeSet<String>,
     // Building callee and receiver names allocates for every call and member expression.
@@ -336,6 +341,32 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
                 ]
             });
         }
+    }
+
+    fn visit_loader_iteration<'b: 'a>(
+        &mut self,
+        scope: &Cell<Option<ScopeId>>,
+        left: &ForStatementLeft<'b>,
+        right: &Expression<'b>,
+        body: &Statement<'b>,
+    ) {
+        // Oxc walks the target first. The iterable is read before the loop writes it.
+        self.enter_scope(ScopeFlags::empty(), scope);
+        self.visit_expression(right);
+        self.visit_for_statement_left(left);
+        if let (Some(imports), ForStatementLeft::VariableDeclaration(decl)) =
+            (&mut self.imports, left)
+        {
+            if decl.kind.is_var() {
+                for item in &decl.declarations {
+                    for id in item.id.get_binding_identifiers() {
+                        imports.write(id.name.as_str());
+                    }
+                }
+            }
+        }
+        self.visit_statement(body);
+        self.leave_scope();
     }
 
     fn push_runtime_import(&mut self, spec: &str) {
@@ -582,10 +613,12 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     fn visit_assignment_expression(&mut self, node: &AssignmentExpression<'b>) {
         // The value is read before writing an identifier or unpacking a pattern.
         let writes_loader = match &node.left {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => id.name == "require",
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                self.node_factory || id.name == "require"
+            }
             AssignmentTarget::ObjectAssignmentTarget(_)
             | AssignmentTarget::ArrayAssignmentTarget(_) => {
-                may_contain_require(node.left.span().source_text(self.source))
+                self.node_factory || may_contain_require(node.left.span().source_text(self.source))
             }
             _ => false,
         };
@@ -599,9 +632,8 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_simple_assignment_target(&mut self, node: &SimpleAssignmentTarget<'b>) {
         if let Some(imports) = &mut self.imports {
-            if matches!(node, SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if id.name == "require")
-            {
-                imports.write_require();
+            if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = node {
+                imports.write(id.name.as_str());
             }
         }
         walk::walk_simple_assignment_target(self, node);
@@ -612,9 +644,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         node: &AssignmentTargetPropertyIdentifier<'b>,
     ) {
         if let Some(imports) = &mut self.imports {
-            if node.binding.name == "require" {
-                imports.write_require();
-            }
+            imports.write(node.binding.name.as_str());
         }
         walk::walk_assignment_target_property_identifier(self, node);
     }
@@ -1002,6 +1032,9 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         }
         self.in_export = false;
         walk::walk_variable_declarator(self, node);
+        if let Some(imports) = &mut self.imports {
+            imports.declare_loader(node);
+        }
         self.bound_site = prev_bound;
         self.in_export = prev_export;
         self.current_fn = prev;
@@ -1017,14 +1050,22 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     fn visit_for_in_statement(&mut self, node: &ForInStatement<'b>) {
         self.loop_depth += 1;
         self.push_loop_stmt(node.span.start, "for");
-        walk::walk_for_in_statement(self, node);
+        if self.node_factory {
+            self.visit_loader_iteration(&node.scope_id, &node.left, &node.right, &node.body);
+        } else {
+            walk::walk_for_in_statement(self, node);
+        }
         self.loop_depth -= 1;
     }
 
     fn visit_for_of_statement(&mut self, node: &ForOfStatement<'b>) {
         self.loop_depth += 1;
         self.push_loop_stmt(node.span.start, "for");
-        walk::walk_for_of_statement(self, node);
+        if self.node_factory {
+            self.visit_loader_iteration(&node.scope_id, &node.left, &node.right, &node.body);
+        } else {
+            walk::walk_for_of_statement(self, node);
+        }
         self.loop_depth -= 1;
     }
 

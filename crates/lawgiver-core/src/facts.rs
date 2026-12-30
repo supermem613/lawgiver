@@ -463,7 +463,7 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         kind: RelationKind::Primitive,
         language: None,
         columns: &[col("File", ColumnType::Str), col("Spec", ColumnType::Str)],
-        description: "Module, crate, or package import path, including direct static CommonJS `require` calls in JavaScript and TypeScript",
+        description: "Module, crate, or package import path, including static JavaScript and TypeScript calls to `require` and Node loaders created with `createRequire(import.meta.url)`",
     },
     RelationSpec {
         name: REL_IMPORT_TYPE,
