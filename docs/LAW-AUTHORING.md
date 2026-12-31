@@ -70,7 +70,31 @@ violation(File, 1, 1, File) :- repo_file(File).
 
 `@file` does not enable an extractor or override scan exclusions. To inspect file contents, use a relation from an extractor that handles the file. If you set `@lang` and `@file`, both must match the first argument of `violation`. Other files can still supply evidence for joins and negation. Keep conditions on those files in the clause body. Use `glob_match` there for dynamic patterns.
 
-Lawgiver can skip content extraction when no active law needs the file. Measure with `lawgiver enforce -U -N -z` before and after a scope change. Other laws or cross-file dependencies can still require the same input.
+### Measure a scope change
+
+Lawgiver can use a path check in a rule body before it reads file contents. Replacing that check with `@file` might not save a read. Another law or a cross-file dependency can also require the same input.
+
+1. Start with two copies of the same revision, A and B. Use the same binary, sources, and configuration. Change the law only in B.
+2. If laws use Git facts, match the changed paths and statuses in both copies. The law edit itself changes a path. For example, add the same `//` comment to the affected `.dl` files in both copies so Git reports them as modified in both. If laws inspect changed lines, also check that the lines they depend on match.
+3. Run these commands from the root of A. Repeat from the root of B with `b` instead of `a` in the cache and report names. Start with empty cache directories. Keep caches and reports outside both copies. Use a new report name for each run.
+
+   ```powershell
+   lawgiver test -U .lawgiver
+   lawgiver enforce -U -N -z > ..\a-uncached.json
+   lawgiver enforce -U -z -d ..\cache-a > ..\a-first.json
+   lawgiver enforce -U -z -d ..\cache-a > ..\a-repeat.json
+   ```
+
+   `-U` excludes personal laws. `-z` adds timings and counts to the JSON output. `-N` bypasses Lawgiver's cache for one run. `-d` selects a cache directory. An `enforce` exit code of 1 means the report contains error findings. If `enforce` exits with code 2, exclude the run from the comparison even if it produced findings.
+
+4. Check `perf.phases` on each repeat. A `findings_cache` entry whose `detail` starts with `hit` means Lawgiver reused the results and skipped `evaluate_laws`. Zero `cacheMisses` alone does not prove this. Lawgiver does not save findings if an input changed in the second the scan started or the previous second. After recent edits, rerun the last command without further edits and check the phase again.
+5. Make the same one-file edit in both copies and run the last command again with each copy's cache. Restore the file and run the command again before the next trial.
+6. Compare the complete `data.findings` arrays for each pair, not just the counts. Test a violation, a similar file that must not match, and any required evidence from another file. Two empty scans alone do not establish equal coverage.
+7. Repeat the comparison, alternating which copy runs first. Compare findings cache hits with hits. For runs that evaluated the laws, separate file cache hits from misses. For each pair, subtract A's `perf.totalMs` from B's. Check the median difference separately for uncached scans, unchanged repeats, and scans after the edit. A negative difference means B was faster. If the direction changes with run order or between batches, report the result as inconclusive.
+
+On uncached scans, compare `perf.counts.filesScanned` and `perf.counts.totalFacts`. These counts describe the inputs, not the time saved. A findings cache hit reports the saved counts.
+
+To isolate one law, append `-l <law-id>` to each `enforce` command. Repeat without `-l` to measure the effect on the full pack. For individual law timings, replace `-z` with `-Z`. This bypasses the findings cache, so do not use it to time normal repeats.
 
 ## Law Unit Tests and Precision Suites (`lawgiver test`)
 
