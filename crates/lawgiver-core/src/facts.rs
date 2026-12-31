@@ -13,6 +13,7 @@ pub const REL_METHOD_CALL: &str = "method_call";
 pub const REL_CALL_EDGE: &str = "call_edge";
 pub const REL_CALL_SITE: &str = "call_site";
 pub const REL_IMPORT: &str = "import";
+pub const REL_IMPORT_SITE: &str = "import_site";
 pub const REL_IMPORT_TYPE: &str = "import_type";
 pub const REL_IMPORT_SYMBOL: &str = "import_symbol";
 pub const REL_EXPORT: &str = "export";
@@ -60,6 +61,7 @@ pub const REL_GIT_CHANGED_FILE: &str = "git_changed_file";
 pub const REL_GIT_CHANGED_LINE: &str = "git_changed_line";
 pub const REL_GIT_BASE_DATA_VALUE: &str = "git_base_data_value";
 pub const REL_IMPORT_RESOLVED: &str = "import_resolved";
+pub const REL_IMPORT_RESOLUTION: &str = "import_resolution";
 pub const REL_IMPORT_CYCLE: &str = "import_cycle";
 pub const REL_SCC: &str = "scc";
 pub const REL_DIR_ENTRY_COUNT: &str = "dir_entry_count";
@@ -110,6 +112,7 @@ pub const ENGINE_RELATIONS: &[&str] = &[
     REL_REPO_FILE,
     REL_LAW_PARAM,
     REL_IMPORT_RESOLVED,
+    REL_IMPORT_RESOLUTION,
     REL_IMPORT_CYCLE,
     REL_SCC,
     REL_DIR_ENTRY_COUNT,
@@ -296,6 +299,20 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Value", ColumnType::Str),
         ],
         description: "Configured key/value parameter for a law injected from `[laws.\"<id>\".params]` in `lawgiver.toml`",
+    },
+    RelationSpec {
+        name: REL_IMPORT_RESOLUTION,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Spec", ColumnType::Str),
+            col("Status", ColumnType::Str),
+            col("Target", ColumnType::Str),
+        ],
+        description: "Workspace import result: resolved or declaration_only with a target, otherwise unresolved_relative, unresolved_alias, external or unknown with an empty target.",
     },
     RelationSpec {
         name: REL_IMPORT_RESOLVED,
@@ -1283,6 +1300,21 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         description: "Rust `cfg` option (`name` or `key=value`) required on or off by enclosing guards at a `path_ref` site",
     },
     // Language-specific code relations: TypeScript / JSX
+    RelationSpec {
+        name: REL_IMPORT_SITE,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("ts"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Spec", ColumnType::Str),
+            col("Kind", ColumnType::Str),
+        ],
+        description: "Static module request at the declaration, call or import expression, with per-site kind `type` or `value`",
+    },
     RelationSpec {
         name: REL_IMPORTED_CALL,
         domain: RelationDomain::Code,

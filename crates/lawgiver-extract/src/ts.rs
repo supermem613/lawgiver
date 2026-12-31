@@ -2,9 +2,9 @@ use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink, TestContextSit
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_ARG, REL_CALL_EDGE,
     REL_CALL_SITE, REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META,
-    REL_GLOBAL_OBJECT_MEMBER, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORTED_CALL, REL_IMPORT_SYMBOL,
-    REL_IMPORT_TYPE, REL_JSX_ATTR, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL,
-    REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION,
+    REL_GLOBAL_OBJECT_MEMBER, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORTED_CALL, REL_IMPORT_SITE,
+    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_JSX_ATTR, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
+    REL_METHOD_CALL, REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION,
 };
 use lawgiver_core::CoreError;
 
@@ -61,6 +61,7 @@ impl TsExtractor {
                 REL_CALL_EDGE.into(),
                 REL_CALL_SITE.into(),
                 REL_IMPORT.into(),
+                REL_IMPORT_SITE.into(),
                 REL_IMPORT_TYPE.into(),
                 REL_IMPORT_SYMBOL.into(),
                 REL_EXPORT.into(),
@@ -94,7 +95,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "22"
+        "23"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -154,7 +155,7 @@ impl Extractor for TsExtractor {
         };
 
         let named = facts.wants(REL_IMPORTED_CALL);
-        let dependencies = facts.wants_any(&[REL_IMPORT, REL_IMPORT_TYPE]);
+        let dependencies = facts.wants_any(&[REL_IMPORT, REL_IMPORT_TYPE, REL_IMPORT_SITE]);
         let commonjs = dependencies && may_contain_require(input.source);
         // Traversal order must not depend on whether a law requests import facts.
         let node_factory = ImportedCalls::has_node_factory(&parsed.module_record);
@@ -369,22 +370,33 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
         self.leave_scope();
     }
 
-    fn push_runtime_import(&mut self, spec: &str) {
-        self.value_imports.insert(spec.to_owned());
-        self.facts.push(REL_IMPORT, || {
-            vec![RawValue::str(self.rel_path), RawValue::str(spec)]
-        });
-    }
-
-    fn push_namespace_import(&mut self, spec: &str, kind: ImportOrExportKind) {
-        if kind == ImportOrExportKind::Type {
-            self.type_only_imports.insert(spec.to_owned());
-        } else {
-            self.value_imports.insert(spec.to_owned());
+    fn push_import(&mut self, spec: &str, type_only: bool, offset: u32) {
+        if self.facts.wants(REL_IMPORT_TYPE) {
+            if type_only {
+                self.type_only_imports.insert(spec.to_owned());
+            } else {
+                self.value_imports.insert(spec.to_owned());
+            }
         }
         self.facts.push(REL_IMPORT, || {
             vec![RawValue::str(self.rel_path), RawValue::str(spec)]
         });
+        if self.facts.wants(REL_IMPORT_SITE) {
+            let (line, col) = self.offset_line_col(offset);
+            self.facts.push(REL_IMPORT_SITE, || {
+                vec![
+                    RawValue::str(self.rel_path),
+                    RawValue::int(line),
+                    RawValue::int(col),
+                    RawValue::str(spec),
+                    RawValue::str(if type_only { "type" } else { "value" }),
+                ]
+            });
+        }
+    }
+
+    fn push_namespace_import(&mut self, spec: &str, kind: ImportOrExportKind, offset: u32) {
+        self.push_import(spec, kind == ImportOrExportKind::Type, offset);
         self.facts.push(REL_IMPORT_SYMBOL, || {
             vec![
                 RawValue::str(self.rel_path),
@@ -701,14 +713,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                                 if s.import_kind == ImportOrExportKind::Type
                         ))
             );
-        if is_type_only {
-            self.type_only_imports.insert(spec.to_owned());
-        } else {
-            self.value_imports.insert(spec.to_owned());
-        }
-        self.facts.push(REL_IMPORT, || {
-            vec![RawValue::str(self.rel_path), RawValue::str(spec)]
-        });
+        self.push_import(spec, is_type_only, node.span.start);
         match &node.specifiers {
             Some(specs) if !specs.is_empty() => {
                 for item in specs {
@@ -746,7 +751,11 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_ts_import_equals_declaration(&mut self, node: &TSImportEqualsDeclaration<'b>) {
         if let TSModuleReference::ExternalModuleReference(module) = &node.module_reference {
-            self.push_namespace_import(module.expression.value.as_str(), node.import_kind);
+            self.push_namespace_import(
+                module.expression.value.as_str(),
+                node.import_kind,
+                node.span.start,
+            );
         }
         if node.import_kind == ImportOrExportKind::Type {
             if let Some(imports) = &mut self.imports {
@@ -764,12 +773,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                 _ => None,
             };
             if let Some(spec) = spec {
-                if self.facts.wants(REL_IMPORT_TYPE) {
-                    self.type_only_imports.insert(spec.as_str().to_owned());
-                }
-                self.facts.push(REL_IMPORT, || {
-                    vec![RawValue::str(self.rel_path), RawValue::str(spec.as_str())]
-                });
+                self.push_import(spec.as_str(), true, node.span.start);
             }
         }
         walk::walk_ts_import_type(self, node);
@@ -777,7 +781,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_import_expression(&mut self, node: &ImportExpression<'b>) {
         if let Some(spec) = static_string_expr(&node.source) {
-            self.push_runtime_import(spec);
+            self.push_import(spec, false, node.span.start);
         }
         walk::walk_import_expression(self, node);
     }
@@ -791,14 +795,7 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
                         .specifiers
                         .iter()
                         .all(|s| s.export_kind == ImportOrExportKind::Type));
-            if is_type_only {
-                self.type_only_imports.insert(spec.to_owned());
-            } else {
-                self.value_imports.insert(spec.to_owned());
-            }
-            self.facts.push(REL_IMPORT, || {
-                vec![RawValue::str(self.rel_path), RawValue::str(spec)]
-            });
+            self.push_import(spec, is_type_only, node.span.start);
             for s in &node.specifiers {
                 let imported = s.local.name().as_str();
                 self.facts.push(REL_IMPORT_SYMBOL, || {
@@ -884,7 +881,11 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
     }
 
     fn visit_export_all_declaration(&mut self, node: &ExportAllDeclaration<'b>) {
-        self.push_namespace_import(node.source.value.as_str(), node.export_kind);
+        self.push_namespace_import(
+            node.source.value.as_str(),
+            node.export_kind,
+            node.span.start,
+        );
         let name = node
             .exported
             .as_ref()

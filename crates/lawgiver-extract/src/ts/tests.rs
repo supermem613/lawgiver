@@ -4,6 +4,36 @@ use lawgiver_core::facts::RawFact;
 use std::path::Path;
 
 #[test]
+fn import_sites_preserve_each_request_kind_before_edge_deduplication() {
+    let facts = TsExtractor::new()
+        .extract_all(&ExtractInput {
+            rel_path: "a.ts",
+            abs_path: Path::new("a.ts"),
+            source:
+                "import type { T } from './p';\n  export * from './p';\ntype A = import('./p').T;",
+            content_hash: "test",
+        })
+        .unwrap();
+    let sites: Vec<_> = facts
+        .iter()
+        .filter(|f| f.relation == "import_site")
+        .collect();
+    let expected = [(1, 1, "type"), (2, 3, "value"), (3, 10, "type")].map(|(line, col, kind)| {
+        RawFact::new(
+            "import_site",
+            vec![
+                RawValue::str("a.ts"),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::str("./p"),
+                RawValue::str(kind),
+            ],
+        )
+    });
+    assert_eq!(sites, expected.iter().collect::<Vec<_>>());
+}
+
+#[test]
 fn imported_call_preserves_named_imports_and_exact_call_sites() {
     let ext = TsExtractor::new();
     for path in ["service.ts", "service.test.js"] {

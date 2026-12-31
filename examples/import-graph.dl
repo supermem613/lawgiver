@@ -1,0 +1,40 @@
+@schema 1
+
+@law arch/no-production-import-cycles
+@severity error
+@message "Production modules form a runtime import cycle."
+@fix "Break the cycle by moving shared code into an independent module."
+@lang ts
+
+production(F) :-
+    file(F, "ts"),
+    !matches(F, "\\.(test|spec|stories)\\.[cm]?[jt]sx?$|\\.d\\.[cm]?ts$"),
+    !matches(F, "(^|/)(__mocks__|__tests__|test-helpers|tests|e2e|scripts|eslint-plugins|public)/").
+
+// Removing files cannot create cycles. Only components that lose files need a new return path.
+excluded_component(Id) :- scc(F, Id), !production(F).
+violation(F, 1, 1, T) :- import_cycle(F, T), scc(F, Id), !excluded_component(Id).
+
+production_edge(F, T) :-
+    import_cycle(F, T), scc(F, Id), excluded_component(Id), production(F), production(T).
+
+production_path(F, T) :- production_edge(F, T).
+production_path(F, T) :- production_path(F, M), production_edge(M, T).
+violation(F, 1, 1, T) :- production_edge(F, T), production_path(T, F).
+
+@law arch/unresolved-imports
+@severity warning
+@message "The import has no matching target for this use in the scanned workspace. External requests can be valid packages."
+@fix "Check the request, path mappings and scan inputs. Verify external dependencies with the package manager."
+@lang ts
+
+violation(F, Line, Col, Request) :-
+    import_site(F, Line, Col, Spec, _),
+    import_resolution(F, Spec, Status, ""),
+    concat(Status, ": ", Prefix),
+    concat(Prefix, Spec, Request).
+
+violation(F, Line, Col, Request) :-
+    import_site(F, Line, Col, Spec, "value"),
+    import_resolution(F, Spec, "declaration_only", _),
+    concat("declaration_only: ", Spec, Request).

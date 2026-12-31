@@ -28,6 +28,8 @@ Select **Cases** to see what the law accepts and what it reports.
 | Law | Purpose | Tests |
 | --- | --- | --- |
 | [`arch/no-import-cycles`](../examples/architecture.dl#L3) | Find modules that import each other directly or through other modules. | [Cases](../examples/architecture.test.toml#L6) |
+| [`arch/no-production-import-cycles`](../examples/import-graph.dl#L3) | Report only runtime cycles entirely within production JS/TS files. Adapt `production` to your repository layout. | [Cases](../examples/import-graph.test.toml#L4) |
+| [`arch/unresolved-imports`](../examples/import-graph.dl#L25) | Report each static JS/TS request with no matching workspace target, including external packages. A declaration alone satisfies type imports but not runtime uses. This does not check installed packages. | [Cases](../examples/import-graph.test.toml#L40) |
 | [`ci-guard/no-cross-zone-import`](../examples/ci-guard.dl#L36) | Keep `common/` independent of `src/ui/` using resolved imports, including aliases. | [Cases](../examples/ci-guard.test.toml#L108) |
 | [`arch/no-runtime-builtins-in-shared`](../examples/architecture.dl#L12) | Keep Node.js modules such as `fs` out of shared and renderer code. | [Cases](../examples/architecture.test.toml#L22) |
 | [`arch/no-host-bridge-globals`](../examples/architecture.dl#L23) | Route access to `window.api` and `window.electronAPI` through the host bridge. | [Cases](../examples/architecture.test.toml#L43) |

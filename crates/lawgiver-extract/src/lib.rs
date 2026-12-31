@@ -49,9 +49,9 @@ use lawgiver_core::facts::{
     RawValue, RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
     ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL, REL_CALL_EDGE, REL_DATA_VALUE,
     REL_DIR_ENTRY_COUNT, REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE,
-    REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE,
-    REL_REPO_FILE, REL_SCC, REL_SOURCE_COVERAGE, REL_SOURCE_REFERENCE, REL_TEST_CONTEXT,
-    SOURCE_RELATIONS,
+    REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLUTION, REL_IMPORT_RESOLVED,
+    REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC, REL_SOURCE_COVERAGE, REL_SOURCE_REFERENCE,
+    REL_TEST_CONTEXT, SOURCE_RELATIONS,
 };
 use lawgiver_core::graph::{compute_dir_entry_counts, compute_import_graph, PathAliasRule};
 use lawgiver_core::intern::StringInterner;
@@ -399,7 +399,10 @@ impl<'a> ExtractionPlan<'a> {
     }
 
     fn graph(&self) -> bool {
-        self.needs(REL_IMPORT_RESOLVED) || self.needs(REL_IMPORT_CYCLE) || self.needs(REL_SCC)
+        self.needs(REL_IMPORT_RESOLVED)
+            || self.needs(REL_IMPORT_RESOLUTION)
+            || self.needs(REL_IMPORT_CYCLE)
+            || self.needs(REL_SCC)
     }
 
     fn for_file(&self, extractor: &dyn Extractor, path: &str) -> FilePlan<'a> {
@@ -437,7 +440,7 @@ impl<'a> ExtractionPlan<'a> {
                 }
                 continue;
             }
-            if rel == REL_IMPORT_RESOLVED {
+            if matches!(rel, REL_IMPORT_RESOLVED | REL_IMPORT_RESOLUTION) {
                 if produces(REL_IMPORT) && consumers.iter().any(|d| applies(d)) {
                     file.relations.push(REL_IMPORT);
                 }
@@ -1771,6 +1774,7 @@ impl ExtractorRegistry {
         };
         if recompute_scc {
             db.remove_relation(REL_IMPORT_RESOLVED);
+            db.remove_relation(REL_IMPORT_RESOLUTION);
             db.remove_relation(REL_IMPORT_CYCLE);
             db.remove_relation(REL_SCC);
             let (aliases, visited_tsconfigs) = load_tsconfig_aliases_from_disk(repo_root);
@@ -2051,7 +2055,7 @@ impl ExtractorRegistry {
         hasher.update(b"lawgiver-workspace-snapshot-v1\0");
         if need_scc {
             // Snapshots store the resolved graph, not just the per-file import facts.
-            hasher.update(b"import-graph-v9\0");
+            hasher.update(b"import-graph-v10\0");
         }
         hasher.update(&CACHE_SCHEMA_VERSION.to_le_bytes());
         hasher.update(&(options.max_file_bytes).to_le_bytes());
@@ -2545,6 +2549,7 @@ fn is_workspace_derived_relation(name: &str) -> bool {
         REL_REPO_FILE
             | REL_DIR_ENTRY_COUNT
             | REL_IMPORT_RESOLVED
+            | REL_IMPORT_RESOLUTION
             | REL_IMPORT_CYCLE
             | REL_SCC
             | REL_SOURCE_REFERENCE

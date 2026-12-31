@@ -23,7 +23,7 @@ struct Scope<'a> {
 }
 
 enum Require<'a> {
-    Load(&'a str),
+    Load(&'a str, u32),
     Write,
 }
 
@@ -53,7 +53,7 @@ enum NodeEvent<'a> {
     Enter(Vec<&'a str>),
     Leave(usize),
     Create(&'a str, &'a str, Binding),
-    Load(&'a str, Binding, &'a str),
+    Load(&'a str, Binding, &'a str, u32),
     Write(&'a str),
 }
 
@@ -106,12 +106,17 @@ impl<'a> NodeLoaders<'a> {
         Some((factory.name.as_str(), kind))
     }
 
-    fn load(&mut self, callee: &Expression<'a>, spec: &'a str) {
+    fn load(&mut self, callee: &Expression<'a>, spec: &'a str, offset: u32) {
         if let Expression::Identifier(id) = callee {
-            self.events
-                .push(NodeEvent::Load(id.name.as_str(), Binding::Loader, spec));
+            self.events.push(NodeEvent::Load(
+                id.name.as_str(),
+                Binding::Loader,
+                spec,
+                offset,
+            ));
         } else if let Some((factory, kind)) = Self::factory(callee) {
-            self.events.push(NodeEvent::Load(factory, kind, spec));
+            self.events
+                .push(NodeEvent::Load(factory, kind, spec, offset));
         }
     }
 
@@ -147,9 +152,9 @@ impl<'a> NodeLoaders<'a> {
                         *slot = Binding::Other;
                     }
                 }
-                NodeEvent::Load(local, kind, spec) => {
+                NodeEvent::Load(local, kind, spec, offset) => {
                     if self.bindings.get(local).and_then(|s| s.last()) == Some(&kind) {
-                        visitor.push_runtime_import(spec);
+                        visitor.push_import(spec, false, offset);
                     }
                 }
             }
@@ -336,10 +341,10 @@ impl<'a> ImportedCalls<'a> {
             if let [arg] = node.arguments.as_slice() {
                 if let Some(spec) = arg.as_expression().and_then(static_string_expr) {
                     if direct {
-                        self.requires.push(Require::Load(spec));
+                        self.requires.push(Require::Load(spec, node.span.start));
                     }
-                    if let Some(node) = &mut self.node {
-                        node.load(callee, spec);
+                    if let Some(loaders) = &mut self.node {
+                        loaders.load(callee, spec, node.span.start);
                     }
                 }
             }
@@ -368,7 +373,7 @@ impl<'a> ImportedCalls<'a> {
         // Scope exit has removed writes to local bindings as well as their calls.
         for event in self.requires {
             match event {
-                Require::Load(spec) => visitor.push_runtime_import(spec),
+                Require::Load(spec, offset) => visitor.push_import(spec, false, offset),
                 Require::Write => break,
             }
         }

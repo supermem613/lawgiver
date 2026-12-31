@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::facts::{
     FactDatabase, FactValue, REL_DIR_ENTRY_COUNT, REL_FILE, REL_IMPORT, REL_IMPORT_CYCLE,
-    REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
+    REL_IMPORT_RESOLUTION, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
 };
 
 /// A workspace path-alias rule (for example from `tsconfig.json` `compilerOptions.paths`).
@@ -33,9 +33,10 @@ pub fn compute_import_graph(
     needs: impl Fn(&str) -> bool,
 ) {
     let resolved = needs(REL_IMPORT_RESOLVED);
+    let resolution = needs(REL_IMPORT_RESOLUTION);
     let cycles = needs(REL_IMPORT_CYCLE);
     let components = needs(REL_SCC);
-    if !resolved && !cycles && !components {
+    if !resolved && !resolution && !cycles && !components {
         return;
     }
     let mut known_files: BTreeSet<String> = BTreeSet::new();
@@ -51,7 +52,7 @@ pub fn compute_import_graph(
 
     let sorted_aliases = sort_alias_rules(aliases);
 
-    let raw_edges: Vec<(FactValue, FactValue, Option<String>)> = db
+    let raw_edges: Vec<_> = db
         .relation(REL_IMPORT)
         .map(|imports| {
             imports
@@ -64,9 +65,15 @@ pub fn compute_import_graph(
                         (FactValue::Sym(from_id), FactValue::Sym(to_id)) => {
                             let from_s = db.interner.resolve(from_id);
                             let to_s = db.interner.resolve(to_id);
-                            resolve_import_target(from_s, to_s, &known_files, &sorted_aliases)
+                            resolve_import_target(
+                                from_s,
+                                to_s,
+                                &known_files,
+                                &sorted_aliases,
+                                resolution,
+                            )
                         }
-                        _ => None,
+                        _ => Err(ImportMiss::Unknown),
                     };
                     (from, to, resolved)
                 })
@@ -74,11 +81,37 @@ pub fn compute_import_graph(
         })
         .unwrap_or_default();
 
+    if resolution {
+        let mut rows = Vec::with_capacity(raw_edges.len());
+        for (from, spec, path) in &raw_edges {
+            let (status, target) = match path {
+                Ok(path) if is_declaration(path) => ("declaration_only", path.as_str()),
+                Ok(path) => ("resolved", path.as_str()),
+                Err(ImportMiss::Declaration(path)) => ("declaration_only", path.as_str()),
+                Err(ImportMiss::Relative) => ("unresolved_relative", ""),
+                Err(ImportMiss::Alias) => ("unresolved_alias", ""),
+                Err(ImportMiss::External) => ("external", ""),
+                Err(ImportMiss::Unknown) => ("unknown", ""),
+            };
+            rows.push(vec![
+                *from,
+                *spec,
+                FactValue::Sym(db.interner.intern(status)),
+                FactValue::Sym(db.interner.intern(target)),
+            ]);
+        }
+        db.insert_tuples_bulk(REL_IMPORT_RESOLUTION, rows);
+    }
     if !cycles && !components {
+        if !resolved {
+            return;
+        }
         let rows = raw_edges
             .into_iter()
             .filter_map(|(from, _, target)| {
-                target.map(|path| vec![from, FactValue::Sym(db.interner.intern(&path))])
+                target
+                    .ok()
+                    .map(|path| vec![from, FactValue::Sym(db.interner.intern(&path))])
             })
             .collect();
         db.insert_tuples_bulk(REL_IMPORT_RESOLVED, rows);
@@ -103,14 +136,14 @@ pub fn compute_import_graph(
     for (from, to, path) in raw_edges {
         let is_type_only = type_only_edges.contains(&(from, to));
         let (target, resolved_path) = match path {
-            Some(path) => {
+            Ok(path) => {
                 let target_sym = FactValue::Sym(db.interner.intern(&path));
                 if resolved {
                     resolved_facts.push(vec![from, target_sym]);
                 }
                 (target_sym, Some(path))
             }
-            None => {
+            Err(_) => {
                 // A package or unresolved alias can spell a real file. Do not restore that edge by name.
                 if let FactValue::Sym(id) = to {
                     if known_files.contains(db.interner.resolve(id)) {
@@ -361,20 +394,29 @@ fn select_alias<'a, 's>(
     None
 }
 
+enum ImportMiss {
+    Declaration(String),
+    Relative,
+    Alias,
+    External,
+    Unknown,
+}
+
 fn resolve_import_target(
     from_file: &str,
     spec: &str,
     known_files: &BTreeSet<String>,
     aliases: &[&PathAliasRule],
-) -> Option<String> {
+    report_declarations: bool,
+) -> Result<String, ImportMiss> {
     if known_files.is_empty() {
-        return None;
+        return Err(ImportMiss::Unknown);
     }
     let clean_spec = spec
         .trim()
         .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
     if clean_spec.is_empty() {
-        return None;
+        return Err(ImportMiss::Unknown);
     }
     let ext = from_file.rsplit_once('.').map(|(_, ext)| ext);
     let ts = matches!(ext, Some("ts" | "tsx" | "mts" | "cts"));
@@ -385,21 +427,34 @@ fn resolve_import_target(
         FileLookup::Other
     };
     if !js_ts && known_files.contains(clean_spec) {
-        return Some(clean_spec.to_string());
+        return Ok(clean_spec.to_string());
     }
 
+    // A declaration is evidence for type sites, never a new runtime edge. Keep
+    // searching later alias targets for the same implementation as before.
+    let mut declaration = None;
+    let mut probe = |path: &str, mode, directory| {
+        let hit = if directory {
+            match_js_ts_index(path, known_files)
+        } else {
+            match_known_file(path, known_files, mode)
+        };
+        if hit.is_none() && report_declarations && js_ts && declaration.is_none() {
+            declaration = match_declaration(path, directory, known_files);
+        }
+        hit
+    };
     let base_dir = from_file.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
     if clean_spec.starts_with("./")
         || clean_spec.starts_with("../")
         || (js_ts && matches!(clean_spec, "." | ".."))
     {
-        let candidate = normalize_rel_join(base_dir, clean_spec)?;
+        let candidate = normalize_rel_join(base_dir, clean_spec).ok_or(ImportMiss::Relative)?;
         // Normalization makes "./panel/" and "./panel" identical, but only the latter can name a file.
-        if js_ts && matches!(clean_spec.rsplit('/').next(), Some("" | "." | "..")) {
-            return match_js_ts_index(&candidate, known_files);
-        }
+        let directory = js_ts && matches!(clean_spec.rsplit('/').next(), Some("" | "." | ".."));
         let relative = if ts { FileLookup::TsRelative } else { lookup };
-        return match_known_file(&candidate, known_files, relative);
+        return probe(&candidate, relative, directory)
+            .ok_or_else(|| declaration.map_or(ImportMiss::Relative, ImportMiss::Declaration));
     }
 
     if let Some((rule, wildcard)) = select_alias(clean_spec, aliases) {
@@ -412,14 +467,17 @@ fn resolve_import_target(
             let target = expanded.as_deref().unwrap_or(target);
             let path = normalize_rel_join("", target)?;
             // Unlike relative imports, an expanded alias ending in "/." still tries files first.
-            if js_ts && target.ends_with('/') {
-                match_js_ts_index(&path, known_files)
-            } else {
-                match_known_file(&path, known_files, lookup)
-            }
+            probe(&path, lookup, js_ts && target.ends_with('/'))
         });
-        if hit.is_some() || js_ts {
-            return hit;
+        if let Some(path) = hit {
+            return Ok(path);
+        }
+        if let Some(path) = declaration {
+            return Err(ImportMiss::Declaration(path));
+        }
+        // A baseUrl lookup uses a catch-all. A miss does not establish a local alias.
+        if js_ts && rule.pattern != "*" {
+            return Err(ImportMiss::Alias);
         }
     }
 
@@ -428,21 +486,51 @@ fn resolve_import_target(
     // Only non-JS/TS languages (such as C/C++ `#include "foo.h"`) resolve bare names
     // relative to the importing file's directory.
     if js_ts {
-        return None;
+        return Err(
+            if clean_spec.starts_with(['/', '#', '\\'])
+                || (clean_spec.contains(':') && !clean_spec.starts_with("node:"))
+            {
+                ImportMiss::Unknown
+            } else {
+                ImportMiss::External
+            },
+        );
     }
 
     if is_rust_path(from_file) {
-        return resolve_rust_import_target(from_file, clean_spec, known_files);
+        return resolve_rust_import_target(from_file, clean_spec, known_files)
+            .ok_or(ImportMiss::Unknown);
     }
 
     if !base_dir.is_empty() {
-        let sibling = normalize_rel_join(base_dir, clean_spec)?;
+        let sibling = normalize_rel_join(base_dir, clean_spec).ok_or(ImportMiss::Unknown)?;
         if let Some(hit) = match_known_file(&sibling, known_files, lookup) {
-            return Some(hit);
+            return Ok(hit);
         }
     }
 
-    match_known_file(clean_spec, known_files, lookup)
+    match_known_file(clean_spec, known_files, lookup).ok_or(ImportMiss::Unknown)
+}
+
+fn is_declaration(path: &str) -> bool {
+    path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+}
+
+fn match_declaration(path: &str, directory: bool, files: &BTreeSet<String>) -> Option<String> {
+    if !directory {
+        let declaration = match path.rsplit_once('.') {
+            Some((stem, "js" | "jsx" | "ts" | "tsx")) => format!("{stem}.d.ts"),
+            Some((stem, "mjs" | "mts")) => format!("{stem}.d.mts"),
+            Some((stem, "cjs" | "cts")) => format!("{stem}.d.cts"),
+            _ => format!("{path}.d.ts"),
+        };
+        if files.contains(&declaration) {
+            return Some(declaration);
+        }
+    }
+    let separator = if path.is_empty() { "" } else { "/" };
+    let index = format!("{path}{separator}index.d.ts");
+    files.contains(&index).then_some(index)
 }
 
 fn is_rust_path(path: &str) -> bool {
@@ -769,6 +857,45 @@ mod tests {
             })
             .collect();
         assert_eq!(edges, expected.iter().copied().collect());
+    }
+
+    #[test]
+    fn resolution_keeps_the_original_request_and_distinguishes_workspace_misses() {
+        let mut db = FactDatabase::new();
+        for file in ["a.ts", "lib/b.ts", "pkg"] {
+            db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(file)]));
+        }
+        for spec in ["@ui/b", "@ui/c", "./missing", "pkg", "#internal"] {
+            db.insert_raw(&RawFact::new(
+                REL_IMPORT,
+                vec![RawValue::str("a.ts"), RawValue::str(spec)],
+            ));
+        }
+        let aliases = [PathAliasRule {
+            pattern: "@ui/*".into(),
+            targets: vec!["./absent/*".into(), "./lib/*".into()],
+        }];
+        compute_import_graph(&mut db, &aliases, |rel| rel == "import_resolution");
+        let rows: BTreeSet<_> = db
+            .relation("import_resolution")
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                row.iter()
+                    .map(|v| v.as_str(&db.interner).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            BTreeSet::from([
+                vec!["a.ts", "@ui/b", "resolved", "lib/b.ts"],
+                vec!["a.ts", "@ui/c", "unresolved_alias", ""],
+                vec!["a.ts", "./missing", "unresolved_relative", ""],
+                vec!["a.ts", "pkg", "external", ""],
+                vec!["a.ts", "#internal", "unknown", ""],
+            ])
+        );
     }
 
     #[test]

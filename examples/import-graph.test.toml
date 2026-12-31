@@ -1,0 +1,98 @@
+schema_version = 1
+laws = ["import-graph.dl"]
+
+[[case]]
+name = "A test closes a path between production files but only the production loop reports"
+law = "arch/no-production-import-cycles"
+expect_sites = [
+    { file = "src/a.ts", line = 1, column = 1, symbol = "src/b.ts" },
+    { file = "src/b.ts", line = 1, column = 1, symbol = "src/a.ts" },
+]
+[case.files]
+"src/a.ts" = "import './b';"
+"src/b.ts" = "import './a'; import './c';"
+"src/c.ts" = "import './helper.test';"
+"src/helper.test.ts" = "import './a';"
+
+[[case]]
+name = "No production cycle through a test directory or a type-only return"
+law = "arch/no-production-import-cycles"
+expect = "pass"
+[case.files]
+"src/a.ts" = "import './b'; export type T = number;"
+"src/b.ts" = "import '../tests/link'; import type {T} from './a';"
+"tests/link.ts" = "import '../src/a';"
+
+[[case]]
+name = "All production edges including self imports and re-exports report"
+law = "arch/no-production-import-cycles"
+expect_sites = [
+    { file = "a.ts", line = 1, column = 1, symbol = "a.ts" },
+    { file = "a.ts", line = 1, column = 1, symbol = "b.ts" },
+    { file = "b.ts", line = 1, column = 1, symbol = "c.ts" },
+    { file = "c.ts", line = 1, column = 1, symbol = "a.ts" },
+]
+[case.files]
+"a.ts" = "import './a'; export * from './b';"
+"b.ts" = "import './c';"
+"c.ts" = "import './a';"
+
+[[case]]
+name = "Resolve the alias and re-export but report every local and external miss at its own site"
+law = "arch/unresolved-imports"
+expect_sites = [
+    { file = "src/a.ts", line = 3, column = 1, symbol = "unresolved_alias: @ui/missing" },
+    { file = "src/a.ts", line = 4, column = 3, symbol = "unresolved_relative: ./gone" },
+    { file = "src/a.ts", line = 5, column = 1, symbol = "external: @vendor/lib" },
+    { file = "src/a.ts", line = 6, column = 1, symbol = "external: @vendor/lib" },
+    { file = "src/a.ts", line = 7, column = 1, symbol = "unknown: #internal" },
+]
+[case.files]
+"tsconfig.json" = '{"compilerOptions":{"paths":{"@ui/*":["./ui/*"]}}}'
+"ui/button.ts" = "export class Button {}"
+"src/a.ts" = """
+import type { Button } from '@ui/button';
+export * from '@ui/button';
+export * from '@ui/missing';
+  import type { T } from './gone';
+import '@vendor/lib';
+import('@vendor/lib');
+require('#internal');
+"""
+
+[[case]]
+name = "Report static loader requests and skip shadowed and dynamic calls"
+law = "arch/unresolved-imports"
+expect_sites = [
+    { file = "app.cts", line = 1, column = 1, symbol = "external: node:module" },
+    { file = "app.cts", line = 3, column = 1, symbol = "unresolved_relative: ./missing" },
+    { file = "app.cts", line = 4, column = 1, symbol = "external: pkg" },
+]
+[case.files]
+"app.cts" = """
+import {createRequire} from 'node:module';
+const read = createRequire(import.meta.url);
+read('./missing');
+import other = require('pkg');
+function local(require) { require('ignored'); }
+import(variable);
+"""
+
+[[case]]
+name = "A declaration can satisfy a type request but not a runtime request"
+law = "arch/unresolved-imports"
+expect_sites = [
+    { file = "a.ts", line = 2, column = 1, symbol = "declaration_only: @types/api" },
+    { file = "a.ts", line = 5, column = 1, symbol = "unresolved_relative: ./absent" },
+]
+[case.files]
+"tsconfig.json" = '{"compilerOptions":{"paths":{"@types/*":["./lib/*"]}}}'
+"lib/api.d.ts" = "export interface Api {}"
+"lib/util/index.d.ts" = "export type Item = number;"
+"a.ts" = """
+import type {Api} from '@types/api';
+import '@types/api';
+export type {Api} from './lib/api.js';
+import type {Item} from './lib/util';
+import type {Absent} from './absent';
+"""
