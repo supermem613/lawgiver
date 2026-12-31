@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use lawgiver_core::extractor::TestContextSites;
 use lawgiver_core::facts::{
     relation_has_file_col0, ENGINE_RELATIONS, REL_CALL, REL_FILE, REL_IMPORT_CYCLE,
-    REL_IMPORT_RESOLUTION, REL_IMPORT_RESOLVED, REL_TEST_CONTEXT,
+    REL_IMPORT_CYCLE_REPRESENTATIVE, REL_IMPORT_RESOLUTION, REL_IMPORT_RESOLVED, REL_TEST_CONTEXT,
 };
 use regex::Regex;
 
@@ -469,7 +469,10 @@ fn needs_language_files(definitions: &BTreeMap<&str, Vec<&Clause>>) -> bool {
                     helper = Some(name);
                 } else if matches!(
                     name,
-                    REL_IMPORT_RESOLVED | REL_IMPORT_RESOLUTION | REL_IMPORT_CYCLE
+                    REL_IMPORT_RESOLVED
+                        | REL_IMPORT_RESOLUTION
+                        | REL_IMPORT_CYCLE
+                        | REL_IMPORT_CYCLE_REPRESENTATIVE
                 ) || (relation_has_file_col0(name) && !ENGINE_RELATIONS.contains(&name))
                 {
                     continue 'branch;

@@ -84,6 +84,7 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `import_resolved(FromFile, TargetFile)` | `str, str` | `primitive` | `engine` | Intra-repository import edge resolved against workspace files, tsconfig path aliases, and Rust `crate::`/`super::`/`self::` module paths |
 | `import_resolution(File, Spec, Status, Target)` | `str, str, str, str` | `primitive` | `engine` | One result per distinct import request. `resolved` gives a workspace path. `declaration_only` gives a declaration path that can satisfy a type site but does not prove a runtime target. Declaration fallback adds no graph edges. Other statuses have an empty target. A relative miss is `unresolved_relative`. JS/TS distinguishes `unresolved_alias` (a specific path mapping), `external` (a bare package or Node built-in), and `unknown` (other misses). A catch-all mapping or `baseUrl` miss does not identify a local alias. Other languages use `unknown` for unclassified misses. |
 | `import_cycle(FileA, FileB)` | `str, str` | `primitive` | `engine` | Computed by Tarjan SCC when two files participate in a dependency cycle |
+| `import_cycle_representative(FileA, FileB)` | `str, str` | `primitive` | `engine` | First direct `import_cycle` edge per cyclic component in lexical path order, including self-loops. This uses the whole runtime graph, not a policy-filtered subset. |
 | `scc(File, ComponentId)` | `str, int` | `primitive` | `engine` | Strongly connected component assignment for `import` edges |
 | `source_reference(File, Owner, TargetFile, Target)` | `str, int, str, int` | `primitive` | `engine` | Possible reference edge. Owner zero denotes file scope. A negative ID denotes a group of possible targets. |
 | `source_coverage(File, Complete)` | `str, bool` | `primitive` | `engine` | Whether the requested workspace supplies declaration evidence. False for targeted scans. |
@@ -92,6 +93,7 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `git_changed_line(File, Line)` | `str, int` | `primitive` | `engine` | 1-based added or modified line number from `<base>...HEAD` (`-r`) or `git diff -U0 HEAD` |
 | `git_base_data_value(File, KeyPath, Value)` | `str, str, str` | `primitive` | `engine` | Structured data key-value leaf from the git base ref for changed JSON, JSONC, YAML, and TOML files |
 | `law_param(LawId, Key, Value)` | `str, str, str` | `primitive` | `engine` | Configured parameter value from `[laws."<id>".params]` in `lawgiver.toml` (immutable on `@locked true` user laws) |
+| `loaded_policy(RelPath)` | `str` | `primitive` | `engine` | Scan only. One repository-relative path with `/` separators per repo-layer file that contributes an active law after overrides, selection, and deduplication. A registry entry or `repo_file` alone does not prove a load. |
 
 ## Cross-Language Code Relations
 
@@ -165,6 +167,7 @@ Scans skip this relation unless a law requests it. If every use joins a supporte
 | Relation | Domain | Columns | Kind | Supported By | Description |
 |---|---|---|---|---|---|
 | `text_line(File, Line, Kind, Text)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Neutral `heading` or `prose` line outside code fences with inline code stripped |
+| `text_prose(File, Line, Col, Text)` | `text` | `str, int, int, str` | `primitive` | `text-markdown` | Visible source spans in headings and prose. Link labels remain. Code, link destinations, and entity syntax do not. The column identifies the span start, not a match inside it. |
 | `text_frontmatter(File, Line, Key, Value)` | `text` | `str, int, str, str` | `primitive` | `text-markdown` | Parsed YAML frontmatter key/value pair from a Markdown document (one row per list item) |
 | `text_frontmatter_error(File, Line, Error)` | `text` | `str, int, str` | `primitive` | `text-markdown` | YAML frontmatter syntax error or unclosed delimiter in a Markdown document |
 | `text_link(File, Line, Label, Target, ResolvedPath)` | `text` | `str, int, str, str, str` | `primitive` | `text-markdown` | Local Markdown link or `@path` include with normalized repo-relative target path |
@@ -230,6 +233,8 @@ These relations currently have one producer language or format:
 | `import_site(File, Line, Col, Spec, Kind)` | `code` | `ts` | `str, int, int, str, str` | Start of a declaration, re-export, import expression or recognized loader call with a static request. `Kind` is `type` or `value` at this site, even when another site uses the same specifier. Join to `import_resolution` on both `File` and `Spec`. |
 | `imported_call(File, Line, Col, Spec, Imported, Local, Member, InTest)` | `code` | `ts` | `str, int, int, str, str, str, str, bool` | Direct call or single static member call on a named value import. `Member` is empty for a direct call. |
 | `jsx_attr(File, Line, Col, Component, Attr, Value)` | `code` | `ts` | `str, int, int, str, str, str` | Quoted JSX values, braced string literals, and templates without substitutions retain their string value. Other expressions use `<expr>`. Spreads do not produce attribute rows. |
+| `jsx_spread(File, Line, Col, Component)` | `code` | `ts` | `str, int, int, str` | One site per JSX spread. No property names or values are inferred. |
+| `literal_context(File, Line, Col, Kind, Owner, Name, Value)` | `code` | `ts` | `str, int, int, str, str, str, str` | `string`, static `template`, or nonempty `fragment` of an interpolated template. The direct owner is `variable`, `property`, `call`, `jsx_attr`, or `other`. `Name` is empty when unknown. No substitution is evaluated. |
 | `global_object_member(File, Line, Col, Access)` | `code` | `ts` | `str, int, int, str` | Direct member of `window` or `globalThis`, including literal identifier keys in brackets |
 | `process_spawn(File, Line, Col, Module, Api)` | `code` | `ts` | `str, int, int, str, str` | Statically resolved Node child_process call fact for `spawn`, `spawnSync`, `exec`, `execSync`, `execFile`, `execFileSync`, or `fork` |
 

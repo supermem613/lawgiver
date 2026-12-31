@@ -291,6 +291,19 @@ pub fn evaluate_law_with_cache(
             continue;
         }
 
+        if let Some((path, edge)) = cycle_query(&stratum_clauses, &law.clauses) {
+            if !derived.contains_key(path)
+                && base_db.relation(path).is_none()
+                && base_db.relation(edge).is_none()
+            {
+                if let Some(edges) = derived.get(edge) {
+                    let paths = cycle_return_paths(edges);
+                    derived.insert(path.to_owned(), paths);
+                }
+                continue;
+            }
+        }
+
         let mut delta: RelationMap = BTreeMap::new();
         for pred in &stratum.preds {
             if let Some(seed) = derived.get(pred) {
@@ -442,6 +455,75 @@ fn ground_term_to_val(term: &Term, interner: &mut LocalInterner<'_>) -> Option<F
 type DerivedRelation = FastHashSet<Vec<FactValue>>;
 type RelationMap = BTreeMap<String, DerivedRelation>;
 type SlotEnv = Vec<Option<FactValue>>;
+
+// A full transitive closure is unnecessary only when every read of path(B,A)
+// is constrained by edge(A,B). Match the exact seed and extension, not names.
+fn cycle_query<'a>(rules: &[&'a Clause], clauses: &[Clause]) -> Option<(&'a str, &'a str)> {
+    fn pair(atom: &Atom) -> Option<(&str, &str)> {
+        match atom.terms.as_slice() {
+            [Term::Var(a), Term::Var(b)] if a != b => Some((a, b)),
+            _ => None,
+        }
+    }
+    let [seed, step] = rules else { return None };
+    let [Literal::Pos(edge)] = seed.body.as_slice() else {
+        return None;
+    };
+    let [Literal::Pos(prefix), Literal::Pos(last)] = step.body.as_slice() else {
+        return None;
+    };
+    let path = seed.head.predicate.as_str();
+    let (a, b) = pair(&step.head)?;
+    let (start, mid) = pair(prefix)?;
+    if path == "violation"
+        || path == edge.predicate
+        || step.head.predicate != path
+        || prefix.predicate != path
+        || edge.predicate != last.predicate
+        || pair(&seed.head)? != pair(edge)?
+        || a != start
+        || pair(last)? != (mid, b)
+    {
+        return None;
+    }
+    for clause in clauses {
+        if clause.head.predicate == path {
+            continue;
+        }
+        for literal in &clause.body {
+            match literal {
+                Literal::Neg(atom) if atom.predicate == path => return None,
+                Literal::Pos(atom) if atom.predicate == path => {
+                    let (x, y) = pair(atom)?;
+                    if !clause.body.iter().any(|lit| {
+                        matches!(lit, Literal::Pos(other)
+                        if other.predicate == edge.predicate && pair(other) == Some((y,x)))
+                    }) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((path, &edge.predicate))
+}
+
+fn cycle_return_paths(edges: &DerivedRelation) -> DerivedRelation {
+    let mut adj = BTreeMap::<_, BTreeSet<_>>::new();
+    for row in edges {
+        if let &[from, to] = row.as_slice() {
+            adj.entry(from).or_default().insert(to);
+        }
+    }
+    let mut paths = DerivedRelation::default();
+    for mut group in lawgiver_core::graph::strongly_connected_components(&adj) {
+        for (from, to) in lawgiver_core::graph::component_edges(&adj, &mut group) {
+            paths.insert(vec![to, from]);
+        }
+    }
+    paths
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JoinStrategy {

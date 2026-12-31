@@ -680,7 +680,7 @@ for (const item of items) {
     spawn("node");
     window.location.reload();
 }
-return <Button kind="primary">{label}</Button>;
+return <Button kind="primary" {...{ title: label }}>{label}</Button>;
 }
 
 it.skip("ignored case", () => {

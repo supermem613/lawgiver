@@ -882,3 +882,137 @@ sharedTest.skip("shared", () => {});
         vec!["describe.skip", "describe.skip", "sharedTest.skip"]
     );
 }
+
+#[test]
+fn literal_context_preserves_owner_kind_value_and_jsx_spread_presence() {
+    let ext = TsExtractor::new();
+    let source = concat!(
+        "const help = \"Read the docs\";\n",
+        "const css = { background: \"linear-red\", style: `linear-${kind}-grid` };\n",
+        "greet(\"hello\");\n",
+        "const plain = `complete-template`;\n",
+        "const dynamicOnly = `${name}`;\n",
+        "const el = <Named className=\"bg-red-500\" title={`Hello ${title}!`} />;\n",
+        "const spread = <Spread {...props} />;\n",
+        "(\"standalone\");\n",
+        "class Banner { title = \"Welcome\"; }\n",
+        "<UI.Button {...props} />;\n",
+    );
+    let facts = ext
+        .extract_all(&ExtractInput {
+            rel_path: "src/context.tsx",
+            abs_path: Path::new("src/context.tsx"),
+            source,
+            content_hash: "literal-context",
+        })
+        .expect("extract");
+
+    let context: Vec<(i64, i64, &str, &str, &str, &str)> = facts
+        .iter()
+        .filter(|fact| fact.relation == "literal_context")
+        .filter_map(|fact| {
+            match (
+                &fact.args[1],
+                &fact.args[2],
+                &fact.args[3],
+                &fact.args[4],
+                &fact.args[5],
+                &fact.args[6],
+            ) {
+                (
+                    RawValue::Int(line),
+                    RawValue::Int(col),
+                    RawValue::Str(kind),
+                    RawValue::Str(owner),
+                    RawValue::Str(name),
+                    RawValue::Str(value),
+                ) => Some((
+                    *line,
+                    *col,
+                    kind.as_str(),
+                    owner.as_str(),
+                    name.as_str(),
+                    value.as_str(),
+                )),
+                _ => None,
+            }
+        })
+        .collect();
+
+    assert!(context.contains(&(1, 14, "string", "variable", "help", "Read the docs")));
+    assert!(context.contains(&(2, 27, "string", "property", "background", "linear-red")));
+    assert!(context.contains(&(3, 7, "string", "call", "greet", "hello")));
+    assert!(context.contains(&(4, 15, "template", "variable", "plain", "complete-template")));
+    assert!(context.contains(&(6, 29, "string", "jsx_attr", "className", "bg-red-500")));
+    assert!(context.contains(&(8, 2, "string", "other", "", "standalone")));
+    assert!(context.contains(&(9, 24, "string", "property", "title", "Welcome")));
+
+    assert!(
+        context.contains(&(2, 49, "fragment", "property", "style", "linear-")),
+        "{context:?}"
+    );
+    assert!(
+        context.contains(&(2, 63, "fragment", "property", "style", "-grid")),
+        "{context:?}"
+    );
+    assert!(context.iter().any(|row| row.2 == "fragment"
+        && row.3 == "jsx_attr"
+        && row.4 == "title"
+        && row.5 == "Hello "));
+    assert!(context
+        .iter()
+        .any(|row| row.2 == "fragment" && row.3 == "jsx_attr" && row.4 == "title" && row.5 == "!"));
+    assert!(
+        !context
+            .iter()
+            .any(|row| row.3 == "variable" && row.4 == "dynamicOnly"),
+        "dynamic-only templates must not infer expressions as literal values: {context:#?}"
+    );
+
+    let spreads: Vec<(i64, i64, &str)> = facts
+        .iter()
+        .filter(|fact| fact.relation == "jsx_spread")
+        .filter_map(|fact| match (&fact.args[1], &fact.args[2], &fact.args[3]) {
+            (RawValue::Int(line), RawValue::Int(col), RawValue::Str(tag)) => {
+                Some((*line, *col, tag.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spreads, vec![(7, 24, "Spread"), (10, 12, "UI.Button")]);
+
+    assert!(facts.iter().any(|fact| fact.relation == "string_lit"
+        && matches!(fact.args.get(3), Some(RawValue::Str(value)) if value == "Read the docs")));
+    assert!(facts.iter().any(|fact| fact.relation == "jsx_attr"
+        && matches!(fact.args.get(4), Some(RawValue::Str(name)) if name == "className")
+        && matches!(fact.args.get(5), Some(RawValue::Str(value)) if value == "bg-red-500")));
+}
+
+#[test]
+fn literal_context_and_jsx_spread_demand_only_emit_requested_facts() {
+    let ext = TsExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/demand.tsx",
+        abs_path: Path::new("src/demand.tsx"),
+        source: "const help = \"docs\";\nconst el = <Button className=\"x\" {...props} />;",
+        content_hash: "demand",
+    };
+
+    let context_needed = |relation: &str| relation == "literal_context";
+    let mut context_sink = FactSink::new(&context_needed);
+    ext.extract(&input, &mut context_sink)
+        .expect("context demand");
+    let context_facts = context_sink.into_facts();
+    assert!(!context_facts.is_empty());
+    assert!(context_facts
+        .iter()
+        .all(|fact| fact.relation == "literal_context"));
+
+    let spread_needed = |relation: &str| relation == "jsx_spread";
+    let mut spread_sink = FactSink::new(&spread_needed);
+    ext.extract(&input, &mut spread_sink)
+        .expect("spread demand");
+    let spread_facts = spread_sink.into_facts();
+    assert_eq!(spread_facts.len(), 1);
+    assert_eq!(spread_facts[0].relation, "jsx_spread");
+}

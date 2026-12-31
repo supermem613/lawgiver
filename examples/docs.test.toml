@@ -89,6 +89,34 @@ code = "Keep sentences short. Split long clauses.\n"
 expect = "pass"
 
 [[case]]
+name = "ignores entity syntax but flags punctuation on the same line"
+law = "docs/no-semicolon-in-prose"
+code = """
+Entity &amp; and &#59; stay clean.
+Real &amp; visible; split this clause.
+"""
+expect_lines = [2]
+
+[[case]]
+name = "ignores semicolons in link destinations but flags link labels"
+law = "docs/no-semicolon-in-prose"
+code = """
+[guide](https://example.com/a;b)
+[label; detail](https://example.com/guide)
+"""
+expect_lines = [2]
+
+[[case]]
+name = "ignores reference-link destinations and keeps labels"
+law = "docs/no-semicolon-in-prose"
+code = """
+[guide](https://example.com/a;b) and [visible; label][reference]
+
+[reference]: https://example.com/a;b
+"""
+expect_lines = [1]
+
+[[case]]
 name = "flags TODO and TBD in prose on exact lines and ignores code spans"
 law = "docs/no-placeholder-markers"
 code = """
@@ -107,5 +135,15 @@ expect_lines = [3, 5]
 [[case]]
 name = "avoids false positives on lowercase or embedded words"
 law = "docs/no-placeholder-markers"
-code = "All sections are complete. No mastodon or todos here.\n"
+code = "All sections are complete. No mastodon or todos here. Keep my_TODO_label.\n"
+expect = "pass"
+
+[[case]]
+name = "ignores placeholder text in URLs and reference destinations"
+law = "docs/no-placeholder-markers"
+code = """
+See [the guide](https://example.com/TODO) and [reference][details].
+
+[details]: https://example.com/FIXME
+"""
 expect = "pass"

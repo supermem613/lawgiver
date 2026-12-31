@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lawgiver_core::cache::{snapshot_stat_matches, FlatCache, SnapshotFileStat};
-use lawgiver_core::facts::{REL_CALL, REL_FILE, REL_TEST_CONTEXT};
+use lawgiver_core::facts::{FactValue, REL_CALL, REL_FILE, REL_LOADED_POLICY, REL_TEST_CONTEXT};
 use lawgiver_core::finding::{Finding, HookDecision, LawLayer, Severity};
 use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
 use lawgiver_datalog::ast::LawProgram;
@@ -668,6 +668,9 @@ pub fn scan(
     exclude_globs.extend(opts.excludes.iter().cloned());
     let targets: Vec<PathBuf> = opts.paths.iter().map(|p| resolve_path(cwd, p)).collect();
     let law_demands = build_law_demands(&workspace.law_set.laws);
+    let need_policy_paths = law_demands
+        .iter()
+        .any(|d| d.relations.contains(REL_LOADED_POLICY));
     let extract_opts = ExtractOptions {
         exclude_globs,
         use_cache: opts.use_cache,
@@ -691,6 +694,19 @@ pub fn scan(
 
     let mut db = extraction.db;
     workspace.inject_law_params(&mut db);
+    // Use the effective law set, not discovery or the per-file fact cache.
+    if need_policy_paths {
+        db.remove_relation(REL_LOADED_POLICY);
+        for law in &workspace.law_set.laws {
+            if law.layer == LawLayer::Repo {
+                if let Ok(path) = Path::new(&law.source_path).strip_prefix(cwd) {
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    let id = db.interner.intern(&path);
+                    db.insert_tuple(REL_LOADED_POLICY, vec![FactValue::Sym(id)]);
+                }
+            }
+        }
+    }
     let total_facts = db.total_facts();
     let relations = db.relation_names().len();
     perf.counts.files_scanned = extraction.files_scanned;

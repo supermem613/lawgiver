@@ -36,8 +36,8 @@ violation(File, Line, 1, Text) :-
 @fix "Split the sentence into two short, direct sentences."
 @lang text
 
-violation(File, Line, 1, Text) :-
-    text_line(File, Line, _, Text),
+violation(File, Line, Column, Text) :-
+    text_prose(File, Line, Column, Text),
     contains(Text, ";").
 
 @law docs/no-placeholder-markers
@@ -46,6 +46,6 @@ violation(File, Line, 1, Text) :-
 @fix "Replace the placeholder with verified facts or remove the unfinished section."
 @lang text
 
-violation(File, Line, 1, Text) :-
-    text_line(File, Line, _, Text),
+violation(File, Line, Column, Text) :-
+    text_prose(File, Line, Column, Text),
     matches(Text, "\\b(TODO|TBD|FIXME)\\b").

@@ -2,7 +2,7 @@ use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_FILE, REL_LINE_COUNT, REL_TEXT_CODE_SPAN, REL_TEXT_FENCE,
     REL_TEXT_FRONTMATTER, REL_TEXT_FRONTMATTER_ERROR, REL_TEXT_LINE, REL_TEXT_LINK,
-    REL_TEXT_PARAGRAPH, REL_TEXT_SECTION,
+    REL_TEXT_PARAGRAPH, REL_TEXT_PROSE, REL_TEXT_SECTION,
 };
 use lawgiver_core::CoreError;
 use std::borrow::Cow;
@@ -22,6 +22,7 @@ impl TextExtractor {
                 REL_FILE.into(),
                 REL_LINE_COUNT.into(),
                 REL_TEXT_LINE.into(),
+                REL_TEXT_PROSE.into(),
                 REL_TEXT_FRONTMATTER.into(),
                 REL_TEXT_FRONTMATTER_ERROR.into(),
                 REL_TEXT_LINK.into(),
@@ -46,7 +47,7 @@ impl Extractor for TextExtractor {
     }
 
     fn version(&self) -> &str {
-        "5"
+        "6"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -89,6 +90,8 @@ impl Extractor for TextExtractor {
 
         let body_start = parse_frontmatter(input.rel_path, &lines, facts);
         let wants_links = facts.wants(REL_TEXT_LINK);
+        let mut prose = facts.wants(REL_TEXT_PROSE).then(ProseMask::default);
+        let mut quoted_fence = None;
 
         let mut current_heading = String::new();
         let mut fence_state: Option<FenceState> = None;
@@ -147,6 +150,7 @@ impl Extractor for TextExtractor {
             }
 
             if let Some((marker, marker_len, lang)) = parse_opening_fence(trimmed) {
+                quoted_fence = None;
                 flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
                 fence_state = Some(FenceState {
                     start_line: line_no,
@@ -160,6 +164,7 @@ impl Extractor for TextExtractor {
             }
 
             if trimmed.is_empty() {
+                quoted_fence = None;
                 flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
                 continue;
             }
@@ -178,19 +183,23 @@ impl Extractor for TextExtractor {
                 }
             }
 
+            let hidden = prose.is_some() && in_quoted_fence(trimmed, &mut quoted_fence);
+            if let Some(prose) = prose.as_mut().filter(|_| !hidden) {
+                let mask = prose.next_line(&lines[idx..]);
+                for (column, text) in extract_text_prose_spans(raw_line, mask) {
+                    facts.push(REL_TEXT_PROSE, || {
+                        vec![
+                            RawValue::str(input.rel_path),
+                            RawValue::int(line_no),
+                            RawValue::int(column as i64),
+                            RawValue::str(text),
+                        ]
+                    });
+                }
+            }
+            emit_text_inline_facts(input.rel_path, line_no, raw_line, facts);
             if trimmed.starts_with('#') {
                 flush_paragraph(input.rel_path, &mut para_start_line, &mut para_buf, facts);
-                if facts.wants(REL_TEXT_CODE_SPAN) {
-                    for span in extract_inline_code_spans(trimmed) {
-                        facts.push(REL_TEXT_CODE_SPAN, || {
-                            vec![
-                                RawValue::str(input.rel_path),
-                                RawValue::int(line_no),
-                                RawValue::str(span),
-                            ]
-                        });
-                    }
-                }
                 let heading = strip_inline_code(trimmed.trim_start_matches('#').trim());
                 let heading = heading.trim().to_owned();
                 if !heading.is_empty() {
@@ -221,18 +230,6 @@ impl Extractor for TextExtractor {
                     RawValue::str(&current_heading),
                 ]
             });
-
-            if facts.wants(REL_TEXT_CODE_SPAN) {
-                for span in extract_inline_code_spans(raw_line) {
-                    facts.push(REL_TEXT_CODE_SPAN, || {
-                        vec![
-                            RawValue::str(input.rel_path),
-                            RawValue::int(line_no),
-                            RawValue::str(span),
-                        ]
-                    });
-                }
-            }
 
             // Strip inline code spans so technical tokens inside backticks are excluded from prose facts.
             if facts.wants(REL_TEXT_LINE) {
@@ -639,8 +636,13 @@ fn backtick_runs(line: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 
 fn mask_link_code(line: &str) -> Cow<'_, [u8]> {
     let mut masked = Cow::Borrowed(line.as_bytes());
+    for_code_span(line, false, |range| masked.to_mut()[range].fill(b' '));
+    masked
+}
+
+fn for_code_span(line: &str, honor_escapes: bool, mut visit: impl FnMut(Range<usize>)) {
     if !line.contains('`') {
-        return masked;
+        return;
     }
 
     // Skip unmatched openers without rescanning the rest of the line for each one.
@@ -649,13 +651,13 @@ fn mask_link_code(line: &str) -> Cow<'_, [u8]> {
         last.insert(run.len(), run.start);
     }
     let mut runs = backtick_runs(line);
-    while let Some(open) = runs.find(|run| run.start != last[&run.len()]) {
+    while let Some(open) = runs.find(|run| {
+        run.start != last[&run.len()] && (!honor_escapes || !is_escaped(line, run.start))
+    }) {
         if let Some(close) = runs.find(|run| run.len() == open.len()) {
-            // Link offsets index the original UTF-8 line. Mask one byte per source byte.
-            masked.to_mut()[open.start..close.end].fill(b' ');
+            visit(open.start..close.end);
         }
     }
-    masked
 }
 
 fn extract_local_links(source_rel_path: &str, line: &str) -> Vec<(String, String, String)> {
@@ -820,6 +822,353 @@ fn apply_path_segment<'a>(parts: &mut Vec<&'a str>, seg: &'a str) {
     }
 }
 
+fn emit_text_inline_facts(rel_path: &str, line_no: i64, raw_line: &str, facts: &mut FactSink<'_>) {
+    if facts.wants(REL_TEXT_CODE_SPAN) {
+        for span in extract_inline_code_spans(raw_line) {
+            facts.push(REL_TEXT_CODE_SPAN, || {
+                vec![
+                    RawValue::str(rel_path),
+                    RawValue::int(line_no),
+                    RawValue::str(span),
+                ]
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProseMask {
+    bytes: Vec<bool>,
+    offset: usize,
+}
+
+impl ProseMask {
+    fn next_line(&mut self, lines: &[&str]) -> &mut [bool] {
+        let line = lines[0];
+        if self.offset >= self.bytes.len() {
+            self.offset = 0;
+            self.bytes.clear();
+            let (depth, trimmed) = quote_content(line);
+            // Backticks can close after a soft break, but never in the next block.
+            let mut block = Cow::Borrowed(line);
+            if line.contains('`') && !trimmed.starts_with('#') && !is_structural_break(trimmed) {
+                let more = lines[1..]
+                    .iter()
+                    .take_while(|next| is_soft_break(next, depth))
+                    .count();
+                if more > 0 {
+                    block = Cow::Owned(lines[..=more].join("\n"));
+                }
+            }
+            self.bytes.resize(block.len(), false);
+            for_code_span(&block, true, |range| self.bytes[range].fill(true));
+        }
+        let start = self.offset;
+        self.offset += line.len() + 1;
+        &mut self.bytes[start..start + line.len()]
+    }
+}
+
+fn quote_content(line: &str) -> (usize, &str) {
+    let mut depth = 0;
+    let mut text = line.trim_start();
+    while let Some(rest) = text.strip_prefix('>') {
+        depth += 1;
+        text = rest.trim_start();
+    }
+    (depth, text)
+}
+
+fn in_quoted_fence(line: &str, fence: &mut Option<(usize, char, usize)>) -> bool {
+    if !line.starts_with('>') {
+        *fence = None;
+        return false;
+    }
+    let (depth, text) = quote_content(line);
+    if let Some((level, marker, length)) = *fence {
+        if depth >= level {
+            if depth == level && is_closing_fence(text, marker, length) {
+                *fence = None;
+            }
+            return true;
+        }
+        *fence = None;
+    }
+    *fence = parse_opening_fence(text).map(|(marker, len, _)| (depth, marker, len));
+    fence.is_some()
+}
+
+fn is_soft_break(line: &str, depth: usize) -> bool {
+    let (next_depth, t) = quote_content(line);
+    let digits = t.trim_start_matches(|c: char| c.is_ascii_digit());
+    let after_marker = if digits.len() < t.len() {
+        digits.strip_prefix(['.', ')'])
+    } else {
+        t.strip_prefix(['-', '+', '*'])
+    };
+    !t.is_empty()
+        && next_depth == depth
+        && !t.starts_with('#')
+        && !after_marker.is_some_and(|s| s.starts_with([' ', '\t']))
+        && !is_structural_break(t)
+        && !is_reference_definition(t)
+        && parse_opening_fence(t).is_none()
+}
+
+fn extract_text_prose_spans<'a>(line: &'a str, mask: &mut [bool]) -> Vec<(usize, &'a str)> {
+    let (_, trimmed) = quote_content(line);
+    if trimmed.is_empty() || is_reference_definition(trimmed) || is_thematic_break(trimmed) {
+        return Vec::new();
+    }
+
+    let prefix = line.len() - trimmed.len();
+    mask[..prefix].fill(true);
+    mask_markdown_structure(trimmed, &mut mask[prefix..]);
+    mask_markdown_links(line, mask);
+    mask_html_markup(line, mask);
+    mask_markdown_emphasis(line, mask);
+
+    let mut spans = Vec::new();
+    let mut start: Option<(usize, usize)> = None;
+    // Masks use byte offsets. Report columns in source characters, including hidden markup.
+    for (column, (i, ch)) in line.char_indices().enumerate() {
+        let escape = !mask[i]
+            && ch == '\\'
+            && line
+                .as_bytes()
+                .get(i + 1)
+                .is_some_and(u8::is_ascii_punctuation);
+        if escape {
+            mask[i..i + 2].fill(true);
+        } else if !mask[i] && ch == '&' {
+            if let Some(end) = find_html_entity_end(line, i) {
+                mask[i..end].fill(true);
+            }
+        }
+        if mask[i] {
+            if let Some((col, offset)) = start.take() {
+                spans.push((col, line[offset..i].trim_end()));
+            }
+            if escape {
+                // Escaped punctuation is visible, unlike its escape character.
+                spans.push((column + 2, &line[i + 1..i + 2]));
+            }
+        } else if start.is_none() && !ch.is_whitespace() {
+            start = Some((column + 1, i));
+        }
+    }
+    if let Some((col, offset)) = start {
+        spans.push((col, line[offset..].trim_end()));
+    }
+    spans
+}
+
+fn is_reference_definition(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix('[')
+        .and_then(|tail| tail.split_once("]:"))
+        .is_some_and(|(label, _)| !label.is_empty() && !label.contains(['[', ']']))
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let Some(marker @ ('-' | '*' | '_')) = trimmed.chars().next() else {
+        return false;
+    };
+    let mut count = 0;
+    for ch in trimmed.chars().filter(|ch| !ch.is_whitespace()) {
+        if ch != marker {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn is_escaped(line: &str, byte_index: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut i = byte_index;
+    while i > 0 && line.as_bytes()[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn mask_markdown_structure(line: &str, mask: &mut [bool]) {
+    let rest = if line.starts_with('#') {
+        let rest = line.trim_start_matches('#');
+        (line.len() - rest.len() <= 6).then_some(rest)
+    } else if line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        line.trim_start_matches(|c: char| c.is_ascii_digit())
+            .strip_prefix(['.', ')'])
+    } else {
+        line.strip_prefix(['-', '+', '*'])
+    };
+    if let Some(rest) = rest.filter(|s| s.is_empty() || s.starts_with([' ', '\t'])) {
+        mask[..line.len() - rest.len()].fill(true);
+    }
+}
+
+fn mask_markdown_links(line: &str, syntax_mask: &mut [bool]) {
+    let bytes = line.as_bytes();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if syntax_mask[i] || !matches!(bytes[i], b'[' | b']') || is_escaped(line, i) {
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'[' {
+            let image = i > 0 && bytes[i - 1] == b'!' && !is_escaped(line, i - 1);
+            stack.push((i, image));
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b']' {
+            let Some((open, image)) = stack.pop() else {
+                i += 1;
+                continue;
+            };
+            syntax_mask[open] = true;
+            syntax_mask[i] = true;
+            if image {
+                if open > 0 {
+                    syntax_mask[open - 1] = true;
+                }
+                syntax_mask[open..=i].fill(true);
+            }
+
+            if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                if let Some(paren_end) = find_link_paren_end(bytes, i + 2) {
+                    syntax_mask[i + 1..=paren_end].fill(true);
+                    i = paren_end + 1;
+                    continue;
+                }
+            }
+
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                let mut ref_close = i + 2;
+                while ref_close < bytes.len() {
+                    if bytes[ref_close] == b']'
+                        && !is_escaped(line, ref_close)
+                        && !syntax_mask[ref_close]
+                    {
+                        break;
+                    }
+                    ref_close += 1;
+                }
+                if ref_close < bytes.len() {
+                    syntax_mask[i + 1..=ref_close].fill(true);
+                    i = ref_close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn mask_html_markup(line: &str, mask: &mut [bool]) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && !mask[i] && !is_escaped(line, i) {
+            if let Some(end) = line[i + 1..].find('>').map(|offset| i + 1 + offset) {
+                let inner = &line[i + 1..end];
+                let is_html = inner.starts_with('/')
+                    || inner.starts_with('!')
+                    || inner
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic());
+                if is_html {
+                    mask[i..=end].fill(true);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn mask_markdown_emphasis(line: &str, mask: &mut [bool]) {
+    let bytes = line.as_bytes();
+    for marker in *b"*_~" {
+        let mut pending: Option<(usize, usize)> = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != marker || mask[i] || is_escaped(line, i) {
+                i += 1;
+                continue;
+            }
+            let mut end = i;
+            while end < bytes.len() && bytes[end] == marker {
+                end += 1;
+            }
+            if marker == b'_'
+                && i > 0
+                && end < bytes.len()
+                && bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[end].is_ascii_alphanumeric()
+            {
+                i = end;
+                continue;
+            }
+            let before = i.checked_sub(1).map_or(b' ', |pos| bytes[pos]);
+            let after = bytes.get(end).copied().unwrap_or(b' ');
+            let can_close = !before.is_ascii_whitespace()
+                && (!before.is_ascii_punctuation()
+                    || after.is_ascii_whitespace()
+                    || after.is_ascii_punctuation());
+            let can_open = !after.is_ascii_whitespace()
+                && (!after.is_ascii_punctuation()
+                    || before.is_ascii_whitespace()
+                    || before.is_ascii_punctuation());
+            if let Some((open, open_end)) = pending.filter(|_| can_close) {
+                mask[open..open_end].fill(true);
+                mask[i..end].fill(true);
+                pending = None;
+            } else if can_open {
+                pending = Some((i, end));
+            }
+            i = end;
+        }
+    }
+}
+
+fn find_html_entity_end(line: &str, start: usize) -> Option<usize> {
+    let tail = &line[start + 1..];
+    let rest = tail
+        .strip_prefix('#')
+        .unwrap_or(tail)
+        .trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    let name = &tail[..tail.len() - rest.len()];
+    if !rest.starts_with(';') || name.is_empty() {
+        return None;
+    }
+    let valid = if let Some(number) = name.strip_prefix('#') {
+        // CommonMark permits up to six hexadecimal or seven decimal digits.
+        if let Some(hex) = number.strip_prefix(['x', 'X']) {
+            (1..=6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            (1..=7).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
+        }
+    } else {
+        // Sorted semicolon-terminated keys from Python's html.entities.html5, without the terminator.
+        static ENTITIES: std::sync::LazyLock<std::collections::HashSet<&str>> =
+            std::sync::LazyLock::new(|| {
+                include_str!("html-entities.txt")
+                    .split_ascii_whitespace()
+                    .collect()
+            });
+        ENTITIES.contains(name)
+    };
+    valid.then_some(start + name.len() + 2)
+}
+
 fn strip_inline_code(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut in_tick = false;
@@ -890,6 +1239,148 @@ mod tests {
         assert!(lines
             .iter()
             .all(|(_, text)| !text.contains("code fence line")));
+    }
+
+    #[test]
+    fn visible_prose_starts_after_nested_quotes_and_block_markers() {
+        let facts = extract(
+            "guide.md",
+            "> # Title\n> - item\n>> text\n> > 1. numbered\n> [ref]: hidden;target",
+        );
+        let spans: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == REL_TEXT_PROSE)
+            .map(|f| &f.args[1..])
+            .collect();
+        let span =
+            |line, col, text: &str| [RawValue::int(line), RawValue::int(col), RawValue::str(text)];
+        assert_eq!(
+            spans,
+            [
+                span(1, 5, "Title"),
+                span(2, 5, "item"),
+                span(3, 4, "text"),
+                span(4, 8, "numbered"),
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_prose_resumes_after_quoted_fences() {
+        let facts = extract(
+            "guide.md",
+            "> ~~~\n> TODO;\n> ~~~\n> Visible;\n> ```text\n> FIXME;\nOutside.",
+        );
+        let spans: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == REL_TEXT_PROSE)
+            .map(|f| &f.args[1..])
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                [
+                    RawValue::int(4),
+                    RawValue::int(3),
+                    RawValue::str("Visible;")
+                ],
+                [
+                    RawValue::int(7),
+                    RawValue::int(1),
+                    RawValue::str("Outside.")
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_prose_matches_backticks_within_a_block() {
+        let facts = extract(
+            "guide.md",
+            "Start ``TODO;\r\n`middle`\r\nend`` visible;\r\n\r\nUnmatched `TODO;\n\nKeep `this` too.\n> Start `TODO;\n> end` visible;",
+        );
+        let spans: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == REL_TEXT_PROSE)
+            .map(|f| &f.args[1..])
+            .collect();
+        let span =
+            |line, col, text: &str| [RawValue::int(line), RawValue::int(col), RawValue::str(text)];
+        assert_eq!(
+            spans,
+            [
+                span(1, 1, "Start"),
+                span(3, 7, "visible;"),
+                span(5, 1, "Unmatched `TODO;"),
+                span(7, 1, "Keep"),
+                span(7, 13, "too."),
+                span(8, 3, "Start"),
+                span(9, 8, "visible;"),
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_prose_keeps_unknown_entities_and_approximation_marks() {
+        let cases = [
+            (
+                "&CounterClockwiseContourIntegral; &notAnEntity;",
+                "&notAnEntity;",
+            ),
+            ("&#x3b; &#00000059;", "&#00000059;"),
+            ("~55 ms or ~60 ms", "~55 ms or ~60 ms"),
+            ("~55/~60", "~55/~60"),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|(src, _)| {
+                extract("page.md", src)
+                    .into_iter()
+                    .filter(|f| f.relation == REL_TEXT_PROSE)
+                    .map(|f| f.args[3].clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            cases.map(|(_, expected)| vec![RawValue::str(expected)])
+        );
+    }
+
+    #[test]
+    fn extracts_visible_source_prose_spans_at_original_columns() {
+        let src = "Entity &amp; and &#59; stay; clean.\n[label; detail](https://example.com/a;b)\n[outer [inner] label](https://example.com/a;b)\nInline `code; TODO` and plain; TODO.\n[ref]: https://example.com/FIXME\nEscaped \\; punctuation.\n```\nlet x = 1;\n```\n";
+        let facts = extract("docs/guide.md", src);
+        let spans: Vec<(i64, i64, &str)> = facts
+            .iter()
+            .filter(|f| f.relation == REL_TEXT_PROSE)
+            .filter_map(|f| match (f.args.get(1), f.args.get(2), f.args.get(3)) {
+                (
+                    Some(RawValue::Int(line)),
+                    Some(RawValue::Int(column)),
+                    Some(RawValue::Str(text)),
+                ) => Some((*line, *column, text.as_str())),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            spans,
+            vec![
+                (1, 1, "Entity"),
+                (1, 14, "and"),
+                (1, 24, "stay; clean."),
+                (2, 2, "label; detail"),
+                (3, 2, "outer"),
+                (3, 9, "inner"),
+                (3, 16, "label"),
+                (4, 1, "Inline"),
+                (4, 21, "and plain; TODO."),
+                (6, 1, "Escaped"),
+                (6, 10, ";"),
+                (6, 12, "punctuation."),
+            ]
+        );
     }
 
     #[test]

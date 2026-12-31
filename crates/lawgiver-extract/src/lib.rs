@@ -49,9 +49,9 @@ use lawgiver_core::facts::{
     RawValue, RelationDomain, RelationKind, RelationScope, DOMAIN_CATALOG, ENGINE_PRODUCER_ID,
     ENGINE_RELATIONS, RELATION_CATALOG, REL_CALL, REL_CALL_EDGE, REL_DATA_VALUE,
     REL_DIR_ENTRY_COUNT, REL_FILE, REL_GIT_BASE_DATA_VALUE, REL_GIT_CHANGED_FILE,
-    REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_RESOLUTION, REL_IMPORT_RESOLVED,
-    REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC, REL_SOURCE_COVERAGE, REL_SOURCE_REFERENCE,
-    REL_TEST_CONTEXT, SOURCE_RELATIONS,
+    REL_GIT_CHANGED_LINE, REL_IMPORT, REL_IMPORT_CYCLE, REL_IMPORT_CYCLE_REPRESENTATIVE,
+    REL_IMPORT_RESOLUTION, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
+    REL_SOURCE_COVERAGE, REL_SOURCE_REFERENCE, REL_TEST_CONTEXT, SOURCE_RELATIONS,
 };
 use lawgiver_core::graph::{compute_dir_entry_counts, compute_import_graph, PathAliasRule};
 use lawgiver_core::intern::StringInterner;
@@ -402,6 +402,7 @@ impl<'a> ExtractionPlan<'a> {
         self.needs(REL_IMPORT_RESOLVED)
             || self.needs(REL_IMPORT_RESOLUTION)
             || self.needs(REL_IMPORT_CYCLE)
+            || self.needs(REL_IMPORT_CYCLE_REPRESENTATIVE)
             || self.needs(REL_SCC)
     }
 
@@ -430,7 +431,10 @@ impl<'a> ExtractionPlan<'a> {
                 }
                 continue;
             }
-            if matches!(rel, REL_IMPORT_CYCLE | REL_SCC) {
+            if matches!(
+                rel,
+                REL_IMPORT_CYCLE | REL_IMPORT_CYCLE_REPRESENTATIVE | REL_SCC
+            ) {
                 // Neither the result path nor its language constrains intermediate vertices.
                 if produces(REL_IMPORT) {
                     file.relations.push(REL_IMPORT);
@@ -1776,6 +1780,7 @@ impl ExtractorRegistry {
             db.remove_relation(REL_IMPORT_RESOLVED);
             db.remove_relation(REL_IMPORT_RESOLUTION);
             db.remove_relation(REL_IMPORT_CYCLE);
+            db.remove_relation(REL_IMPORT_CYCLE_REPRESENTATIVE);
             db.remove_relation(REL_SCC);
             let (aliases, visited_tsconfigs) = load_tsconfig_aliases_from_disk(repo_root);
             extra_manifest = visited_tsconfigs
@@ -2551,6 +2556,7 @@ fn is_workspace_derived_relation(name: &str) -> bool {
             | REL_IMPORT_RESOLVED
             | REL_IMPORT_RESOLUTION
             | REL_IMPORT_CYCLE
+            | REL_IMPORT_CYCLE_REPRESENTATIVE
             | REL_SCC
             | REL_SOURCE_REFERENCE
             | REL_SOURCE_COVERAGE

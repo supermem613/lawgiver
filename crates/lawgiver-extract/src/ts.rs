@@ -3,8 +3,9 @@ use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_AWAIT_IN_LOOP, REL_CALL, REL_CALL_ARG, REL_CALL_EDGE,
     REL_CALL_SITE, REL_COMMENT, REL_DEF, REL_EXPORT, REL_FILE, REL_FN_META,
     REL_GLOBAL_OBJECT_MEMBER, REL_IGNORED_TEST, REL_IMPORT, REL_IMPORTED_CALL, REL_IMPORT_SITE,
-    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_JSX_ATTR, REL_LINE_COUNT, REL_LOOP_CALL, REL_LOOP_STMT,
-    REL_METHOD_CALL, REL_PROCESS_SPAWN, REL_STRING_LIT, REL_SUPPRESSION,
+    REL_IMPORT_SYMBOL, REL_IMPORT_TYPE, REL_JSX_ATTR, REL_JSX_SPREAD, REL_LINE_COUNT,
+    REL_LITERAL_CONTEXT, REL_LOOP_CALL, REL_LOOP_STMT, REL_METHOD_CALL, REL_PROCESS_SPAWN,
+    REL_STRING_LIT, REL_SUPPRESSION,
 };
 use lawgiver_core::CoreError;
 
@@ -17,10 +18,11 @@ use oxc_ast::ast::{
     ForInStatement, ForOfStatement, ForStatement, ForStatementLeft, FormalParameters, Function,
     FunctionBody, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression,
     ImportOrExportKind, JSXAttributeItem, JSXAttributeValue, JSXElementName, JSXOpeningElement,
-    MemberExpression, MethodDefinition, NewExpression, PropertyDefinition, SimpleAssignmentTarget,
-    Statement, StringLiteral, TSEnumMemberName, TSImportEqualsDeclaration, TSImportType,
-    TSInterfaceDeclaration, TSLiteral, TSModuleReference, TSType, TSTypeAliasDeclaration,
-    TSTypeParameter, UnaryOperator, VariableDeclarator, WhileStatement,
+    MemberExpression, MethodDefinition, NewExpression, ObjectProperty, PropertyDefinition,
+    PropertyKind, SimpleAssignmentTarget, Statement, StringLiteral, TSEnumMemberName,
+    TSImportEqualsDeclaration, TSImportType, TSInterfaceDeclaration, TSLiteral, TSModuleReference,
+    TSType, TSTypeAliasDeclaration, TSTypeParameter, TemplateLiteral, UnaryOperator,
+    VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -74,6 +76,8 @@ impl TsExtractor {
                 REL_SUPPRESSION.into(),
                 REL_IGNORED_TEST.into(),
                 REL_JSX_ATTR.into(),
+                REL_LITERAL_CONTEXT.into(),
+                REL_JSX_SPREAD.into(),
                 REL_GLOBAL_OBJECT_MEMBER.into(),
                 REL_CALL_ARG.into(),
                 REL_PROCESS_SPAWN.into(),
@@ -95,7 +99,7 @@ impl Extractor for TsExtractor {
     }
 
     fn version(&self) -> &str {
-        "23"
+        "24"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -180,6 +184,8 @@ impl Extractor for TsExtractor {
             .into_iter()
             .any(|relation| facts.wants(relation));
         let needs_members = facts.wants(REL_GLOBAL_OBJECT_MEMBER) || facts.wants(REL_IGNORED_TEST);
+        let needs_literal_context = facts.wants(REL_LITERAL_CONTEXT);
+        let needs_jsx_spread = facts.wants(REL_JSX_SPREAD);
         let mut visitor = TsVisitor {
             rel_path: input.rel_path,
             source: input.source,
@@ -201,6 +207,9 @@ impl Extractor for TsExtractor {
             type_only_imports: BTreeSet::new(),
             needs_calls,
             needs_members,
+            needs_literal_context,
+            needs_jsx_spread,
+            literal_context_owner: BTreeMap::new(),
         };
         visitor.visit_program(&parsed.program);
         if let Some(imports) = visitor.imports.take() {
@@ -240,6 +249,9 @@ struct TsVisitor<'a, 'n> {
     // Building callee and receiver names allocates for every call and member expression.
     needs_calls: bool,
     needs_members: bool,
+    needs_literal_context: bool,
+    needs_jsx_spread: bool,
+    literal_context_owner: BTreeMap<u32, (&'static str, String)>,
 }
 
 impl<'a, 'n> TsVisitor<'a, 'n> {
@@ -258,6 +270,65 @@ impl<'a, 'n> TsVisitor<'a, 'n> {
         let (s_line, _) = self.offset_line_col(start);
         let (e_line, _) = self.offset_line_col(end);
         (e_line - s_line + 1).max(1)
+    }
+
+    fn map_direct_literal_expression(
+        &mut self,
+        expr: &Expression<'_>,
+        owner: &'static str,
+        name: &str,
+    ) {
+        let expr = expr.without_parentheses();
+        if matches!(
+            expr,
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_)
+        ) {
+            self.literal_context_owner
+                .insert(expr.span().start, (owner, name.to_owned()));
+        }
+    }
+
+    fn take_literal_owner(&mut self, start: u32) -> (&'static str, String) {
+        self.literal_context_owner
+            .remove(&start)
+            .unwrap_or_else(|| ("other", String::new()))
+    }
+
+    fn push_literal_context_at(
+        &mut self,
+        start: u32,
+        kind: &str,
+        owner: &str,
+        name: &str,
+        value: &str,
+    ) {
+        let (line, col) = self.offset_line_col(start);
+        self.facts.push(REL_LITERAL_CONTEXT, || {
+            vec![
+                RawValue::str(self.rel_path),
+                RawValue::int(line),
+                RawValue::int(col),
+                RawValue::str(kind),
+                RawValue::str(owner),
+                RawValue::str(name),
+                RawValue::str(value),
+            ]
+        });
+    }
+
+    fn literal_call_name(&self, callee: &Expression<'_>) -> String {
+        match callee.without_parentheses() {
+            Expression::Identifier(id) => id.name.as_str().to_owned(),
+            callee => {
+                let Some((object, method)) = named_member(callee) else {
+                    return String::new();
+                };
+                let mut full = expr_chain(object);
+                full.push('.');
+                full.push_str(method);
+                full
+            }
+        }
     }
 
     fn push_def(&mut self, (line, col): crate::source::Pos, name: &str) {
@@ -980,6 +1051,9 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         let prev_export = self.in_export;
         if let BindingPatternKind::BindingIdentifier(id) = &node.id.kind {
             if let Some(init) = &node.init {
+                if self.needs_literal_context {
+                    self.map_direct_literal_expression(init, "variable", id.name.as_str());
+                }
                 match init {
                     Expression::ArrowFunctionExpression(arrow) => {
                         let (line, col) = self.offset_line_col(id.span.start);
@@ -1121,6 +1195,14 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_call_expression(&mut self, node: &CallExpression<'b>) {
         let (line, col) = self.offset_line_col(node.span.start);
+        if self.needs_literal_context {
+            let call_name = self.literal_call_name(&node.callee);
+            for argument in &node.arguments {
+                if let Some(expression) = argument.as_expression() {
+                    self.map_direct_literal_expression(expression, "call", &call_name);
+                }
+            }
+        }
         if let Some(imports) = &mut self.imports {
             imports.call(node, (line, col));
         }
@@ -1248,6 +1330,16 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
 
     fn visit_property_definition(&mut self, node: &PropertyDefinition<'b>) {
         let previous = self.bound_site;
+        if self.needs_literal_context {
+            if let Some(value) = &node.value {
+                let name = node.key.static_name();
+                self.map_direct_literal_expression(
+                    value,
+                    "property",
+                    name.as_deref().unwrap_or_default(),
+                );
+            }
+        }
         match &node.value {
             Some(Expression::ArrowFunctionExpression(arrow)) => {
                 self.member_function(&node.key, arrow.span, &arrow.params, arrow.r#async);
@@ -1268,49 +1360,138 @@ impl<'a, 'b: 'a, 'n> Visit<'b> for TsVisitor<'a, 'n> {
         walk::walk_member_expression(self, node);
     }
 
+    fn visit_object_property(&mut self, node: &ObjectProperty<'b>) {
+        if self.needs_literal_context && node.kind == PropertyKind::Init {
+            let name = node.key.static_name();
+            self.map_direct_literal_expression(
+                &node.value,
+                "property",
+                name.as_deref().unwrap_or_default(),
+            );
+        }
+        walk::walk_object_property(self, node);
+    }
+
     fn visit_jsx_opening_element(&mut self, node: &JSXOpeningElement<'b>) {
-        if !self.facts.wants(REL_JSX_ATTR) {
+        if !self.facts.wants(REL_JSX_ATTR) && !self.needs_literal_context && !self.needs_jsx_spread
+        {
             return walk::walk_jsx_opening_element(self, node);
         }
         let tag = jsx_tag_name(&node.name);
         for attr in &node.attributes {
-            if let JSXAttributeItem::Attribute(a) = attr {
-                let attr_name = match &a.name {
-                    oxc_ast::ast::JSXAttributeName::Identifier(id) => id.name.as_str().to_owned(),
-                    oxc_ast::ast::JSXAttributeName::NamespacedName(ns) => {
-                        format!("{}:{}", ns.namespace.name, ns.property.name)
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    let attr_name = match &a.name {
+                        oxc_ast::ast::JSXAttributeName::Identifier(id) => {
+                            id.name.as_str().to_owned()
+                        }
+                        oxc_ast::ast::JSXAttributeName::NamespacedName(ns) => {
+                            format!("{}:{}", ns.namespace.name, ns.property.name)
+                        }
+                    };
+                    if self.needs_literal_context {
+                        match &a.value {
+                            Some(JSXAttributeValue::StringLiteral(s)) => {
+                                self.literal_context_owner
+                                    .insert(s.span.start, ("jsx_attr", attr_name.clone()));
+                            }
+                            Some(JSXAttributeValue::ExpressionContainer(container)) => {
+                                if let Some(expression) = container.expression.as_expression() {
+                                    self.map_direct_literal_expression(
+                                        expression, "jsx_attr", &attr_name,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                };
-                let value = match &a.value {
-                    Some(JSXAttributeValue::StringLiteral(s)) => s.value.as_str(),
-                    Some(JSXAttributeValue::ExpressionContainer(container)) => container
-                        .expression
-                        .as_expression()
-                        .and_then(static_string_expr)
-                        .unwrap_or("<expr>"),
-                    _ => "",
-                };
-                let (line, col) = self.offset_line_col(a.span.start);
-                self.facts.push(REL_JSX_ATTR, || {
-                    vec![
-                        RawValue::str(self.rel_path),
-                        RawValue::int(line),
-                        RawValue::int(col),
-                        RawValue::str(&tag),
-                        RawValue::str(&attr_name),
-                        RawValue::str(value),
-                    ]
-                });
+                    if self.facts.wants(REL_JSX_ATTR) {
+                        let value = match &a.value {
+                            Some(JSXAttributeValue::StringLiteral(s)) => s.value.as_str(),
+                            Some(JSXAttributeValue::ExpressionContainer(container)) => container
+                                .expression
+                                .as_expression()
+                                .and_then(static_string_expr)
+                                .unwrap_or("<expr>"),
+                            _ => "",
+                        };
+                        let (line, col) = self.offset_line_col(a.span.start);
+                        self.facts.push(REL_JSX_ATTR, || {
+                            vec![
+                                RawValue::str(self.rel_path),
+                                RawValue::int(line),
+                                RawValue::int(col),
+                                RawValue::str(&tag),
+                                RawValue::str(&attr_name),
+                                RawValue::str(value),
+                            ]
+                        });
+                    }
+                }
+                JSXAttributeItem::SpreadAttribute(spread) => {
+                    if self.needs_jsx_spread {
+                        let (line, col) = self.offset_line_col(spread.span.start);
+                        let component = node.name.span().source_text(self.source);
+                        self.facts.push(REL_JSX_SPREAD, || {
+                            vec![
+                                RawValue::str(self.rel_path),
+                                RawValue::int(line),
+                                RawValue::int(col),
+                                RawValue::str(component),
+                            ]
+                        });
+                    }
+                }
             }
         }
         walk::walk_jsx_opening_element(self, node);
     }
 
+    fn visit_template_literal(&mut self, node: &TemplateLiteral<'b>) {
+        if self.needs_literal_context {
+            let (owner, name) = self.take_literal_owner(node.span.start);
+            for quasi in &node.quasis {
+                let value = quasi.value.cooked.unwrap_or(quasi.value.raw);
+                if node.expressions.is_empty() {
+                    self.push_literal_context_at(
+                        node.span.start,
+                        "template",
+                        owner,
+                        &name,
+                        value.as_str(),
+                    );
+                } else if !value.is_empty() {
+                    self.push_literal_context_at(
+                        quasi.span.start,
+                        "fragment",
+                        owner,
+                        &name,
+                        value.as_str(),
+                    );
+                }
+            }
+        }
+        walk::walk_template_literal(self, node);
+    }
+
     fn visit_string_literal(&mut self, node: &StringLiteral<'b>) {
-        if !self.contexts.wants(Sites::STRINGS) && !self.facts.wants(REL_STRING_LIT) {
+        if !self.contexts.wants(Sites::STRINGS)
+            && !self.facts.wants(REL_STRING_LIT)
+            && !self.needs_literal_context
+        {
             return;
         }
         let (line, col) = self.offset_line_col(node.span.start);
+        if self.needs_literal_context {
+            let (owner, name) = self.take_literal_owner(node.span.start);
+            self.push_literal_context_at(
+                node.span.start,
+                "string",
+                owner,
+                &name,
+                node.value.as_str(),
+            );
+        }
         self.contexts
             .push(self.facts, Sites::STRINGS, (line, col), self.in_test);
         self.facts.push(REL_STRING_LIT, || {

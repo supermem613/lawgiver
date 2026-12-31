@@ -3,6 +3,79 @@ use crate::parser::parse_laws;
 use lawgiver_core::facts::{RawFact, RawValue};
 
 #[test]
+fn cycle_queries_only_materialize_observable_return_paths() {
+    let law = |consumer: &str| {
+        parse_laws(&format!(
+            r#"@law graph/return
+@severity error
+@message "return path"
+edge(A,B) :- arc(A,B).
+path(A,B) :- edge(A,B).
+path(A,B) :- path(A,M), edge(M,B).
+violation("graph", A, B, "edge") :- {consumer}."#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let cycles = law("edge(A,B), path(B,A)");
+    let closure = law("path(A,B)");
+    // Enumerate all directed three-node graphs, including loops. The oracle
+    // computes reachability independently of the evaluator and the SCC pass.
+    for mask in 0..512 {
+        let mut db = FactDatabase::new();
+        let mut reachable = [[false; 3]; 3];
+        let mut edges = Vec::new();
+        for (i, row) in reachable.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                if mask & (1 << (3 * i + j)) != 0 {
+                    *cell = true;
+                    edges.push((i, j));
+                    db.insert_tuple(
+                        "arc",
+                        vec![FactValue::Int(i as i64 + 1), FactValue::Int(j as i64 + 1)],
+                    );
+                }
+            }
+        }
+        for k in 0..3 {
+            for i in 0..3 {
+                for j in 0..3 {
+                    reachable[i][j] |= reachable[i][k] && reachable[k][j];
+                }
+            }
+        }
+        let mut cache = EvalCache::new();
+        let mut run = |law| {
+            evaluate_law_with_cache(law, &db, &mut cache)
+                .unwrap()
+                .into_iter()
+                .map(|v| (v.line as usize - 1, v.column as usize - 1))
+                .collect::<Vec<_>>()
+        };
+        edges.retain(|&(i, j)| reachable[j][i]);
+        assert_eq!(run(&cycles), edges, "cycle mask {mask}");
+        let all = (0..3)
+            .flat_map(|i| (0..3).map(move |j| (i, j)))
+            .filter(|&(i, j)| reachable[i][j])
+            .collect::<Vec<_>>();
+        assert_eq!(run(&closure), all, "closure mask {mask}");
+    }
+    let mut db = FactDatabase::new();
+    for i in 1..8192 {
+        db.insert_tuple("arc", vec![FactValue::Int(i), FactValue::Int(i + 1)]);
+    }
+    let mut cache = EvalCache::new();
+    let result = evaluate_law_with_cache(&cycles, &db, &mut cache).unwrap();
+    let intermediates: usize = cache
+        .clause_rows
+        .iter()
+        .filter(|(name, _)| name == "path")
+        .map(|(_, n)| n)
+        .sum();
+    assert_eq!((result.len(), intermediates), (0, 0));
+}
+
+#[test]
 fn ordered_evidence_keeps_one_witness_unless_the_head_needs_each_match() {
     use FactValue::Int;
     let mut db = FactDatabase::new();

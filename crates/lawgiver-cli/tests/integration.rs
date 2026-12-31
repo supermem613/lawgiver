@@ -42,6 +42,107 @@ fn directory_alias(alias: &Path, target: &Path) {
 }
 
 #[test]
+fn loaded_policy_tracks_effective_repo_packs_not_registry_or_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let laws = root.join(".lawgiver/laws");
+    fs::create_dir_all(&laws).unwrap();
+    fs::write(
+        root.join("registry.json"),
+        r#"{"guards":[".lawgiver/laws/missing.dl","unused.dl"]}"#,
+    )
+    .unwrap();
+    let pack = "@law demo/pack\n@severity warning\n@message \"pack\"\nviolation(F,1,1,F) :- file(F,\"rust\").\n";
+    fs::write(root.join("unused.dl"), pack).unwrap();
+    fs::write(laws.join("active.dl"), pack).unwrap();
+    fs::write(
+        laws.join("registry.dl"),
+        r#"@law demo/registry
+@severity warning
+@message "Loaded pack"
+@lang json
+violation(F, 1, 1, P) :- file(F, "json"), loaded_policy(P).
+"#,
+    )
+    .unwrap();
+    let scan = |extra: &[&str]| {
+        let mut args = vec!["-C", root.to_str().unwrap(), "enforce", "-U"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run_cli(&args);
+        assert_eq!(code, 0, "{out} {err}");
+        let doc = parse_json(&out);
+        let mut paths = doc["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["symbol"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths
+    };
+    assert_eq!(
+        scan(&[]),
+        [".lawgiver/laws/active.dl", ".lawgiver/laws/registry.dl"]
+    );
+    assert_eq!(
+        scan(&["-l", "demo/registry"]),
+        [".lawgiver/laws/registry.dl"]
+    );
+    fs::write(
+        root.join(".lawgiver/lawgiver.toml"),
+        "[laws.\"demo/pack\"]\nenabled = false\n",
+    )
+    .unwrap();
+    assert_eq!(scan(&[]), [".lawgiver/laws/registry.dl"]);
+
+    let (command, script) = make_external_extractor_cmd(root);
+    let output = r#"[{"relation":"loaded_policy","args":["unused.dl"]}]"#;
+    #[cfg(windows)]
+    fs::write(script, format!("@echo off\r\necho {output}\r\n")).unwrap();
+    #[cfg(unix)]
+    fs::write(script, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+    fs::write(root.join("input.py"), "").unwrap();
+    fs::write(
+        root.join(".lawgiver/lawgiver.toml"),
+        format!(
+        "[extractors.custom]\nlanguage = \"python\"\nextensions = [\"py\"]\ncommand = {command}\n"
+    ),
+    )
+    .unwrap();
+    fs::write(
+        laws.join("registry.dl"),
+        r#"@law demo/registry
+@severity warning
+@message "Loaded pack"
+violation(F, 1, 1, P) :- file(F, "python"), loaded_policy(P).
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        scan(&["-X", "-N"]),
+        [".lawgiver/laws/active.dl", ".lawgiver/laws/registry.dl"]
+    );
+    fs::write(laws.join("registry.test.toml"),
+        "law = \"demo/registry\"\n[[case]]\nfile = \"input.py\"\ncode = \"pass\"\nexpect = \"pass\"\n").unwrap();
+    let (code, out, _) = run_cli(&[
+        "-C",
+        root.to_str().unwrap(),
+        "test",
+        "-U",
+        "-X",
+        ".lawgiver/laws/registry.test.toml",
+    ]);
+    assert_eq!(
+        (
+            code,
+            parse_json(&out)["data"]["summary"]["casesPassed"].as_u64()
+        ),
+        (0, Some(1)),
+        "{out}"
+    );
+}
+
+#[test]
 fn matrix_v5_rejects_long_and_multi_char_flags_and_routes_help_to_stderr() {
     let (code, out, _) = run_cli(&["enforce", "--pack", "app"]);
     assert_eq!(code, 2);

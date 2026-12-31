@@ -29,6 +29,8 @@ pub const REL_TEST_FN: &str = "test_fn";
 pub const REL_SUPPRESSION: &str = "suppression";
 pub const REL_IGNORED_TEST: &str = "ignored_test";
 pub const REL_TEXT_LINE: &str = "text_line";
+pub const REL_TEXT_PROSE: &str = "text_prose";
+pub const REL_LOADED_POLICY: &str = "loaded_policy";
 pub const REL_TEXT_FRONTMATTER: &str = "text_frontmatter";
 pub const REL_TEXT_FRONTMATTER_ERROR: &str = "text_frontmatter_error";
 pub const REL_TEXT_LINK: &str = "text_link";
@@ -70,6 +72,7 @@ pub const REL_GIT_BASE_DATA_VALUE: &str = "git_base_data_value";
 pub const REL_IMPORT_RESOLVED: &str = "import_resolved";
 pub const REL_IMPORT_RESOLUTION: &str = "import_resolution";
 pub const REL_IMPORT_CYCLE: &str = "import_cycle";
+pub const REL_IMPORT_CYCLE_REPRESENTATIVE: &str = "import_cycle_representative";
 pub const REL_SCC: &str = "scc";
 pub const REL_DIR_ENTRY_COUNT: &str = "dir_entry_count";
 
@@ -92,6 +95,8 @@ pub const REL_PATH_REF: &str = "path_ref";
 pub const REL_CFG_REQUIREMENT: &str = "cfg_requirement";
 pub const REL_IMPORTED_CALL: &str = "imported_call";
 pub const REL_JSX_ATTR: &str = "jsx_attr";
+pub const REL_JSX_SPREAD: &str = "jsx_spread";
+pub const REL_LITERAL_CONTEXT: &str = "literal_context";
 pub const REL_GLOBAL_OBJECT_MEMBER: &str = "global_object_member";
 pub const REL_PROCESS_SPAWN: &str = "process_spawn";
 pub const REL_SOURCE_REFERENCE: &str = "source_reference";
@@ -117,10 +122,12 @@ pub const ENGINE_RELATIONS: &[&str] = &[
     REL_SOURCE_REFERENCE,
     REL_SOURCE_COVERAGE,
     REL_REPO_FILE,
+    REL_LOADED_POLICY,
     REL_LAW_PARAM,
     REL_IMPORT_RESOLVED,
     REL_IMPORT_RESOLUTION,
     REL_IMPORT_CYCLE,
+    REL_IMPORT_CYCLE_REPRESENTATIVE,
     REL_SCC,
     REL_DIR_ENTRY_COUNT,
     REL_GIT_CHANGED_FILE,
@@ -295,6 +302,15 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         description: "Normalized `/` relative path for every live non-ignored file in the workspace",
     },
     RelationSpec {
+        name: REL_LOADED_POLICY,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[col("RelPath", ColumnType::Str)],
+        description: "Repository policy file contributing at least one active law to this scan",
+    },
+    RelationSpec {
         name: REL_LAW_PARAM,
         domain: RelationDomain::Workspace,
         scope: RelationScope::Global,
@@ -356,6 +372,15 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         language: None,
         columns: &[col("FileA", ColumnType::Str), col("FileB", ColumnType::Str)],
         description: "Computed by Tarjan SCC when two files participate in a dependency cycle",
+    },
+    RelationSpec {
+        name: REL_IMPORT_CYCLE_REPRESENTATIVE,
+        domain: RelationDomain::Workspace,
+        scope: RelationScope::Global,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[col("FileA", ColumnType::Str), col("FileB", ColumnType::Str)],
+        description: "Lexicographically first direct import_cycle edge per cyclic component",
     },
     RelationSpec {
         name: REL_SCC,
@@ -690,6 +715,20 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         description: "Skipped or ignored test (`#[ignore]`, `it.skip`, `test.skip`)",
     },
     // Text domain relations
+    RelationSpec {
+        name: REL_TEXT_PROSE,
+        domain: RelationDomain::Text,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Text", ColumnType::Str),
+        ],
+        description: "Visible prose span at its original source position",
+    },
     RelationSpec {
         name: REL_TEXT_LINE,
         domain: RelationDomain::Text,
@@ -1442,6 +1481,37 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("InTest", ColumnType::Bool),
         ],
         description: "Call on a named value import, with its original and local names. Member is empty for a direct call.",
+    },
+    RelationSpec {
+        name: REL_LITERAL_CONTEXT,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("ts"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Kind", ColumnType::Str),
+            col("Owner", ColumnType::Str),
+            col("Name", ColumnType::Str),
+            col("Value", ColumnType::Str),
+        ],
+        description: "String, static template or literal fragment with its syntactic owner",
+    },
+    RelationSpec {
+        name: REL_JSX_SPREAD,
+        domain: RelationDomain::Code,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("ts"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Component", ColumnType::Str),
+        ],
+        description: "JSX spread attribute site without assumptions about supplied properties",
     },
     RelationSpec {
         name: REL_JSX_ATTR,

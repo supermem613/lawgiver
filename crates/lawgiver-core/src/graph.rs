@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::facts::{
     FactDatabase, FactValue, REL_DIR_ENTRY_COUNT, REL_FILE, REL_IMPORT, REL_IMPORT_CYCLE,
-    REL_IMPORT_RESOLUTION, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE, REL_REPO_FILE, REL_SCC,
+    REL_IMPORT_CYCLE_REPRESENTATIVE, REL_IMPORT_RESOLUTION, REL_IMPORT_RESOLVED, REL_IMPORT_TYPE,
+    REL_REPO_FILE, REL_SCC,
 };
 
 /// A workspace path-alias rule (for example from `tsconfig.json` `compilerOptions.paths`).
@@ -23,7 +24,7 @@ pub fn compute_import_sccs(db: &mut FactDatabase) {
 
 /// Like [`compute_import_sccs`], additionally resolving path-alias rules (such as `@/*` -> `./src/*`).
 pub fn compute_import_sccs_with_aliases(db: &mut FactDatabase, aliases: &[PathAliasRule]) {
-    compute_import_graph(db, aliases, |_| true);
+    compute_import_graph(db, aliases, |rel| rel != REL_IMPORT_CYCLE_REPRESENTATIVE);
 }
 
 /// Resolve edges for requested graph relations. Resolution alone does not require Tarjan.
@@ -35,8 +36,10 @@ pub fn compute_import_graph(
     let resolved = needs(REL_IMPORT_RESOLVED);
     let resolution = needs(REL_IMPORT_RESOLUTION);
     let cycles = needs(REL_IMPORT_CYCLE);
+    let representatives = needs(REL_IMPORT_CYCLE_REPRESENTATIVE);
     let components = needs(REL_SCC);
-    if !resolved && !resolution && !cycles && !components {
+    let need_scc = cycles || representatives || components;
+    if !resolved && !resolution && !need_scc {
         return;
     }
     let mut known_files: BTreeSet<String> = BTreeSet::new();
@@ -102,7 +105,7 @@ pub fn compute_import_graph(
         }
         db.insert_tuples_bulk(REL_IMPORT_RESOLUTION, rows);
     }
-    if !cycles && !components {
+    if !need_scc {
         if !resolved {
             return;
         }
@@ -130,7 +133,6 @@ pub fn compute_import_graph(
         .unwrap_or_default();
 
     let mut adj: BTreeMap<FactValue, BTreeSet<FactValue>> = BTreeMap::new();
-    let mut nodes: BTreeSet<FactValue> = BTreeSet::new();
     let mut resolved_facts: Vec<Vec<FactValue>> = Vec::new();
 
     for (from, to, path) in raw_edges {
@@ -160,50 +162,38 @@ pub fn compute_import_graph(
             _ => false,
         };
         if !is_type_only && !is_rust_parent_child {
-            nodes.insert(from);
-            nodes.insert(target);
             adj.entry(from).or_default().insert(target);
-        }
-    }
-
-    let mut state = TarjanState {
-        index: 0,
-        indices: BTreeMap::new(),
-        lowlink: BTreeMap::new(),
-        stack: Vec::new(),
-        on_stack: BTreeSet::new(),
-        sccs: Vec::new(),
-    };
-
-    for node in &nodes {
-        if !state.indices.contains_key(node) {
-            strongconnect(*node, &adj, &mut state);
         }
     }
 
     let mut scc_facts = Vec::new();
     let mut cycle_facts = Vec::new();
+    let mut representative_facts = Vec::new();
 
-    for (comp_id, mut component) in state.sccs.into_iter().enumerate() {
+    for (comp_id, mut component) in strongly_connected_components(&adj).into_iter().enumerate() {
         if components {
             for &node in &component {
                 scc_facts.push(vec![node, FactValue::Int(comp_id as i64)]);
             }
         }
-        if !cycles {
+        if !cycles && !representatives {
             continue;
         }
-        // Every edge within the component has a return path, including a self-import.
-        component.sort_unstable();
-        for &from in &component {
-            let Some(targets) = adj.get(&from) else {
-                continue;
-            };
-            for &to in targets {
-                if component.binary_search(&to).is_ok() {
-                    cycle_facts.push(vec![from, to]);
+        let mut minimum = None;
+        for (from, to) in component_edges(&adj, &mut component) {
+            if cycles {
+                cycle_facts.push(vec![from, to]);
+            }
+            if representatives {
+                // Intern IDs depend on file traversal order. Compare actual paths.
+                if let (Some(a), Some(b)) = (from.as_str(&db.interner), to.as_str(&db.interner)) {
+                    let candidate = (a, b, from, to);
+                    minimum = Some(minimum.map_or(candidate, |prev| candidate.min(prev)));
                 }
             }
+        }
+        if let Some((_, _, from, to)) = minimum {
+            representative_facts.push(vec![from, to]);
         }
     }
 
@@ -215,6 +205,9 @@ pub fn compute_import_graph(
     }
     if cycles {
         db.insert_tuples_bulk(REL_IMPORT_CYCLE, cycle_facts);
+    }
+    if representatives {
+        db.insert_tuples_bulk(REL_IMPORT_CYCLE_REPRESENTATIVE, representative_facts);
     }
 }
 
@@ -317,8 +310,78 @@ pub fn compute_dir_entry_counts(db: &mut FactDatabase, files: &[(&str, &str)]) {
     }
 }
 
+/// Components of the supplied direct edges, including sink-only nodes.
+pub fn strongly_connected_components(
+    adj: &BTreeMap<FactValue, BTreeSet<FactValue>>,
+) -> Vec<Vec<FactValue>> {
+    let mut nodes = BTreeSet::new();
+    for (&from, targets) in adj {
+        nodes.insert(from);
+        nodes.extend(targets);
+    }
+    let mut state = TarjanState::default();
+    // Policy-selected paths can be deeper than the evaluator thread's stack.
+    let neighbors = |node| adj.get(&node).into_iter().flatten().copied();
+    let mut frames = Vec::new();
+    for root in nodes {
+        if state.indices.contains_key(&root) {
+            continue;
+        }
+        state.enter(root);
+        frames.push((root, neighbors(root)));
+        while let Some((v, remaining)) = frames.last_mut() {
+            let v = *v;
+            if let Some(w) = remaining.next() {
+                if !state.indices.contains_key(&w) {
+                    state.enter(w);
+                    frames.push((w, neighbors(w)));
+                } else if state.on_stack.contains(&w) {
+                    state
+                        .lowlink
+                        .insert(v, state.lowlink[&v].min(state.indices[&w]));
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                state
+                    .lowlink
+                    .insert(parent, state.lowlink[&parent].min(state.lowlink[&v]));
+            }
+            if state.lowlink[&v] == state.indices[&v] {
+                let mut component = Vec::new();
+                while let Some(w) = state.stack.pop() {
+                    state.on_stack.remove(&w);
+                    component.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                state.sccs.push(component);
+            }
+        }
+    }
+    state.sccs
+}
+
+/// Each direct edge inside an SCC has a return path, including a self-loop.
+pub fn component_edges<'a>(
+    adj: &'a BTreeMap<FactValue, BTreeSet<FactValue>>,
+    component: &'a mut [FactValue],
+) -> impl Iterator<Item = (FactValue, FactValue)> + 'a {
+    component.sort_unstable();
+    let nodes: &[FactValue] = component;
+    nodes.iter().flat_map(move |&from| {
+        adj.get(&from)
+            .into_iter()
+            .flatten()
+            .filter(move |to| nodes.binary_search(to).is_ok())
+            .map(move |&to| (from, to))
+    })
+}
+
+#[derive(Default)]
 struct TarjanState {
-    index: usize,
     indices: BTreeMap<FactValue, usize>,
     lowlink: BTreeMap<FactValue, usize>,
     stack: Vec<FactValue>,
@@ -326,42 +389,13 @@ struct TarjanState {
     sccs: Vec<Vec<FactValue>>,
 }
 
-fn strongconnect(
-    v: FactValue,
-    adj: &BTreeMap<FactValue, BTreeSet<FactValue>>,
-    state: &mut TarjanState,
-) {
-    state.indices.insert(v, state.index);
-    state.lowlink.insert(v, state.index);
-    state.index += 1;
-    state.stack.push(v);
-    state.on_stack.insert(v);
-
-    if let Some(neighbors) = adj.get(&v) {
-        for &w in neighbors {
-            if !state.indices.contains_key(&w) {
-                strongconnect(w, adj, state);
-                let low_w = state.lowlink[&w];
-                let low_v = state.lowlink[&v];
-                state.lowlink.insert(v, low_v.min(low_w));
-            } else if state.on_stack.contains(&w) {
-                let idx_w = state.indices[&w];
-                let low_v = state.lowlink[&v];
-                state.lowlink.insert(v, low_v.min(idx_w));
-            }
-        }
-    }
-
-    if state.lowlink[&v] == state.indices[&v] {
-        let mut component = Vec::new();
-        while let Some(w) = state.stack.pop() {
-            state.on_stack.remove(&w);
-            component.push(w);
-            if w == v {
-                break;
-            }
-        }
-        state.sccs.push(component);
+impl TarjanState {
+    fn enter(&mut self, v: FactValue) {
+        let index = self.indices.len();
+        self.indices.insert(v, index);
+        self.lowlink.insert(v, index);
+        self.stack.push(v);
+        self.on_stack.insert(v);
     }
 }
 
@@ -765,6 +799,54 @@ mod tests {
 
         let cycles = db.relation(REL_IMPORT_CYCLE).expect("cycle facts");
         assert_eq!(cycles.len(), 2);
+        assert!(db.relation(REL_IMPORT_CYCLE_REPRESENTATIVE).is_none());
+    }
+
+    #[test]
+    fn cycle_representatives_are_actual_minimum_edges_independent_of_intern_order() {
+        let mut edges = [
+            ("z.ts", "./a"),
+            ("a.ts", "./z"),
+            ("a.ts", "./c"),
+            ("c.ts", "./b"),
+            ("b.ts", "./a"),
+            ("a.ts", "./aa"),
+            ("solo.ts", "./solo"),
+        ];
+        for only in [true, false] {
+            let mut db = FactDatabase::new();
+            for (file, spec) in edges {
+                db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(file)]));
+                db.insert_raw(&RawFact::new(
+                    REL_IMPORT,
+                    vec![RawValue::str(file), RawValue::str(spec)],
+                ));
+            }
+            db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str("aa.ts")]));
+            compute_import_graph(&mut db, &[], |r| {
+                !only || r == "import_cycle_representative"
+            });
+            let pairs = db
+                .relation("import_cycle_representative")
+                .into_iter()
+                .flatten()
+                .map(|row| {
+                    (
+                        row[0].as_str(&db.interner).unwrap(),
+                        row[1].as_str(&db.interner).unwrap(),
+                    )
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                pairs,
+                BTreeSet::from([("a.ts", "c.ts"), ("solo.ts", "solo.ts")])
+            );
+            assert_eq!(
+                db.relation(REL_IMPORT_CYCLE).map_or(0, |r| r.len()),
+                if only { 0 } else { 6 }
+            );
+            edges.reverse();
+        }
     }
 
     #[test]

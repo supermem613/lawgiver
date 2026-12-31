@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
-use lawgiver_core::facts::{RawValue, REL_FILE};
+use lawgiver_core::facts::{RawValue, REL_FILE, REL_LOADED_POLICY};
 use lawgiver_core::CoreError;
 use serde::Deserialize;
 use serde_json::Value;
@@ -479,7 +479,10 @@ impl ExternalExtractor {
                     path: input.rel_path.to_owned(),
                     message,
                 })?;
-            facts.push(&item.relation, || args);
+            // Only the workspace loader can attest that a policy contributed a law.
+            if item.relation != REL_LOADED_POLICY {
+                facts.push(&item.relation, || args);
+            }
         }
 
         Ok(())
