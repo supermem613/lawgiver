@@ -13,8 +13,11 @@ violation(File, Line, 1, Error) :-
 @message "Linter config weakened or removed an error-level rule compared to the base ref."
 @fix "Keep existing error-level lint rules at error severity, or tighten warn/off rules to error."
 
+lint_config_candidate(File) :- file(File, _).
+lint_config_candidate(File) :- git_changed_file(File, "D").
+
 lint_config_file(File) :-
-    file(File, _),
+    lint_config_candidate(File),
     matches(File, "(^|/)(\\.oxlintrc\\.jsonc?|\\.eslintrc\\.jsonc?)$").
 
 rule_has_current_value(File, Key) :-

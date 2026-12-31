@@ -79,6 +79,28 @@ expect_contains = "rules.no-eval"
 """
 
 [[case]]
+name = "blocks deleting a lint config with a base error rule"
+law = "ci-guard/no-lint-rule-downgrade"
+changed_files = ["D:app/.oxlintrc.json"]
+expect_lines = [1]
+expect_contains = "rules.no-eval"
+[case.base_files]
+"app/.oxlintrc.json" = '{"rules":{"no-eval":"error"}}'
+[case.files]
+".oxlintrc.json" = '{"rules":{"no-eval":"error"}}'
+
+[[case]]
+name = "allows deleting a warning-only lint config and unrelated JSON"
+law = "ci-guard/no-lint-rule-downgrade"
+changed_files = ["D:.eslintrc.jsonc", "D:other.json"]
+expect = "pass"
+[case.base_files]
+".eslintrc.jsonc" = '{"rules":{"no-eval":"warn"}}'
+"other.json" = '{"rules":{"no-eval":"error"}}'
+[case.files]
+"package.json" = '{}'
+
+[[case]]
 name = "allows tightening warn to error and adding new rules"
 law = "ci-guard/no-lint-rule-downgrade"
 changed_files = ["M:.oxlintrc.json"]
