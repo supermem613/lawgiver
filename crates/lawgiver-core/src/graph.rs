@@ -382,8 +382,15 @@ fn resolve_import_target(
     }
 
     let base_dir = from_file.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-    if clean_spec.starts_with("./") || clean_spec.starts_with("../") {
+    if clean_spec.starts_with("./")
+        || clean_spec.starts_with("../")
+        || (js_ts && matches!(clean_spec, "." | ".."))
+    {
         let candidate = normalize_rel_join(base_dir, clean_spec)?;
+        // Normalization makes "./panel/" and "./panel" identical, but only the latter can name a file.
+        if js_ts && matches!(clean_spec.rsplit('/').next(), Some("" | "." | "..")) {
+            return match_js_ts_index(&candidate, known_files);
+        }
         return match_known_file(&candidate, known_files, js_ts);
     }
 
@@ -573,16 +580,7 @@ fn match_known_file(
     // TypeScript requires an explicit extension for ESM and CommonJS variants.
     // Guessing one here can hide the next target in a paths mapping.
     let suffixes: &[&str] = if js_ts {
-        &[
-            ".ts",
-            ".tsx",
-            ".js",
-            ".jsx",
-            "/index.ts",
-            "/index.tsx",
-            "/index.js",
-            "/index.jsx",
-        ]
+        &[".ts", ".tsx", ".js", ".jsx"]
     } else {
         &[
             ".ts",
@@ -615,7 +613,18 @@ fn match_known_file(
             return Some(path);
         }
     }
+    if js_ts && !candidate.is_empty() {
+        return match_js_ts_index(candidate, known_files);
+    }
     None
+}
+
+fn match_js_ts_index(dir: &str, known_files: &BTreeSet<String>) -> Option<String> {
+    let separator = if dir.is_empty() { "" } else { "/" };
+    ["index.ts", "index.tsx", "index.js", "index.jsx"]
+        .into_iter()
+        .map(|name| format!("{dir}{separator}{name}"))
+        .find(|path| known_files.contains(path))
 }
 
 #[cfg(test)]
@@ -701,6 +710,54 @@ mod tests {
 
         let cycles = db.relation(REL_IMPORT_CYCLE).expect("cycle facts");
         assert_eq!(cycles.len(), 2);
+    }
+
+    #[test]
+    fn resolves_explicit_js_directories_only_to_indexes() {
+        let mut db = FactDatabase::new();
+        for file in ["index.ts", "ui.ts", "ui/index.tsx", "leaf.js"] {
+            db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(file)]));
+        }
+        for (from, spec) in [
+            ("app.ts", "./ui/"),
+            ("main.js", "./ui"),
+            ("ui/view.ts", "."),
+            ("ui/sub/view.ts", ".."),
+            ("ui/root.ts", "../"),
+            ("ui/parent.ts", "./sub/.."),
+            ("other.js", "./leaf/"),
+        ] {
+            db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(from)]));
+            db.insert_raw(&RawFact::new(
+                REL_IMPORT,
+                vec![RawValue::str(from), RawValue::str(spec)],
+            ));
+        }
+
+        compute_import_graph(&mut db, &[], |rel| rel == REL_IMPORT_RESOLVED);
+
+        let edges: BTreeSet<_> = db
+            .relation(REL_IMPORT_RESOLVED)
+            .expect("resolved imports")
+            .iter()
+            .map(|edge| {
+                (
+                    edge[0].as_str(&db.interner).unwrap(),
+                    edge[1].as_str(&db.interner).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            BTreeSet::from([
+                ("app.ts", "ui/index.tsx"),
+                ("main.js", "ui.ts"),
+                ("ui/view.ts", "ui/index.tsx"),
+                ("ui/sub/view.ts", "ui/index.tsx"),
+                ("ui/root.ts", "index.ts"),
+                ("ui/parent.ts", "ui/index.tsx"),
+            ])
+        );
     }
 
     #[test]
