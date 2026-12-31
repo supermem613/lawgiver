@@ -55,6 +55,31 @@ expect = "pass"
 files = { "skills/deploy-app/SKILL.md" = "---\nname: deploy-app\ndescription: Valid skill\n---\n" }
 
 [[case]]
+name = "skill names must match the whole parent segment"
+law = "skills/valid-skill-name"
+expect_sites = [
+    { file = "skills/overlap/SKILL.md", line = 2, column = 1, symbol = "lap" },
+    { file = "deploy/skills/build/SKILL.md", line = 2, column = 1, symbol = "deploy" },
+    { file = ".agents/skills/deploy-app/SKILL.md", line = 2, column = 1, symbol = "deploy" },
+]
+[case.files]
+"skills/overlap/SKILL.md" = "---\nname: lap\n---\n"
+"deploy/skills/build/SKILL.md" = "---\nname: deploy\n---\n"
+".agents/skills/deploy-app/SKILL.md" = "---\nname: deploy\n---\n"
+".agents/skills/deploy/SKILL.md" = "---\nname: deploy\n---\n"
+"other-skills/deploy/SKILL.md" = "---\nname: another\n---\n"
+
+[[case]]
+name = "matching skill names accept 64 characters but reject 65"
+law = "skills/valid-skill-name"
+expect_sites = [
+    { file = "skills/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde/SKILL.md", line = 2, column = 1, symbol = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde" },
+]
+[case.files]
+"skills/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcd/SKILL.md" = "---\nname: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcd\n---\n"
+"skills/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde/SKILL.md" = "---\nname: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde\n---\n"
+
+[[case]]
 name = "no_broken_links_flags_missing_relative_and_at_include"
 law = "skills/no-broken-links"
 expect = "fail"
@@ -120,6 +145,33 @@ name = "no_stale_npm_scripts_allows_defined_script"
 law = "skills/no-stale-npm-scripts"
 expect = "pass"
 files = { "AGENTS.md" = "# Commands\nRun `npm run test` before pushing.\n", "package.json" = "{\"scripts\":{\"test\":\"vitest\"}}\n" }
+
+[[case]]
+name = "check simple run commands against exact root script keys"
+law = "skills/no-stale-npm-scripts"
+expect_sites = [
+    { file = "AGENTS.md", line = 1, column = 1, symbol = "npm run check:docs" },
+    { file = "AGENTS.md", line = 2, column = 1, symbol = "pnpm run build.web" },
+    { file = "AGENTS.md", line = 3, column = 1, symbol = "yarn run test" },
+    { file = "AGENTS.md", line = 4, column = 1, symbol = "bun run lint-all" },
+]
+[case.files]
+"AGENTS.md" = '''
+`npm run check:docs` and `yarn run check:docs:all`
+`pnpm run build.web` and `bun run build.web.prod`
+`yarn run test` and `npm run unit.test`
+`bun run lint-all` and `pnpm run lint_all`
+`npm run --silent` and `npm run lint -- --fix` and `npm run $TASK`
+'''
+"package.json" = '{"scripts":{"check:docs:all":"a","build.web.prod":"b","unit.test":"c","lint_all":"d"},"config":{"scripts":{"build.web":"ignored"}}}'
+"other/package.json" = '{"scripts":{"check:docs":"not at root"}}'
+"README.md" = "Try `npm run missing`."
+
+[[case]]
+name = "do not infer a root package from a nested package"
+law = "skills/no-stale-npm-scripts"
+expect = "pass"
+files = { "AGENTS.md" = "`npm run check:docs`", "other/package.json" = '{"scripts":{}}' }
 
 [[case]]
 name = "no_lockfile_contradiction_flags_npm_in_pnpm_repo"

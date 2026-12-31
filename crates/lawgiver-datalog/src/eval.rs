@@ -3634,6 +3634,33 @@ struct Stratum {
 /// Fails with `DatalogError::Unstratifiable` if any cycle passes through negation or if a
 /// value-generating literal (`concat`, `resolve_path`) participates in positive recursion.
 fn stratify(clauses: &[Clause]) -> Result<Vec<Stratum>, DatalogError> {
+    // In a reverse scan, a reference to any head seen so far is a self or
+    // forward dependency. Otherwise source order already separates all strata.
+    let mut later_heads = FastHashSet::default();
+    let mut ordered = Vec::new();
+    let in_order = clauses.iter().rev().all(|clause| {
+        let head = clause.head.predicate.as_str();
+        if later_heads.insert(head) {
+            ordered.push(head);
+        }
+        !clause.body.iter().any(|lit| match lit {
+            Literal::Pos(atom) | Literal::Neg(atom) => {
+                later_heads.contains(atom.predicate.as_str())
+            }
+            _ => false,
+        })
+    });
+    if in_order {
+        return Ok(ordered
+            .into_iter()
+            .rev()
+            .map(|head| Stratum {
+                preds: HashSet::from([head.to_owned()]),
+                recursive: false,
+            })
+            .collect());
+    }
+
     let mut derived_preds: BTreeSet<String> = BTreeSet::new();
     for clause in clauses {
         derived_preds.insert(clause.head.predicate.clone());

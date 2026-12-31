@@ -50,12 +50,13 @@ violation(File, Line, 1, Name) :-
 violation(File, Line, 1, Name) :-
     text_frontmatter(File, Line, "name", Name),
     matches(File, "(^|/)SKILL\\.md$"),
-    matches(Name, "^.{65,}$").
+    matches(Name, "^[a-z0-9-]{65,}$").
 
 violation(File, Line, 1, Name) :-
     text_frontmatter(File, Line, "name", Name),
     matches(File, "(^|/)skills/[^/]+/SKILL\\.md$"),
-    !contains(File, Name).
+    concat("/", Name, "/SKILL.md", Suffix),
+    !ends_with(File, Suffix).
 
 @law skills/no-broken-links
 @severity error
@@ -106,7 +107,7 @@ violation(File, Line, 1, Span) :-
 
 @law skills/no-stale-npm-scripts
 @severity warning
-@message "Guidance references an npm/pnpm/yarn script that is missing from package.json."
+@message "Guidance references an npm, pnpm, yarn, or bun script missing from the root package.json."
 @fix "Update the script name in guidance or add the script to package.json."
 @lang any
 
@@ -114,43 +115,21 @@ guidance_file(File) :-
     file(File, "text"),
     matches(File, "(^|/)(CLAUDE|AGENTS|SKILL)\\.md$|\\.github/copilot-instructions\\.md$").
 
-has_pkg_script(KeyPath) :-
-    data_value("package.json", KeyPath, _),
-    starts_with(KeyPath, "scripts.").
+script_prefix("npm run ").
+script_prefix("pnpm run ").
+script_prefix("yarn run ").
+script_prefix("bun run ").
 
 defined_script_cmd(Span) :-
-    text_code_span(_, _, Span),
-    has_pkg_script(KeyPath),
-    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9:_-]+$"),
-    ends_with(KeyPath, ".test"),
-    ends_with(Span, " test").
-
-defined_script_cmd(Span) :-
-    text_code_span(_, _, Span),
-    has_pkg_script(KeyPath),
-    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9:_-]+$"),
-    ends_with(KeyPath, ".build"),
-    ends_with(Span, " build").
-
-defined_script_cmd(Span) :-
-    text_code_span(_, _, Span),
-    has_pkg_script(KeyPath),
-    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9:_-]+$"),
-    ends_with(KeyPath, ".lint"),
-    ends_with(Span, " lint").
-
-defined_script_cmd(Span) :-
-    text_code_span(_, _, Span),
-    has_pkg_script(KeyPath),
-    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9:_-]+$"),
-    ends_with(KeyPath, ".dev"),
-    ends_with(Span, " dev").
+    data_field("package.json", _, "scripts", Name, _, "string"),
+    script_prefix(Prefix),
+    concat(Prefix, Name, Span).
 
 violation(File, Line, 1, Span) :-
     guidance_file(File),
     repo_file("package.json"),
     text_code_span(File, Line, Span),
-    matches(Span, "^(npm|pnpm|yarn|bun) run (test|build|lint|dev)$"),
+    matches(Span, "^(npm|pnpm|yarn|bun) run [A-Za-z0-9_:.@][A-Za-z0-9_:.@/+-]*$"),
     !defined_script_cmd(Span).
 
 @law skills/no-lockfile-contradiction

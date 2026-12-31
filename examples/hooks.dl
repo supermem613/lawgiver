@@ -60,9 +60,78 @@ violation("<hook>", 1, 1, Target) :-
 @lang hook
 @locked true
 
-violation("<hook>", 1, 1, Cmd) :-
-    hook_command(_, Cmd),
-    contains(Cmd, "--no-verify").
+verify_option(Tool, Seg, Op, I) :-
+    shell_arg(Tool, Seg, I, "--no-verify"),
+    shell_cmd(Tool, Seg, "git", Op, _),
+    matches(Op, "^(commit|merge|pull|push|rebase|am)$"),
+    shell_arg(Tool, Seg, Sub, Op),
+    Sub < I.
+
+// A message or other option value can itself be "--" or "--no-verify".
+value_option(Tool, Seg, I) :-
+    verify_option(Tool, Seg, "commit", Flag),
+    shell_arg(Tool, Seg, I, Arg),
+    I < Flag,
+    matches(Arg, "^(-m|--message|-F|--file|--author|--date|--trailer|--cleanup|--pathspec-from-file)$").
+
+value_option(Tool, Seg, I) :-
+    verify_option(Tool, Seg, Op, Flag),
+    shell_arg(Tool, Seg, I, Arg),
+    I < Flag,
+    matches(Op, "^(merge|pull)$"),
+    matches(Arg, "^(-m|--message|-F|--file|-s|--strategy|-X|--strategy-option)$").
+
+value_option(Tool, Seg, I) :-
+    verify_option(Tool, Seg, "push", Flag),
+    shell_arg(Tool, Seg, I, Arg),
+    I < Flag,
+    matches(Arg, "^(-o|--push-option|--receive-pack|--exec|--repo)$").
+
+// The lexer emits -m for both -am and -mnote. Only -am takes the next argument.
+attached_value(Tool, Seg, I) :-
+    value_option(Tool, Seg, I),
+    shell_arg(Tool, Seg, I, Raw),
+    matches(Raw, "^-[a-zA-Z]*[mFo].+").
+
+intervening_arg(Tool, Seg, I, J) :-
+    value_option(Tool, Seg, I),
+    shell_arg(Tool, Seg, J, Arg),
+    starts_with(Arg, "-"),
+    shell_arg(Tool, Seg, K, _),
+    I < K, K < J.
+
+value_pair(Tool, Seg, I, J) :-
+    value_option(Tool, Seg, I),
+    shell_arg(Tool, Seg, J, Arg),
+    starts_with(Arg, "-"),
+    I < J,
+    !attached_value(Tool, Seg, I),
+    !intervening_arg(Tool, Seg, I, J).
+
+// In a run of option-looking words, consume pairs from the left.
+has_predecessor(Tool, Seg, J) :-
+    value_pair(Tool, Seg, _, J).
+
+option_value(Tool, Seg, J) :-
+    value_pair(Tool, Seg, I, J),
+    !has_predecessor(Tool, Seg, I).
+
+option_value(Tool, Seg, J) :-
+    option_value(Tool, Seg, K),
+    value_pair(Tool, Seg, K, I),
+    value_pair(Tool, Seg, I, J).
+
+after_terminator(Tool, Seg, I) :-
+    verify_option(Tool, Seg, Op, I),
+    shell_arg(Tool, Seg, Sub, Op),
+    shell_arg(Tool, Seg, End, "--"),
+    Sub < End, End < I,
+    !option_value(Tool, Seg, End).
+
+violation("<hook>", 1, 1, "--no-verify") :-
+    verify_option(Tool, Seg, _, I),
+    !option_value(Tool, Seg, I),
+    !after_terminator(Tool, Seg, I).
 
 @law hooks/no-coauthored-by-trailer
 @severity error

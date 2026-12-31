@@ -58,6 +58,126 @@ hook = '{"toolName":"powershell","toolArgs":{"command":"git commit -m fix"}}'
 expect_decision = "allow"
 
 [[case]]
+name = "allows an explanation of the option"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"echo --no-verify"}}'
+expect_decision = "allow"
+
+[[case]]
+name = "keeps the option in its own shell segment"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git commit -m ok && other push --no-verify"}}'
+expect_decision = "allow"
+
+[[case]]
+name = "allows a Git log search and an option prefix in a message"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git log --grep=--no-verify; git commit -m \"document --no-verify here\""}}'
+expect_decision = "allow"
+
+[[case]]
+name = "allows an exact message operand and a path after the option terminator"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"powershell","toolArgs":{"command":"git commit -m \"--no-verify\" -- --no-verify"}}'
+expect_decision = "allow"
+
+[[case]]
+name = "allows a push option value that looks like a flag"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git push -o --no-verify origin main"}}'
+expect_decision = "allow"
+
+[[case]]
+name = "ignores a global directory operand before the subcommand"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git -C --no-verify commit -m ok"}}'
+expect_decision = "allow"
+
+[[case]]
+name = "denies a quoted Git push flag after a directory and another command"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"echo ok && git.exe -C repo push origin main \"--no-verify\""}}'
+expect_decision = "deny"
+
+[[case]]
+name = "denies a real option after the same text in a commit message"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git commit --message \"--no-verify\" --no-verify -- file"}}'
+expect_decision = "deny"
+
+[[case]]
+name = "denies a nested Git rebase option"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"bash -c \"git rebase --no-verify main\""}}'
+expect_decision = "deny"
+
+[[case]]
+name = "denies a Git merge option after a message"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git merge -m update --no-verify topic"}}'
+expect_decision = "deny"
+
+[[case]]
+name = "denies a structured Git option without a command string"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"exec","toolArgs":{"tool":"git","args":["commit","--no-verify"]}}'
+expect_decision = "deny"
+
+[[case]]
+name = "allows a bundled message flag with an exact option as its value"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git commit -am --no-verify"}}'
+expect_decision = "allow"
+
+[[case]]
+name = "denies an option after an attached message"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git commit -mnote --no-verify"}}'
+expect_decision = "deny"
+
+[[case]]
+name = "denies an option after a message containing the terminator"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git commit -m -- --no-verify"}}'
+expect_decision = "deny"
+
+[[case]]
+name = "a directory named like the terminator does not end subcommand options"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git -C -- commit --no-verify"}}'
+expect_decision = "deny"
+
+[[case]]
+name = "a message that looks like another option cannot consume the next flag"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git commit -m \"-m\" --no-verify"}}'
+expect_decision = "deny"
+
+[[case]]
+name = "consecutive message options still take their own values"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git commit -m \"-m\" -m \"--no-verify\""}}'
+expect_decision = "allow"
+
+[[case]]
+name = "allows a receive program named like the option"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git push --receive-pack --no-verify origin"}}'
+expect_decision = "allow"
+
+[[case]]
+name = "commit signoff does not consume the next option"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git commit -s --no-verify"}}'
+expect_decision = "deny"
+
+[[case]]
+name = "allows paths and literal text on unrelated commands"
+law = "hooks/no-bypass-verify"
+hook = '{"toolName":"bash","toolArgs":{"command":"git show -- --no-verify; git commit -- --no-verify; git push -- origin --no-verify; printf \"git commit --no-verify\"; git status -- --no-verify; git add -- --no-verify; npm run commit --no-verify; git commit -m --no-verify-example"}}'
+expect_decision = "allow"
+
+[[case]]
 name = "denies Co-authored-by trailer case-insensitively"
 law = "hooks/no-coauthored-by-trailer"
 hook = '{"toolName":"powershell","toolArgs":{"command":"git commit -m \"feat: x\\n\\nCo-authored-by: Bot\""}}'
