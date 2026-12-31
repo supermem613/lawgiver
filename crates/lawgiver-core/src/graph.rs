@@ -151,31 +151,25 @@ pub fn compute_import_graph(
     let mut scc_facts = Vec::new();
     let mut cycle_facts = Vec::new();
 
-    for (comp_id, component) in state.sccs.iter().enumerate() {
+    for (comp_id, mut component) in state.sccs.into_iter().enumerate() {
         if components {
-            for &node in component {
+            for &node in &component {
                 scc_facts.push(vec![node, FactValue::Int(comp_id as i64)]);
             }
         }
         if !cycles {
             continue;
         }
-        if component.len() > 1 {
-            for &a in component {
-                if let Some(targets) = adj.get(&a) {
-                    for &b in component {
-                        if a != b && targets.contains(&b) {
-                            cycle_facts.push(vec![a, b]);
-                        }
-                    }
+        // Every edge within the component has a return path, including a self-import.
+        component.sort_unstable();
+        for &from in &component {
+            let Some(targets) = adj.get(&from) else {
+                continue;
+            };
+            for &to in targets {
+                if component.binary_search(&to).is_ok() {
+                    cycle_facts.push(vec![from, to]);
                 }
-            }
-        } else if let Some(&single) = component.first() {
-            if adj
-                .get(&single)
-                .is_some_and(|targets| targets.contains(&single))
-            {
-                cycle_facts.push(vec![single, single]);
             }
         }
     }
@@ -649,6 +643,43 @@ mod tests {
 
         let cycles = db.relation(REL_IMPORT_CYCLE).expect("cycle facts");
         assert_eq!(cycles.len(), 2);
+    }
+
+    #[test]
+    fn keeps_self_imports_in_larger_cycles() {
+        let mut db = FactDatabase::new();
+        for file in ["a.ts", "b.ts", "leaf.ts"] {
+            db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(file)]));
+        }
+        for (from, spec) in [
+            ("a.ts", "./a"),
+            ("a.ts", "./b"),
+            ("b.ts", "./a"),
+            ("b.ts", "./leaf"),
+        ] {
+            db.insert_raw(&RawFact::new(
+                REL_IMPORT,
+                vec![RawValue::str(from), RawValue::str(spec)],
+            ));
+        }
+
+        compute_import_sccs(&mut db);
+
+        let cycles: BTreeSet<_> = db
+            .relation(REL_IMPORT_CYCLE)
+            .expect("cycle facts")
+            .iter()
+            .map(|edge| {
+                (
+                    edge[0].as_str(&db.interner).unwrap(),
+                    edge[1].as_str(&db.interner).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            cycles,
+            BTreeSet::from([("a.ts", "a.ts"), ("a.ts", "b.ts"), ("b.ts", "a.ts")])
+        );
     }
 
     #[test]

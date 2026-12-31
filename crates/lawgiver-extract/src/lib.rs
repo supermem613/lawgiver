@@ -2051,7 +2051,7 @@ impl ExtractorRegistry {
         hasher.update(b"lawgiver-workspace-snapshot-v1\0");
         if need_scc {
             // Snapshots store the resolved graph, not just the per-file import facts.
-            hasher.update(b"import-graph-v5\0");
+            hasher.update(b"import-graph-v6\0");
         }
         hasher.update(&CACHE_SCHEMA_VERSION.to_le_bytes());
         hasher.update(&(options.max_file_bytes).to_le_bytes());
