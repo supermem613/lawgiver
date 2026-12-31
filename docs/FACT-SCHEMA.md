@@ -184,6 +184,11 @@ Scans skip this relation unless a law requests it. If every use joins a supporte
 | `shell_target_dir(ToolName, SegmentIdx, Dir)` | `hook` | `str, int, str` | `primitive` | `hook-copilot` | Effective resolved working directory for a specific shell command segment (tracking `cd`, `pushd`, `Set-Location`, `-C <dir>`, and tool `cwd`) |
 | `session_edited(SessionId, File)` | `hook` | `str, str` | `primitive` | `hook-copilot` | File path modified during the active agent hook session |
 | `session_test_run(SessionId, Command, Status)` | `hook` | `str, str, str` | `primitive` | `hook-copilot` | Completed shell command recorded during the active hook session (`ok` or `fail`) |
+| `session_event(Session, Sequence, Event, Tool, CallId)` | `hook` | `str, int, str, str, str` | `primitive` | `hook-copilot` | Persisted hook observation in session order. An empty host call ID cannot correlate a start and completion. |
+| `session_event_path(Session, Sequence, Path)` | `hook` | `str, int, str` | `primitive` | `hook-copilot` | Path observed for this event. A path alone does not imply an edit. |
+| `session_event_command(Session, Sequence, Command, Status)` | `hook` | `str, int, str, str` | `primitive` | `hook-copilot` | Command at this event. Status is `pending`, `ok`, `fail`, or `unknown`. |
+| `powershell_command(Tool, Segment, Executable, Status)` | `hook` | `str, int, str, str` | `primitive` | `hook-copilot` | Lowercase command name per PowerShell segment. Status is `static` or `unknown`. |
+| `powershell_arg(Tool, Segment, Index, Kind, Value)` | `hook` | `str, int, int, str, str` | `primitive` | `hook-copilot` | Zero-based argument. A `parameter` has a lowercase name without the leading dash. A `value` is a literal. |
 
 ## Cross-Language Structured Data Relations
 
@@ -205,6 +210,8 @@ These relations currently have one producer language or format:
 | Relation | Domain | Language | Columns | Description |
 |---|---|---|---|---|
 | `anchor_decl(File, Line, NodePath, Name)` | `data` | `yaml` | `str, int, str, str` | YAML anchor declaration (`&name`) with 1-based line and indexed node path |
+| `yaml_command(File, Path, Line, Col, Segment, Executable, Status)` | `data` | `yaml` | `str, str, int, int, int, str, str` | Command in a `run` scalar at an indexed YAML path. Line and column start at 1. `static` describes syntax, not execution. Treat `unknown` as insufficient evidence. |
+| `yaml_command_arg(File, Path, Segment, Index, Arg)` | `data` | `yaml` | `str, str, int, int, str` | Argument after the executable, starting at index 0. Join on file, indexed path, and segment. |
 | `unsafe_site(File, Line, Col, Kind)` | `code` | `rust` | `str, int, int, str` | Rust `unsafe` block, function, trait, or impl item |
 | `glob_export(File, Line, Col, Path)` | `code` | `rust` | `str, int, int, str` | Rust `pub use ...::*` glob re-export |
 | `unit_return(File, Line, Col, Name)` | `code` | `rust` | `str, int, int, str` | Rust function with an explicit unit (`-> ()`) return type |

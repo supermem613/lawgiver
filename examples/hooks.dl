@@ -29,9 +29,29 @@ violation("<hook>", 1, 1, Target) :-
     shell_arg(_, Seg, _, Target),
     matches(Target, "^(/|~|/[A-Za-z0-9._-]+/?\\*)$").
 
-violation("<hook>", 1, 1, Cmd) :-
-    hook_command(_, Cmd),
-    matches(Cmd, "(?i)Remove-Item.*-Recurse.*-Force.*([A-Za-z]:\\\\|~)").
+other_option(Tool, Seg, I) :-
+    powershell_arg(Tool, Seg, I, "parameter", Name),
+    matches(Name, "^(filter|include|exclude|credential|stream|erroraction|warningaction|informationaction|errorvariable|warningvariable|informationvariable|outvariable|outbuffer|pipelinevariable)$").
+
+intervening_arg(Tool, Seg, I, J) :-
+    other_option(Tool, Seg, I),
+    powershell_arg(Tool, Seg, J, "value", _),
+    powershell_arg(Tool, Seg, K, _, _),
+    I < K, K < J.
+
+option_value(Tool, Seg, J) :-
+    other_option(Tool, Seg, I),
+    powershell_arg(Tool, Seg, J, "value", _),
+    I < J,
+    !intervening_arg(Tool, Seg, I, J).
+
+violation("<hook>", 1, 1, Target) :-
+    powershell_command(Tool, Seg, "remove-item", "static"),
+    powershell_arg(Tool, Seg, _, "parameter", "recurse"),
+    powershell_arg(Tool, Seg, _, "parameter", "force"),
+    powershell_arg(Tool, Seg, J, "value", Target),
+    !option_value(Tool, Seg, J),
+    matches(Target, "^([A-Za-z]:[\\\\/]+|~[\\\\/]*|[\\\\/]+)$").
 
 @law hooks/no-bypass-verify
 @severity error
@@ -140,18 +160,41 @@ violation("<hook>", 1, 1, Reason) :-
 
 @law hooks/require-tests-before-stop
 @severity error
-@message "Source files were edited in this session without a passing test run before stopping."
+@message "No matching test run started and passed after the latest source edit."
 @fix "Run the workspace test command and verify it passes before ending the session."
 @lang hook
 
+source_file(Sid, File) :-
+    session_edited(Sid, File),
+    matches(File, "\\.(rs|ts|tsx|js|jsx|py|go|cs|scala|c|cpp)$").
+
+test_start(Sid, N, Tool, Id, Cmd) :-
+    session_event(Sid, N, "PreToolUse", Tool, Id),
+    Id != "",
+    session_event_command(Sid, N, Cmd, "pending"),
+    matches(Cmd, "^[ \\t]*((cargo|npm|go|dotnet)[ \\t]+test|pytest)([ \\t]+[^;&|`$<>\\r\\n]*)?$").
+
+source_edit(Sid, Edit) :-
+    session_event(Sid, Edit, "PostToolUse", Tool, _),
+    session_event_path(Sid, Edit, File),
+    source_file(Sid, File),
+    matches(Tool, "(?i)^(edit|create|write|write_file|edit_file|str_replace|str_replace_editor|patch|apply_patch|multi_edit|multiedit|notebook_edit|notebookedit)$").
+
+later_edit(Sid, N) :-
+    test_start(Sid, N, _, _, _),
+    source_edit(Sid, Edit),
+    Edit > N.
+
 passed_test(Sid) :-
-    session_test_run(Sid, Cmd, "ok"),
-    matches(Cmd, "(^|\\s)(cargo\\s+test|npm\\s+test|pytest|go\\s+test|dotnet\\s+test)(\\s|$)").
+    test_start(Sid, Start, Tool, Id, Cmd),
+    session_event(Sid, End, "PostToolUse", Tool, Id),
+    End > Start,
+    session_event_command(Sid, End, Cmd, "ok"),
+    !later_edit(Sid, Start).
 
 violation("<hook>", 1, 1, File) :-
     hook_event("Stop", _),
-    session_edited(Sid, File),
-    matches(File, "\\.(rs|ts|tsx|js|jsx|py|go|cs|scala|c|cpp)$"),
+    source_file(Sid, File),
     not passed_test(Sid).
 
 

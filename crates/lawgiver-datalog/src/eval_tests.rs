@@ -3,6 +3,40 @@ use crate::parser::parse_laws;
 use lawgiver_core::facts::{RawFact, RawValue};
 
 #[test]
+fn ordered_evidence_keeps_one_witness_unless_the_head_needs_each_match() {
+    use FactValue::Int;
+    let mut db = FactDatabase::new();
+    for (name, times) in [("starts", [1, 4, 8]), ("edits", [2, 3, 6])] {
+        db.insert_tuples_bulk(name, times.map(|n| vec![Int(1), Int(n)]).to_vec());
+    }
+    let laws = parse_laws(
+        r#"@law test/order
+@severity warning
+@message "ordered"
+start(S, N) :- starts(S, N).
+edit(S, E) :- edits(S, E).
+later(S, N) :- start(S, N), edit(S, E), E > N.
+violation("file", N, E, "edit") :- start(S, N), edit(S, E), E > N.
+violation("file", N, 1, "fresh") :- start(S, N), !later(S, N).
+"#,
+    )
+    .unwrap();
+    let mut cache = EvalCache::new();
+    let rows = evaluate_law_with_cache(&laws[0], &db, &mut cache).unwrap();
+    let coords: Vec<_> = rows.iter().map(|v| (v.line, v.column)).collect();
+    assert_eq!(coords, [(1, 2), (1, 3), (1, 6), (4, 6), (8, 1)]);
+    assert_eq!(
+        cache
+            .clause_rows
+            .iter()
+            .find(|(name, _)| name == "later")
+            .unwrap()
+            .1,
+        2
+    );
+}
+
+#[test]
 fn join_selection_uses_one_plan_and_keeps_only_matching_rows() {
     use FactValue::{Bool, Int};
     let mut db = FactDatabase::new();

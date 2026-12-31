@@ -42,6 +42,8 @@ pub const REL_DATA_DOC: &str = "data_doc";
 pub const REL_DATA_FIELD: &str = "data_field";
 pub const REL_DATA_ARRAY_ITEM: &str = "data_array_item";
 pub const REL_DATA_SCALAR: &str = "data_scalar";
+pub const REL_YAML_COMMAND: &str = "yaml_command";
+pub const REL_YAML_COMMAND_ARG: &str = "yaml_command_arg";
 pub const REL_DATA_PARSE_ERROR: &str = "data_parse_error";
 pub const REL_ANCHOR_DECL: &str = "anchor_decl";
 pub const REL_HOOK_EVENT: &str = "hook_event";
@@ -56,6 +58,11 @@ pub const REL_SHELL_OPAQUE: &str = "shell_opaque";
 pub const REL_SHELL_TARGET_DIR: &str = "shell_target_dir";
 pub const REL_LAW_PARAM: &str = "law_param";
 pub const REL_SESSION_EDITED: &str = "session_edited";
+pub const REL_SESSION_EVENT: &str = "session_event";
+pub const REL_SESSION_EVENT_PATH: &str = "session_event_path";
+pub const REL_SESSION_EVENT_COMMAND: &str = "session_event_command";
+pub const REL_POWERSHELL_COMMAND: &str = "powershell_command";
+pub const REL_POWERSHELL_ARG: &str = "powershell_arg";
 pub const REL_SESSION_TEST_RUN: &str = "session_test_run";
 pub const REL_GIT_CHANGED_FILE: &str = "git_changed_file";
 pub const REL_GIT_CHANGED_LINE: &str = "git_changed_line";
@@ -871,6 +878,38 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
         description: "Scalar leaf value at canonical indexed node path with exact source line and scalar type (`string`, `int`, `float`, `bool`, `null`, `datetime`)",
     },
     RelationSpec {
+        name: REL_YAML_COMMAND,
+        domain: RelationDomain::Data,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("yaml"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Path", ColumnType::Str),
+            col("Line", ColumnType::Int),
+            col("Col", ColumnType::Int),
+            col("Segment", ColumnType::Int),
+            col("Executable", ColumnType::Str),
+            col("Status", ColumnType::Str),
+        ],
+        description: "Command in a YAML run scalar at its source location. Status is static or unknown, never runtime evidence.",
+    },
+    RelationSpec {
+        name: REL_YAML_COMMAND_ARG,
+        domain: RelationDomain::Data,
+        scope: RelationScope::LanguageSpecific,
+        kind: RelationKind::Primitive,
+        language: Some("yaml"),
+        columns: &[
+            col("File", ColumnType::Str),
+            col("Path", ColumnType::Str),
+            col("Segment", ColumnType::Int),
+            col("Index", ColumnType::Int),
+            col("Arg", ColumnType::Str),
+        ],
+        description: "Zero-based argument after the executable in a YAML run command segment.",
+    },
+    RelationSpec {
         name: REL_DATA_PARSE_ERROR,
         domain: RelationDomain::Data,
         scope: RelationScope::CrossLanguage,
@@ -1025,6 +1064,77 @@ pub static RELATION_CATALOG: &[RelationSpec] = &[
             col("Dir", ColumnType::Str),
         ],
         description: "Effective target directory for a specific parsed shell or structured-exec command segment",
+    },
+    RelationSpec {
+        name: REL_POWERSHELL_COMMAND,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("Tool", ColumnType::Str),
+            col("Segment", ColumnType::Int),
+            col("Executable", ColumnType::Str),
+            col("Status", ColumnType::Str),
+        ],
+        description: "Lowercase PowerShell command per segment with static or unknown syntax.",
+    },
+    RelationSpec {
+        name: REL_POWERSHELL_ARG,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("Tool", ColumnType::Str),
+            col("Segment", ColumnType::Int),
+            col("Index", ColumnType::Int),
+            col("Kind", ColumnType::Str),
+            col("Value", ColumnType::Str),
+        ],
+        description: "PowerShell parameter name or literal value in argument order, starting at zero.",
+    },
+    RelationSpec {
+        name: REL_SESSION_EVENT,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("Session", ColumnType::Str),
+            col("Sequence", ColumnType::Int),
+            col("Event", ColumnType::Str),
+            col("Tool", ColumnType::Str),
+            col("CallId", ColumnType::Str),
+        ],
+        description: "Hook observation in session order. A missing host call ID is an empty string.",
+    },
+    RelationSpec {
+        name: REL_SESSION_EVENT_PATH,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("Session", ColumnType::Str),
+            col("Sequence", ColumnType::Int),
+            col("Path", ColumnType::Str),
+        ],
+        description: "Path associated with a hook observation, not necessarily a write.",
+    },
+    RelationSpec {
+        name: REL_SESSION_EVENT_COMMAND,
+        domain: RelationDomain::Hook,
+        scope: RelationScope::CrossLanguage,
+        kind: RelationKind::Primitive,
+        language: None,
+        columns: &[
+            col("Session", ColumnType::Str),
+            col("Sequence", ColumnType::Int),
+            col("Command", ColumnType::Str),
+            col("Status", ColumnType::Str),
+        ],
+        description: "Observed command and result: pending, ok, fail or unknown.",
     },
     RelationSpec {
         name: REL_SESSION_EDITED,

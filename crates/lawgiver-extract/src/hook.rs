@@ -4,9 +4,11 @@ use std::io::Read;
 use std::path::Path;
 
 use lawgiver_core::facts::{
-    FactDatabase, RawFact, RawValue, RelationDomain, REL_HOOK_ARG, REL_HOOK_COMMAND,
-    REL_HOOK_EVENT, REL_HOOK_PATH, REL_HOOK_TARGET_DIR, REL_SESSION_EDITED, REL_SESSION_TEST_RUN,
-    REL_SHELL_ARG, REL_SHELL_CMD, REL_SHELL_IO, REL_SHELL_OPAQUE, REL_SHELL_TARGET_DIR,
+    FactDatabase, FactValue, RawFact, RawValue, RelationDomain, REL_HOOK_ARG, REL_HOOK_COMMAND,
+    REL_HOOK_EVENT, REL_HOOK_PATH, REL_HOOK_TARGET_DIR, REL_POWERSHELL_ARG, REL_POWERSHELL_COMMAND,
+    REL_SESSION_EDITED, REL_SESSION_EVENT, REL_SESSION_EVENT_COMMAND, REL_SESSION_EVENT_PATH,
+    REL_SESSION_TEST_RUN, REL_SHELL_ARG, REL_SHELL_CMD, REL_SHELL_IO, REL_SHELL_OPAQUE,
+    REL_SHELL_TARGET_DIR,
 };
 use lawgiver_core::CoreError;
 use serde_json::Value;
@@ -16,6 +18,8 @@ use crate::shell::{
     normalize_lexical_path, resolve_candidate_dir,
 };
 use crate::ExtractorInfo;
+
+mod powershell;
 
 pub const HOOK_EXTRACTOR_ID: &str = "hook-copilot";
 
@@ -31,7 +35,7 @@ pub fn hook_extractor_info() -> ExtractorInfo {
         id: HOOK_EXTRACTOR_ID.into(),
         domain: RelationDomain::Hook,
         language: "hook".into(),
-        version: "6".into(),
+        version: "7".into(),
         extensions: Vec::new(),
         emits: vec![
             REL_HOOK_EVENT.into(),
@@ -39,6 +43,8 @@ pub fn hook_extractor_info() -> ExtractorInfo {
             REL_HOOK_PATH.into(),
             REL_HOOK_ARG.into(),
             REL_HOOK_TARGET_DIR.into(),
+            REL_POWERSHELL_COMMAND.into(),
+            REL_POWERSHELL_ARG.into(),
             REL_SHELL_CMD.into(),
             REL_SHELL_ARG.into(),
             REL_SHELL_IO.into(),
@@ -46,8 +52,46 @@ pub fn hook_extractor_info() -> ExtractorInfo {
             REL_SHELL_TARGET_DIR.into(),
             REL_SESSION_EDITED.into(),
             REL_SESSION_TEST_RUN.into(),
+            REL_SESSION_EVENT.into(),
+            REL_SESSION_EVENT_PATH.into(),
+            REL_SESSION_EVENT_COMMAND.into(),
         ],
         external: false,
+    }
+}
+
+/// An ordered observation supplied by the session store, not by the raw tool payload.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEvent {
+    pub sequence: i64,
+    pub event: String,
+    pub tool: String,
+    pub call_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    pub status: String,
+}
+
+impl SessionEvent {
+    pub fn emit(&self, session: &str, db: &mut FactDatabase) {
+        let sid = FactValue::Sym(db.interner.intern(session));
+        let seq = FactValue::Int(self.sequence);
+        let event = FactValue::Sym(db.interner.intern(&self.event));
+        let tool = FactValue::Sym(db.interner.intern(&self.tool));
+        let id = FactValue::Sym(db.interner.intern(&self.call_id));
+        db.insert_tuple(REL_SESSION_EVENT, vec![sid, seq, event, tool, id]);
+        for path in &self.paths {
+            let path = FactValue::Sym(db.interner.intern(path));
+            db.insert_tuple(REL_SESSION_EVENT_PATH, vec![sid, seq, path]);
+        }
+        for command in &self.commands {
+            let cmd = FactValue::Sym(db.interner.intern(command));
+            let status = FactValue::Sym(db.interner.intern(&self.status));
+            db.insert_tuple(REL_SESSION_EVENT_COMMAND, vec![sid, seq, cmd, status]);
+        }
     }
 }
 
@@ -327,6 +371,7 @@ fn extract_single_tool_call(
             REL_HOOK_COMMAND,
             vec![RawValue::str(&tool_name), RawValue::str(c)],
         ));
+        powershell::extract_powershell_facts(&tool_name, c, db);
         extract_shell_facts_with_dirs(
             &tool_name,
             c,
@@ -350,6 +395,7 @@ fn extract_single_tool_call(
                 &fallback_dirs,
                 db,
             );
+            powershell::extract_powershell_structured_facts(&tool_name, exec_tool, &exec_args, db);
             decoded_structured_exec = Some((exec_tool, exec_args));
         }
     }
@@ -819,6 +865,245 @@ fn first_str(value: &Value, keys: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn powershell_commands(db: &FactDatabase) -> Vec<(String, i64, String, String)> {
+        let Some(rows) = db.relation(REL_POWERSHELL_COMMAND) else {
+            return Vec::new();
+        };
+        rows.iter()
+            .filter_map(|row| match (&row[0], &row[1], &row[2], &row[3]) {
+                (
+                    lawgiver_core::facts::FactValue::Sym(tool),
+                    lawgiver_core::facts::FactValue::Int(segment),
+                    lawgiver_core::facts::FactValue::Sym(executable),
+                    lawgiver_core::facts::FactValue::Sym(status),
+                ) => Some((
+                    db.interner.resolve(*tool).to_owned(),
+                    *segment,
+                    db.interner.resolve(*executable).to_owned(),
+                    db.interner.resolve(*status).to_owned(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn powershell_args(db: &FactDatabase) -> Vec<(String, i64, i64, String, String)> {
+        let Some(rows) = db.relation(REL_POWERSHELL_ARG) else {
+            return Vec::new();
+        };
+        rows.iter()
+            .filter_map(|row| match (&row[0], &row[1], &row[2], &row[3], &row[4]) {
+                (
+                    lawgiver_core::facts::FactValue::Sym(tool),
+                    lawgiver_core::facts::FactValue::Int(segment),
+                    lawgiver_core::facts::FactValue::Int(index),
+                    lawgiver_core::facts::FactValue::Sym(kind),
+                    lawgiver_core::facts::FactValue::Sym(value),
+                ) => Some((
+                    db.interner.resolve(*tool).to_owned(),
+                    *segment,
+                    *index,
+                    db.interner.resolve(*kind).to_owned(),
+                    db.interner.resolve(*value).to_owned(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn powershell_command_static_named_parameters_and_targets() {
+        let payload = r#"{
+            "hookEventName": "PreToolUse",
+            "toolName": "powershell",
+            "toolArgs": {
+                "command": "Get-ChildItem C:\\Repo -Recurse -Filter *.txt -Path \"D:\\Repo With Space\""
+            }
+        }"#;
+        let db = extract_hook_payload(payload, None).expect("extract powershell");
+
+        assert_eq!(
+            powershell_commands(&db),
+            vec![(
+                "powershell".into(),
+                0,
+                "get-childitem".into(),
+                "static".into()
+            )]
+        );
+        assert_eq!(
+            powershell_args(&db),
+            vec![
+                ("powershell".into(), 0, 0, "value".into(), "C:\\Repo".into()),
+                (
+                    "powershell".into(),
+                    0,
+                    1,
+                    "parameter".into(),
+                    "recurse".into()
+                ),
+                (
+                    "powershell".into(),
+                    0,
+                    2,
+                    "parameter".into(),
+                    "filter".into()
+                ),
+                ("powershell".into(), 0, 3, "value".into(), "*.txt".into()),
+                ("powershell".into(), 0, 4, "parameter".into(), "path".into()),
+                (
+                    "powershell".into(),
+                    0,
+                    5,
+                    "value".into(),
+                    "D:\\Repo With Space".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn powershell_command_colon_parameters_pipes_and_shell_fast_path() {
+        let payload = r#"{
+            "hookEventName": "PreToolUse",
+            "toolName": "pwsh",
+            "toolArgs": {
+                "command": "Get-Process -Name:pwsh -Id 42 | Where-Object -Property:Name -eq pwsh"
+            }
+        }"#;
+        let db = extract_hook_payload(payload, None).expect("extract pwsh");
+        assert_eq!(
+            powershell_commands(&db),
+            vec![
+                ("pwsh".into(), 0, "get-process".into(), "static".into()),
+                ("pwsh".into(), 1, "where-object".into(), "static".into()),
+            ]
+        );
+        assert_eq!(
+            powershell_args(&db),
+            vec![
+                ("pwsh".into(), 0, 0, "parameter".into(), "name".into()),
+                ("pwsh".into(), 0, 1, "value".into(), "pwsh".into()),
+                ("pwsh".into(), 0, 2, "parameter".into(), "id".into()),
+                ("pwsh".into(), 0, 3, "value".into(), "42".into()),
+                ("pwsh".into(), 1, 0, "parameter".into(), "property".into()),
+                ("pwsh".into(), 1, 1, "value".into(), "Name".into()),
+                ("pwsh".into(), 1, 2, "parameter".into(), "eq".into()),
+                ("pwsh".into(), 1, 3, "value".into(), "pwsh".into()),
+            ]
+        );
+
+        let bash = r#"{"toolName":"bash","toolArgs":{"command":"git status"}}"#;
+        let bash_db = extract_hook_payload(bash, None).expect("extract bash fast path");
+        assert!(powershell_commands(&bash_db).is_empty());
+        assert!(powershell_args(&bash_db).is_empty());
+
+        let cmdlet =
+            r#"{"toolName":"bash","toolArgs":{"command":"Get-ChildItem -Recurse C:\\Repo"}}"#;
+        let cmdlet_db = extract_hook_payload(cmdlet, None).expect("extract direct cmdlet");
+        assert_eq!(
+            powershell_commands(&cmdlet_db),
+            vec![("bash".into(), 0, "get-childitem".into(), "static".into())]
+        );
+    }
+
+    #[test]
+    fn powershell_command_ignores_quoted_mentions_comments_and_separates_segments() {
+        let payload = r#"{
+            "toolName": "powershell",
+            "toolArgs": {
+                "command": "Write-Host \"Get-ChildItem -Recurse\" # Get-Process -Name pwsh\r\nSet-Location C:\\Root; Set-Location \"C:\\Child Repo\""
+            }
+        }"#;
+        let db = extract_hook_payload(payload, None).expect("extract quoted/commented");
+        assert_eq!(
+            powershell_commands(&db),
+            vec![
+                ("powershell".into(), 0, "write-host".into(), "static".into()),
+                (
+                    "powershell".into(),
+                    1,
+                    "set-location".into(),
+                    "static".into()
+                ),
+                (
+                    "powershell".into(),
+                    2,
+                    "set-location".into(),
+                    "static".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            powershell_args(&db),
+            vec![
+                (
+                    "powershell".into(),
+                    0,
+                    0,
+                    "value".into(),
+                    "Get-ChildItem -Recurse".into()
+                ),
+                ("powershell".into(), 1, 0, "value".into(), "C:\\Root".into()),
+                (
+                    "powershell".into(),
+                    2,
+                    0,
+                    "value".into(),
+                    "C:\\Child Repo".into()
+                ),
+            ]
+        );
+
+        let block = r#"{"toolName":"pwsh","toolArgs":{"command":"<# Get-Process -Name pwsh #> Remove-Item C:\\Temp"}}"#;
+        let block_db = extract_hook_payload(block, None).expect("extract block comment");
+        assert_eq!(
+            powershell_commands(&block_db),
+            vec![("pwsh".into(), 0, "remove-item".into(), "static".into())]
+        );
+    }
+
+    #[test]
+    fn powershell_chain_and_pipeline_continuations_preserve_each_command() {
+        for separator in ["&&", "||", "| # pipeline\n"] {
+            let payload = serde_json::json!({
+                "toolName": "pwsh",
+                "toolArgs": {"command": format!("Get-Item . {separator} Write-Output ok")}
+            });
+            let db = extract_hook_payload(&payload.to_string(), None).unwrap();
+            assert_eq!(
+                powershell_commands(&db),
+                [
+                    ("pwsh".into(), 0, "get-item".into(), "static".into()),
+                    ("pwsh".into(), 1, "write-output".into(), "static".into()),
+                ],
+                "{separator}"
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_command_dynamic_and_unsupported_are_unknown() {
+        for command in [
+            "$cmd -Name pwsh",
+            "Get-Item $env:Target",
+            "Get-Item (Join-Path C:\\Repo child)",
+            "Get-Item C:\\Repo |",
+        ] {
+            let payload = format!(
+                r#"{{"toolName":"pwsh","toolArgs":{{"command":{:?}}}}}"#,
+                command
+            );
+            let db = extract_hook_payload(&payload, None).expect("extract dynamic");
+            let commands = powershell_commands(&db);
+            assert_eq!(
+                commands.first().map(|row| row.3.as_str()),
+                Some("unknown"),
+                "command: {command}"
+            );
+        }
+    }
 
     fn target_dirs_of(db: &FactDatabase) -> Vec<String> {
         let Some(rows) = db.relation(REL_HOOK_TARGET_DIR) else {

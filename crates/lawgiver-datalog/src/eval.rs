@@ -92,6 +92,8 @@ pub struct EvalCache {
     ancestor_root: Option<PathBuf>,
     #[cfg(test)]
     join_plans: Vec<JoinStrategy>,
+    #[cfg(test)]
+    clause_rows: Vec<(String, usize)>,
 }
 
 impl EvalCache {
@@ -1681,6 +1683,18 @@ fn eval_clause(
                 .find_map(|&(c, slot)| (c == 0).then_some(slot));
             let single_col0_join = join_cols.len() == 1 && join_cols[0].0 == 0;
 
+            // Once the head is bound, additional witnesses for a final comparison
+            // cannot produce a different tuple. Do not materialize every matching pair.
+            let one_witness = remaining_atoms.is_empty()
+                && !inline_filter_indices.is_empty()
+                && filter_applied.iter().all(|&applied| applied)
+                && inline_filter_indices
+                    .iter()
+                    .all(|&i| matches!(filters[i], CompiledFilter::Compare { .. }))
+                && head_terms
+                    .iter()
+                    .all(|term| !matches!(term, CompiledTerm::Var(slot) if !bound_vars[*slot]));
+
             if envs.len() <= total_candidates {
                 // Build hash index on the smaller `envs` side so scanning a large base relation
                 // allocates nothing for non-matching tuples.
@@ -2019,21 +2033,27 @@ fn eval_clause(
                             continue;
                         }
                         let key = JoinKey::from_tuple(&join_cols, tuple);
-                        if let Some(env_indices) = env_index.get(&key) {
-                            for &env_idx in env_indices {
+                        if let Some(env_indices) = env_index.get_mut(&key) {
+                            let mut i = 0;
+                            while i < env_indices.len() {
+                                let env_idx = env_indices[i];
                                 scratch.copy_from_slice(&envs[env_idx]);
                                 for &(col, slot) in &new_var_cols {
                                     scratch[slot] = Some(tuple[col]);
                                 }
-                                if !inline_runner.matches(
+                                if inline_runner.matches(
                                     &filters,
                                     &scratch,
                                     ctx.cache,
                                     ctx.interner,
                                 )? {
-                                    continue;
+                                    next_envs.push(scratch.clone());
+                                    if one_witness {
+                                        env_indices.swap_remove(i);
+                                        continue;
+                                    }
                                 }
-                                next_envs.push(scratch.clone());
+                                i += 1;
                             }
                         }
                     }
@@ -2223,6 +2243,9 @@ fn eval_clause(
                                         continue;
                                     }
                                     next_envs.push(scratch.clone());
+                                    if one_witness {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2357,6 +2380,10 @@ fn eval_clause(
         kept
     };
 
+    #[cfg(test)]
+    ctx.cache
+        .clause_rows
+        .push((clause.head.predicate.clone(), surviving.len()));
     let mut results = Vec::with_capacity(surviving.len());
     for env in surviving {
         let mut head_tuple = Vec::with_capacity(head_terms.len());

@@ -6,12 +6,14 @@ use std::time::Instant;
 
 use lawgiver_core::facts::{
     FactValue, RawFact, RawValue, REL_GIT_CHANGED_FILE, REL_GIT_CHANGED_LINE, REL_HOOK_COMMAND,
-    REL_HOOK_EVENT, REL_HOOK_PATH, REL_SESSION_EDITED, REL_SESSION_TEST_RUN, REL_SHELL_CMD,
+    REL_HOOK_EVENT, REL_HOOK_PATH, REL_SESSION_EDITED, REL_SESSION_EVENT,
+    REL_SESSION_EVENT_COMMAND, REL_SESSION_EVENT_PATH, REL_SESSION_TEST_RUN, REL_SHELL_CMD,
 };
 use lawgiver_core::finding::{Finding, HookDecision, Severity};
+use lawgiver_datalog::ast::{LawProgram, Literal, Term};
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
 use lawgiver_extract::extract_git_diff_facts_with_options;
-use lawgiver_extract::hook::{extract_hook_calls, ExtractedHookCall};
+use lawgiver_extract::hook::{extract_hook_calls, ExtractedHookCall, SessionEvent};
 use lawgiver_laws::config::default_user_dir;
 use lawgiver_laws::dedup::deduplicate_findings;
 use lawgiver_laws::loader::{
@@ -26,9 +28,8 @@ use crate::commands::{raw_to_finding, write_err};
 use crate::envelope::elapsed_ms;
 use crate::perf::{duration_ms, LawTiming, PerfCollector, PerfTrace};
 use crate::session::{
-    append_hook_audit_entry, append_shadow_findings, load_session_store_checked, record_denial,
-    record_edited_file, record_test_run, reset_session, HookAuditEntry,
-    REPEAT_DENY_ESCALATION_THRESHOLD,
+    append_hook_audit_entry, append_shadow_findings, load_session_store_checked, observe_session,
+    record_denial, HookAuditEntry, SessionEntry, REPEAT_DENY_ESCALATION_THRESHOLD,
 };
 use crate::RunOutcome;
 
@@ -401,6 +402,7 @@ pub fn run<W: Write>(
         workspace.law_set.report.collapsed_by_id + workspace.law_set.report.collapsed_by_ast;
     perf.record_phase("load_laws", phase_start.elapsed(), None);
 
+    let session_start = Instant::now();
     let session_id = extract_session_id(&payload);
     if let Err(err) = apply_session_lifecycle(cwd, &session_id, &payload, &mut calls, &workspace) {
         return write_hook_runtime_error(
@@ -416,6 +418,7 @@ pub fn run<W: Write>(
             stdout,
         );
     }
+    perf.record_phase("session", session_start.elapsed(), None);
     for call in calls.iter_mut() {
         workspace.inject_law_params(&mut call.db);
     }
@@ -596,6 +599,7 @@ fn run_stream<W: Write>(
             workspace.law_set.report.collapsed_by_id + workspace.law_set.report.collapsed_by_ast;
         perf.record_phase("extract_hook", extract_start.elapsed(), None);
 
+        let session_start = Instant::now();
         let session_id = extract_session_id(trimmed);
         if let Err(err) =
             apply_session_lifecycle(&effective_cwd, &session_id, trimmed, &mut calls, workspace)
@@ -615,6 +619,7 @@ fn run_stream<W: Write>(
             let _ = stdout.flush();
             continue;
         }
+        perf.record_phase("session", session_start.elapsed(), None);
         for call in calls.iter_mut() {
             workspace.inject_law_params(&mut call.db);
         }
@@ -653,41 +658,113 @@ fn is_edit_tool_name(tool: &str) -> bool {
     )
 }
 
-fn post_tool_status_from_payload(raw_json: &str) -> &'static str {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
-        return "ok";
-    };
-    let check_obj = |obj: &serde_json::Value| -> bool {
-        if obj.get("is_error").and_then(|v| v.as_bool()) == Some(true)
-            || obj.get("isError").and_then(|v| v.as_bool()) == Some(true)
-        {
-            return true;
-        }
-        if let Some(code) = obj
-            .get("exit_code")
-            .or_else(|| obj.get("exitCode"))
-            .and_then(|v| v.as_i64())
-        {
-            if code != 0 {
-                return true;
+fn command_status(node: &serde_json::Value) -> &'static str {
+    let mut success = false;
+    let mut unknown = false;
+    for obj in [
+        Some(node),
+        node.get("tool_response"),
+        node.get("toolResponse"),
+        node.get("toolResult"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for flag in ["is_error", "isError"] {
+            if obj.get(flag).and_then(|v| v.as_bool()) == Some(true) {
+                return "fail";
             }
         }
-        if let Some(s) = obj.get("status").and_then(|v| v.as_str()) {
-            if matches!(s.to_ascii_lowercase().as_str(), "fail" | "failed" | "error") {
-                return true;
+        for key in ["exit_code", "exitCode"] {
+            if let Some(code) = obj.get(key) {
+                match code.as_i64() {
+                    Some(0) => success = true,
+                    Some(_) => return "fail",
+                    None => unknown = true,
+                }
             }
         }
-        false
-    };
-    if check_obj(&val) {
-        return "fail";
-    }
-    if let Some(resp) = val.get("tool_response").or_else(|| val.get("toolResponse")) {
-        if check_obj(resp) {
-            return "fail";
+        for key in ["status", "resultType"] {
+            if let Some(value) = obj.get(key) {
+                match value
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "fail" | "failed" | "failure" | "error" => return "fail",
+                    "ok" | "success" | "succeeded" => success = true,
+                    _ => unknown = true,
+                }
+            }
         }
     }
-    "ok"
+    if success && !unknown {
+        "ok"
+    } else {
+        "unknown"
+    }
+}
+
+fn observation(call: &ExtractedHookCall, node: &serde_json::Value) -> SessionEvent {
+    let values = |relation| {
+        call.db
+            .relation(relation)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row.get(1)?.as_str(&call.db.interner))
+    };
+    // Batch response indices identify slots in one payload, never calls across payloads.
+    let id = [
+        "tool_use_id",
+        "toolUseId",
+        "toolCallId",
+        "tool_call_id",
+        "callId",
+        "id",
+    ]
+    .iter()
+    .find_map(|key| node.get(key)?.as_str().filter(|s| !s.trim().is_empty()));
+    let status = match call.event_name.as_str() {
+        "PreToolUse" => "pending",
+        "PostToolUseFailure" => "fail",
+        "PostToolUse" => command_status(node),
+        _ => "unknown",
+    };
+    SessionEvent {
+        sequence: 0,
+        event: call.event_name.clone(),
+        tool: values(REL_HOOK_EVENT)
+            .next()
+            .unwrap_or("unknown")
+            .to_owned(),
+        call_id: id.unwrap_or_default().to_owned(),
+        paths: values(REL_HOOK_PATH)
+            .map(|p| p.replace('\\', "/"))
+            .collect(),
+        commands: values(REL_HOOK_COMMAND).map(str::to_owned).collect(),
+        status: status.to_owned(),
+    }
+}
+
+// A literal event guard on every violation clause can rule out the entire law.
+// Keep recording events even when this call cannot use the accumulated history.
+fn can_use_history(program: &LawProgram, event: &str) -> bool {
+    program.clauses.iter().any(|clause| {
+        clause.head.predicate == "violation"
+            && !clause.body.iter().any(|literal| {
+                matches!(literal, Literal::Pos(atom) if atom.predicate == REL_HOOK_EVENT
+                && matches!(atom.terms.first(), Some(Term::Str(required)) if required != event))
+            })
+    })
+}
+
+fn observes_event(program: &LawProgram, event: &str) -> bool {
+    program.clauses.iter().flat_map(|c| &c.body).any(|literal| {
+        matches!(literal, Literal::Pos(atom) | Literal::Neg(atom)
+            if atom.predicate == REL_SESSION_EVENT
+            && !matches!(atom.terms.get(2), Some(Term::Str(name)) if name != event))
+    })
 }
 
 fn apply_session_lifecycle(
@@ -697,64 +774,97 @@ fn apply_session_lifecycle(
     calls: &mut [ExtractedHookCall],
     workspace: &LoadedWorkspaceLaws,
 ) -> Result<(), String> {
-    let post_status = post_tool_status_from_payload(raw_json);
-    for call in calls.iter() {
-        match call.event_name.as_str() {
-            "SessionStart" => {
-                reset_session(cwd, session_id)?;
-            }
-            "PostToolUse" => {
-                let tool_is_edit = call
-                    .db
-                    .relation(REL_HOOK_EVENT)
-                    .map(|rows| {
-                        rows.iter().any(|row| {
-                            matches!(row.get(1), Some(FactValue::Sym(sym)) if is_edit_tool_name(call.db.interner.resolve(*sym)))
-                        })
-                    })
-                    .unwrap_or(false);
-                if tool_is_edit {
-                    if let Some(rows) = call.db.relation(REL_HOOK_PATH) {
-                        for row in rows {
-                            if let Some(FactValue::Sym(sym)) = row.get(1) {
-                                let p = call.db.interner.resolve(*sym).to_owned();
-                                record_edited_file(cwd, session_id, &p)?;
-                            }
-                        }
-                    }
-                }
-                if let Some(rows) = call.db.relation(REL_HOOK_COMMAND) {
-                    for row in rows {
-                        if let Some(FactValue::Sym(sym)) = row.get(1) {
-                            let cmd = call.db.interner.resolve(*sym).to_owned();
-                            record_test_run(cwd, session_id, &cmd, post_status)?;
-                        }
-                    }
-                }
-            }
-            "PostToolUseFailure" => {
-                if let Some(rows) = call.db.relation(REL_HOOK_COMMAND) {
-                    for row in rows {
-                        if let Some(FactValue::Sym(sym)) = row.get(1) {
-                            let cmd = call.db.interner.resolve(*sym).to_owned();
-                            record_test_run(cwd, session_id, &cmd, "fail")?;
-                        }
-                    }
-                }
-            }
-            _ => {}
+    let mut ordered = false;
+    let mut inject_history = false;
+    let mut need_git_diff = false;
+    for l in &workspace.law_set.laws {
+        let refs = l.program.edb_relations();
+        need_git_diff |= refs.contains(REL_GIT_CHANGED_FILE) || refs.contains(REL_GIT_CHANGED_LINE);
+        if refs.contains(REL_SESSION_EVENT)
+            || refs.contains(REL_SESSION_EVENT_PATH)
+            || refs.contains(REL_SESSION_EVENT_COMMAND)
+        {
+            ordered = true;
+            inject_history |= calls
+                .iter()
+                .any(|call| can_use_history(&l.program, &call.event_name));
         }
     }
-
-    let store = load_session_store_checked(cwd)?;
-    let session_entry = store.sessions.get(session_id);
-    let need_git_diff = workspace.law_set.laws.iter().any(|l| {
-        let refs = l.program.edb_relations();
-        refs.contains(REL_GIT_CHANGED_FILE) || refs.contains(REL_GIT_CHANGED_LINE)
-    });
+    let mut observations = Vec::new();
+    if ordered
+        || calls.iter().any(|call| {
+            matches!(
+                call.event_name.as_str(),
+                "PostToolUse" | "PostToolUseFailure" | "SessionStart"
+            )
+        })
+    {
+        let payload: serde_json::Value =
+            serde_json::from_str(raw_json).map_err(|e| e.to_string())?;
+        let batch = payload
+            .get("toolCalls")
+            .or_else(|| payload.get("tool_calls"))
+            .and_then(|v| v.as_array());
+        let batch_failed = batch.is_some() && command_status(&payload) == "fail";
+        for (i, call) in calls.iter().enumerate() {
+            let mut event = observation(call, batch.and_then(|b| b.get(i)).unwrap_or(&payload));
+            if batch_failed && event.event == "PostToolUse" {
+                event.status = "fail".to_owned();
+            }
+            // A payload without paths or commands can contribute only a session_event.
+            // Keep it for variable, wildcard and negated uses as well as matching literals.
+            let observe_event = ordered
+                && (!event.paths.is_empty()
+                    || !event.commands.is_empty()
+                    || workspace
+                        .law_set
+                        .laws
+                        .iter()
+                        .any(|law| observes_event(&law.program, &event.event)));
+            if observe_event
+                || event.event == "SessionStart"
+                || !event.commands.is_empty()
+                || (is_edit_tool_name(&event.tool) && !event.paths.is_empty())
+            {
+                observations.push(event);
+            }
+        }
+    }
+    let session_entry = if observations.is_empty() {
+        load_session_store_checked(cwd)?.sessions.remove(session_id)
+    } else {
+        Some(observe_session(cwd, session_id, |entry| {
+            for event in observations {
+                if event.event == "SessionStart" {
+                    *entry = SessionEntry::default();
+                }
+                if event.event == "PostToolUse" && is_edit_tool_name(&event.tool) {
+                    entry.edited_files.extend(event.paths.iter().cloned());
+                }
+                if matches!(event.event.as_str(), "PostToolUse" | "PostToolUseFailure") {
+                    // Legacy session_test_run treats an unspecified PostToolUse outcome as ok.
+                    let legacy = if event.status == "fail" { "fail" } else { "ok" };
+                    for cmd in &event.commands {
+                        entry.record_command(cmd, legacy);
+                    }
+                }
+                if ordered {
+                    entry.push_event(event)?;
+                } else {
+                    entry.events.clear();
+                }
+            }
+            Ok(())
+        })?)
+    };
 
     for call in calls.iter_mut() {
-        if let Some(entry) = session_entry {
+        if let Some(entry) = &session_entry {
+            if inject_history {
+                for event in &entry.events {
+                    event.emit(session_id, &mut call.db);
+                }
+            }
             for file in &entry.edited_files {
                 call.db.insert_raw(&RawFact::new(
                     REL_SESSION_EDITED,

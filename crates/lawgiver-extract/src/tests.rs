@@ -826,7 +826,7 @@ run()
         &YamlExtractor::new(),
         "workflow.yml",
         &[
-            "defaults: &base\n  timeout: 10\nitems:\n  - one\n  - two\n",
+            "defaults: &base\n  timeout: 10\nitems:\n  - one\n  - two\nsteps:\n  - run: cargo test\n",
             "bad: [unclosed\n",
         ],
     );
@@ -842,11 +842,21 @@ run()
 
     let hook_info = hook_extractor_info();
     let hook_declared: BTreeSet<&str> = hook_info.emits.iter().map(String::as_str).collect();
-    let hook_db = extract_hook_payload(
-        r#"{"hookEventName":"PreToolUse","toolName":"powershell","workingDirectory":".","sessionId":"s1","sessionEdited":["src/lib.rs"],"sessionTestRun":[{"command":"cargo test","status":"ok"}],"toolArgs":{"command":"git status | sh && eval \"echo ok\"","path":"src/lib.rs"}}"#,
+    let mut hook_db = extract_hook_payload(
+        r#"{"hookEventName":"PreToolUse","toolName":"powershell","workingDirectory":".","sessionId":"s1","sessionEdited":["src/lib.rs"],"sessionTestRun":[{"command":"cargo test","status":"ok"}],"toolArgs":{"command":"Get-Item -Path src; git status | sh && eval \"echo ok\"","path":"src/lib.rs"}}"#,
         None,
     )
     .expect("hook extract");
+    crate::hook::SessionEvent {
+        sequence: 1,
+        event: "PostToolUse".into(),
+        tool: "powershell".into(),
+        call_id: "call-1".into(),
+        paths: vec!["src/lib.rs".into()],
+        commands: vec!["cargo test".into()],
+        status: "ok".into(),
+    }
+    .emit("s1", &mut hook_db);
     let hook_observed: BTreeSet<&str> = hook_db.relation_names().into_iter().collect();
     assert_eq!(hook_observed, hook_declared);
     for rel in &hook_observed {

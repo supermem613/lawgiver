@@ -4,12 +4,16 @@ use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{
     RawValue, RelationDomain, REL_ANCHOR_DECL, REL_DATA_ARRAY_ITEM, REL_DATA_DOC, REL_DATA_FIELD,
     REL_DATA_PARSE_ERROR, REL_DATA_SCALAR, REL_DATA_VALUE, REL_FILE, REL_LINE_COUNT,
+    REL_YAML_COMMAND, REL_YAML_COMMAND_ARG,
 };
 use lawgiver_core::CoreError;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
 use yaml_rust2::scanner::{Marker, Scanner, TScalarStyle, TokenType};
 
 use crate::data_common::{emit_data_documents, emit_data_parse_error, DataKind, SpannedNode};
+use crate::yaml_facts::run::emit_yaml_commands;
+
+mod run;
 
 /// Maximum alias expansion nesting depth to guard against recursive YAML alias bombs.
 const MAX_ALIAS_DEPTH: usize = 32;
@@ -74,6 +78,8 @@ impl YamlExtractor {
                 REL_DATA_SCALAR.into(),
                 REL_DATA_PARSE_ERROR.into(),
                 REL_ANCHOR_DECL.into(),
+                REL_YAML_COMMAND.into(),
+                REL_YAML_COMMAND_ARG.into(),
             ],
         }
     }
@@ -91,7 +97,7 @@ impl Extractor for YamlExtractor {
     }
 
     fn version(&self) -> &str {
-        "3"
+        "4"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -123,9 +129,16 @@ impl Extractor for YamlExtractor {
             return Ok(());
         }
 
-        match parse_yaml_documents(input.source) {
+        let mut runs = facts
+            .wants_any(&[REL_YAML_COMMAND, REL_YAML_COMMAND_ARG])
+            .then(Vec::new);
+        match parse_yaml_documents(input.source, &mut runs) {
             Ok(docs) => {
-                emit_data_documents(input.rel_path, &docs, facts);
+                if let Some(origins) = runs {
+                    emit_yaml_commands(input.source, input.rel_path, &docs, origins, facts);
+                } else {
+                    emit_data_documents(input.rel_path, &docs, facts);
+                }
             }
             Err((line, msg)) => {
                 emit_data_parse_error(input.rel_path, line, &msg, facts);
@@ -162,6 +175,7 @@ type TaggedEntry = (String, &'static str, i64, YamlNode);
 
 struct YamlNode {
     line: i64,
+    origin: run::Origin,
     anchor: Option<String>,
     kind: YamlKind,
 }
@@ -177,16 +191,24 @@ enum YamlKind {
 }
 
 impl YamlNode {
-    fn into_spanned(self) -> SpannedNode {
+    fn into_spanned(self, runs: &mut Option<Vec<run::Origin>>) -> SpannedNode {
         let kind = match self.kind {
             YamlKind::Object(entries) => DataKind::Object(
                 entries
                     .into_iter()
-                    .map(|(k, _, l, v)| (k, l, v.into_spanned()))
+                    .map(|(k, _, l, v)| {
+                        // Preserve resolved field order after alias expansion and key overrides.
+                        if let Some(origins) = runs {
+                            if k == "run" && matches!(v.kind, YamlKind::Str(_)) {
+                                origins.push(v.origin);
+                            }
+                        }
+                        (k, l, v.into_spanned(runs))
+                    })
                     .collect(),
             ),
             YamlKind::Array(items) => {
-                DataKind::Array(items.into_iter().map(YamlNode::into_spanned).collect())
+                DataKind::Array(items.into_iter().map(|v| v.into_spanned(runs)).collect())
             }
             YamlKind::Str(s) => DataKind::Str(s),
             YamlKind::Int(n) => DataKind::Int(n),
@@ -250,7 +272,7 @@ impl YamlTreeBuilder {
     fn push_value(&mut self, anchor_id: usize, mut node: YamlNode, is_merge_key: bool) {
         if anchor_id > 0 {
             node.anchor = self.anchor_name(anchor_id);
-            match clone_node_with_budget(&node, node.line, 0, &mut self.budget) {
+            match clone_node_with_budget(&node, (node.line, 0), 0, &mut self.budget) {
                 Ok(mut stored) => {
                     stored.anchor = None;
                     self.anchors.insert(anchor_id, stored);
@@ -337,6 +359,7 @@ impl MarkedEventReceiver for YamlTreeBuilder {
                 {
                     let node = YamlNode {
                         line,
+                        origin: run::Origin::Inline(0),
                         anchor: None,
                         kind: YamlKind::Array(items),
                     };
@@ -367,6 +390,7 @@ impl MarkedEventReceiver for YamlTreeBuilder {
                         Ok(resolved) => {
                             let node = YamlNode {
                                 line,
+                                origin: run::Origin::Inline(0),
                                 anchor: None,
                                 kind: YamlKind::Object(resolved),
                             };
@@ -391,6 +415,13 @@ impl MarkedEventReceiver for YamlTreeBuilder {
                 let kind = classify_yaml_scalar(&val, style, tag.as_ref());
                 let node = YamlNode {
                     line,
+                    origin: match style {
+                        TScalarStyle::Literal | TScalarStyle::Folded => run::Origin::Block,
+                        TScalarStyle::SingleQuoted | TScalarStyle::DoubleQuoted => {
+                            run::Origin::Inline(mark.col() + 1)
+                        }
+                        _ => run::Origin::Inline(mark.col()),
+                    },
                     anchor: None,
                     kind,
                 };
@@ -404,7 +435,8 @@ impl MarkedEventReceiver for YamlTreeBuilder {
                     ));
                     return;
                 };
-                let expanded = clone_node_with_budget(target, line, 0, &mut self.budget);
+                let expanded =
+                    clone_node_with_budget(target, (line, mark.col()), 0, &mut self.budget);
                 match expanded {
                     Ok(node) => self.push_value(0, node, false),
                     Err(msg) => self.error = Some((line, msg)),
@@ -416,7 +448,7 @@ impl MarkedEventReceiver for YamlTreeBuilder {
 
 fn clone_node_with_budget(
     node: &YamlNode,
-    alias_line: i64,
+    alias: (i64, usize),
     depth: usize,
     budget: &mut ExpansionBudget,
 ) -> Result<YamlNode, String> {
@@ -436,15 +468,15 @@ fn clone_node_with_budget(
         YamlKind::Object(entries) => {
             let mut cloned = Vec::with_capacity(entries.len());
             for (k, key_kind, _, child) in entries {
-                let c = clone_node_with_budget(child, alias_line, depth + 1, budget)?;
-                cloned.push((k.clone(), *key_kind, alias_line, c));
+                let c = clone_node_with_budget(child, alias, depth + 1, budget)?;
+                cloned.push((k.clone(), *key_kind, alias.0, c));
             }
             YamlKind::Object(cloned)
         }
         YamlKind::Array(items) => {
             let mut cloned = Vec::with_capacity(items.len());
             for item in items {
-                cloned.push(clone_node_with_budget(item, alias_line, depth + 1, budget)?);
+                cloned.push(clone_node_with_budget(item, alias, depth + 1, budget)?);
             }
             YamlKind::Array(cloned)
         }
@@ -455,7 +487,8 @@ fn clone_node_with_budget(
         YamlKind::Null => YamlKind::Null,
     };
     Ok(YamlNode {
-        line: alias_line,
+        line: alias.0,
+        origin: run::Origin::Alias(alias.1),
         anchor: None,
         kind,
     })
@@ -471,7 +504,8 @@ fn apply_merge_value(
         YamlKind::Object(src_entries) => {
             for (k, key_kind, _, v) in src_entries {
                 budget.charge(k.len())?;
-                let cloned = clone_node_with_budget(v, merge_line, 0, budget)?;
+                let cloned =
+                    clone_node_with_budget(v, (merge_line, merge_node.origin.column()), 0, budget)?;
                 entries.push((k.clone(), *key_kind, merge_line, cloned));
             }
         }
@@ -481,7 +515,12 @@ fn apply_merge_value(
                 if let YamlKind::Object(src_entries) = &item.kind {
                     for (k, key_kind, _, v) in src_entries {
                         budget.charge(k.len())?;
-                        let cloned = clone_node_with_budget(v, merge_line, 0, budget)?;
+                        let cloned = clone_node_with_budget(
+                            v,
+                            (merge_line, item.origin.column()),
+                            0,
+                            budget,
+                        )?;
                         entries.push((k.clone(), *key_kind, merge_line, cloned));
                     }
                 }
@@ -599,7 +638,10 @@ fn parse_yaml_float(val: &str) -> bool {
     (val.contains('.') || val.contains('e') || val.contains('E')) && val.parse::<f64>().is_ok()
 }
 
-fn parse_yaml_documents(source: &str) -> Result<Vec<SpannedNode>, (i64, String)> {
+fn parse_yaml_documents(
+    source: &str,
+    runs: &mut Option<Vec<run::Origin>>,
+) -> Result<Vec<SpannedNode>, (i64, String)> {
     let anchor_names = collect_anchor_names(source);
     let mut parser = Parser::new_from_str(source);
     let mut builder = YamlTreeBuilder::new(anchor_names);
@@ -613,7 +655,7 @@ fn parse_yaml_documents(source: &str) -> Result<Vec<SpannedNode>, (i64, String)>
     Ok(builder
         .docs
         .into_iter()
-        .map(YamlNode::into_spanned)
+        .map(|node| node.into_spanned(runs))
         .collect())
 }
 
@@ -682,6 +724,223 @@ jobs:
                         RawValue::str("build"),
                         RawValue::str("jobs.build"),
                         RawValue::str("object"),
+                    ]
+        }));
+    }
+
+    #[test]
+    fn yaml_command_emits_actual_run_commands_not_quoted_mentions() {
+        let src = "\
+steps:
+  - description: \"echo hello\"
+  - run: echo \"hello world\" && cargo test --workspace
+";
+        let facts = extract("workflow.yml", src);
+
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[1].run"),
+                        RawValue::int(3),
+                        RawValue::int(10),
+                        RawValue::int(0),
+                        RawValue::str("echo"),
+                        RawValue::str("static"),
+                    ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND_ARG
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[1].run"),
+                        RawValue::int(0),
+                        RawValue::int(0),
+                        RawValue::str("hello world"),
+                    ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[1].run"),
+                        RawValue::int(3),
+                        RawValue::int(32),
+                        RawValue::int(1),
+                        RawValue::str("cargo"),
+                        RawValue::str("static"),
+                    ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND_ARG
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[1].run"),
+                        RawValue::int(1),
+                        RawValue::int(0),
+                        RawValue::str("test"),
+                    ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND_ARG
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[1].run"),
+                        RawValue::int(1),
+                        RawValue::int(1),
+                        RawValue::str("--workspace"),
+                    ]
+        }));
+
+        let mut sink = FactSink::new(&|rel| rel == REL_YAML_COMMAND || rel == REL_YAML_COMMAND_ARG);
+        YamlExtractor::new()
+            .extract(
+                &ExtractInput {
+                    rel_path: "workflow.yml",
+                    abs_path: Path::new("workflow.yml"),
+                    source: src,
+                    content_hash: "h",
+                },
+                &mut sink,
+            )
+            .expect("extract yaml");
+        let demanded = sink.into_facts();
+        assert!(demanded
+            .iter()
+            .all(|f| { f.relation == REL_YAML_COMMAND || f.relation == REL_YAML_COMMAND_ARG }));
+        assert!(demanded.iter().any(|f| f.relation == REL_YAML_COMMAND));
+    }
+
+    #[test]
+    fn yaml_command_handles_block_locations_comments_and_dynamic_unknown() {
+        let src = "\
+steps:
+  - run: |
+      echo \"hello world\"
+      # echo comment
+      cargo test --workspace
+  - run: echo $HOME
+  - run: \"# echo quoted text\"
+";
+        let facts = extract("workflow.yml", src);
+
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[0].run"),
+                        RawValue::int(3),
+                        RawValue::int(7),
+                        RawValue::int(0),
+                        RawValue::str("echo"),
+                        RawValue::str("static"),
+                    ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[0].run"),
+                        RawValue::int(5),
+                        RawValue::int(7),
+                        RawValue::int(1),
+                        RawValue::str("cargo"),
+                        RawValue::str("static"),
+                    ]
+        }));
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[1].run"),
+                        RawValue::int(6),
+                        RawValue::int(10),
+                        RawValue::int(0),
+                        RawValue::str("echo"),
+                        RawValue::str("unknown"),
+                    ]
+        }));
+        assert!(!facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND && f.args.get(1) == Some(&RawValue::str("steps[2].run"))
+        }));
+        assert!(!facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND_ARG && f.args.get(4) == Some(&RawValue::str("comment"))
+        }));
+    }
+
+    #[test]
+    fn yaml_command_folded_line_and_column() {
+        let facts = extract("ci.yml", "run: &cmd >-\n  echo ready;\n  cargo test\n");
+        assert!(
+            facts.iter().any(|f| f.relation == REL_YAML_COMMAND
+                && f.args[2..]
+                    == [
+                        RawValue::int(3),
+                        RawValue::int(3),
+                        RawValue::int(1),
+                        RawValue::str("cargo"),
+                        RawValue::str("static")
+                    ]),
+            "{facts:?}"
+        );
+    }
+
+    #[test]
+    fn yaml_command_parameter_expansion_is_not_a_command_list() {
+        let facts = extract("ci.yml", "run: echo ${VALUE:-x; cargo test; y}\n");
+        let commands: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == REL_YAML_COMMAND)
+            .map(|f| &f.args[5..])
+            .collect();
+        assert_eq!(
+            commands,
+            vec![&[RawValue::str("echo"), RawValue::str("unknown")][..]]
+        );
+    }
+
+    #[test]
+    fn yaml_command_inherited_segments_use_the_alias_marker() {
+        let facts = extract("ci.yml", "cmd: &x echo ready; cargo test\nrun:\n  *x\n");
+        let positions: Vec<_> = facts
+            .iter()
+            .filter(|f| f.relation == REL_YAML_COMMAND)
+            .map(|f| &f.args[2..4])
+            .collect();
+        assert_eq!(
+            positions,
+            vec![&[RawValue::int(3), RawValue::int(3)][..]; 2]
+        );
+    }
+
+    #[test]
+    fn yaml_command_resolves_alias_at_reference() {
+        let src = "\
+cmd: &cmd echo hello
+steps:
+  - run: *cmd
+";
+        let facts = extract("workflow.yml", src);
+
+        assert!(facts.iter().any(|f| {
+            f.relation == REL_YAML_COMMAND
+                && f.args
+                    == vec![
+                        RawValue::str("workflow.yml"),
+                        RawValue::str("steps[0].run"),
+                        RawValue::int(3),
+                        RawValue::int(10),
+                        RawValue::int(0),
+                        RawValue::str("echo"),
+                        RawValue::str("static"),
                     ]
         }));
     }

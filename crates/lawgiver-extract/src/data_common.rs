@@ -78,6 +78,15 @@ pub(crate) fn emit_data_parse_error(
 }
 
 pub(crate) fn emit_data_documents(rel_path: &str, docs: &[SpannedNode], facts: &mut FactSink<'_>) {
+    emit_documents_with_fields(rel_path, docs, facts, &mut |_, _, _, _, _| {});
+}
+
+pub(crate) fn emit_documents_with_fields(
+    rel_path: &str,
+    docs: &[SpannedNode],
+    facts: &mut FactSink<'_>,
+    field: &mut impl FnMut(&str, &str, i64, &SpannedNode, &mut FactSink<'_>),
+) {
     for (doc_idx, doc) in docs.iter().enumerate() {
         let (root_node_path, wildcard_prefix) = if doc_idx == 0 {
             ("$".to_owned(), String::new())
@@ -96,7 +105,14 @@ pub(crate) fn emit_data_documents(rel_path: &str, docs: &[SpannedNode], facts: &
             ]
         });
 
-        emit_node(rel_path, &root_node_path, &wildcard_prefix, doc, facts);
+        emit_node(
+            rel_path,
+            &root_node_path,
+            &wildcard_prefix,
+            doc,
+            facts,
+            field,
+        );
     }
 }
 
@@ -128,6 +144,7 @@ fn emit_node(
     wildcard_path: &str,
     node: &SpannedNode,
     facts: &mut FactSink<'_>,
+    field: &mut impl FnMut(&str, &str, i64, &SpannedNode, &mut FactSink<'_>),
 ) {
     if let Some(anchor) = &node.anchor {
         facts.push(REL_ANCHOR_DECL, || {
@@ -161,7 +178,15 @@ fn emit_node(
                     ]
                 });
 
-                emit_node(rel_path, &child_node_path, &child_wildcard, child, facts);
+                field(key, &child_node_path, *key_line, child, facts);
+                emit_node(
+                    rel_path,
+                    &child_node_path,
+                    &child_wildcard,
+                    child,
+                    facts,
+                    field,
+                );
             }
         }
         DataKind::Array(items) => {
@@ -179,7 +204,14 @@ fn emit_node(
                     ]
                 });
 
-                emit_node(rel_path, &item_node_path, &item_wildcard, item, facts);
+                emit_node(
+                    rel_path,
+                    &item_node_path,
+                    &item_wildcard,
+                    item,
+                    facts,
+                    field,
+                );
             }
         }
         DataKind::Str(s) => {

@@ -2505,6 +2505,121 @@ violation(F, L, C, T) :- suppression(F, L, C, T).
 }
 
 #[test]
+fn ordered_session_events_require_a_fresh_completed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let laws = dir.path().join(".lawgiver/laws");
+    fs::create_dir_all(&laws).unwrap();
+    fs::write(
+        laws.join("hooks.dl"),
+        include_str!("../../../examples/hooks.dl"),
+    )
+    .unwrap();
+    let send = |payload: Value| {
+        let path = dir.path().join("call.json");
+        fs::write(&path, payload.to_string()).unwrap();
+        let out = Command::new(bin())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .arg("-C")
+            .arg(dir.path())
+            .args(["hook", "-U", "-f", "claude", "-i"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        parse_json(&String::from_utf8(out.stdout).unwrap())
+    };
+    let edit = || {
+        send(
+            serde_json::json!({"hookEventName":"PostToolUse","sessionId":"s","toolName":"edit","toolArgs":{"path":"src/a.rs"}}),
+        )
+    };
+    let stop = || send(serde_json::json!({"hookEventName":"Stop","sessionId":"s"}));
+    let run = |event: &str, id: &str, status: Value| {
+        send(
+            serde_json::json!({"hookEventName":event,"sessionId":"s","toolName":"bash","tool_use_id":id,
+            "toolArgs":{"command":"cargo test --workspace"},"tool_response":status}),
+        )
+    };
+    let start = |id| run("PreToolUse", id, Value::Null);
+    let finish = |id| run("PostToolUse", id, serde_json::json!({"exit_code":0}));
+    start("early");
+    finish("early");
+    edit();
+    assert_eq!(stop()["decision"], "block", "pass before edit");
+    start("overlap");
+    edit();
+    finish("overlap");
+    assert_eq!(stop()["decision"], "block", "edit during run");
+    start("unknown");
+    run("PostToolUse", "unknown", Value::Null);
+    finish("unmatched");
+    assert_eq!(stop()["decision"], "block", "missing result or start");
+    start("failed");
+    run("PostToolUseFailure", "failed", Value::Null);
+    assert_eq!(stop()["decision"], "block", "failed result");
+    for event in ["PreToolUse", "PostToolUse"] {
+        send(
+            serde_json::json!({"hookEventName":event,"sessionId":"s","toolName":"bash",
+            "toolCallId":"masked","toolArgs":{"command":"cargo test\ntrue"},"toolResponse":{"exitCode":0}}),
+        );
+    }
+    assert_eq!(
+        stop()["decision"],
+        "block",
+        "exit code belongs to a later command"
+    );
+    start("fresh");
+    finish("fresh");
+    assert_eq!(stop(), serde_json::json!({}));
+    let state = fs::read_dir(home.path().join(".lawgiver/state"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("session-state.json");
+    let history = parse_json(&fs::read_to_string(&state).unwrap());
+    let events = history["sessions"]["s"]["events"].as_array().unwrap();
+    assert_eq!(events.last().unwrap()["event"], "PostToolUse");
+    assert_eq!(events.last().unwrap()["callId"], "fresh");
+    edit();
+    assert_eq!(stop()["decision"], "block", "repeat edit of the same file");
+    send(serde_json::json!({"hookEventName":"SessionStart","sessionId":"s"}));
+    assert_eq!(stop(), serde_json::json!({}));
+    edit();
+    start("");
+    finish("");
+    assert_eq!(stop()["decision"], "block", "missing host identity");
+    for event in ["PreToolUse", "PostToolUse"] {
+        send(
+            serde_json::json!({"hookEventName":event,"sessionId":"s","isError":true,
+            "toolCalls":[{"toolCallId":"batch","toolName":"bash","toolArgs":{"command":"cargo test"},
+                          "toolResponse":{"exitCode":0}}]}),
+        );
+    }
+    assert_eq!(
+        stop()["decision"],
+        "block",
+        "failed batch cannot establish success"
+    );
+
+    fs::write(
+        laws.join("history.dl"),
+        r#"@law hook/observe-stop
+@severity error
+@message "Observed stop"
+@lang hook
+violation("<hook>", 1, 1, E) :- session_event(_, _, E, _, _), E = "Stop".
+"#,
+    )
+    .unwrap();
+    send(serde_json::json!({"hookEventName":"SessionStart","sessionId":"s"}));
+    assert_eq!(stop()["decision"], "block", "a variable can observe Stop");
+}
+
+#[test]
 fn stateful_session_lifecycle_and_git_diff_scoped_laws_work_end_to_end() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();

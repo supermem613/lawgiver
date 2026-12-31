@@ -128,6 +128,63 @@ jobs:
 expect_lines = [3]
 
 [[case]]
+name = "a test command must belong to the job and be statically identifiable"
+law = "yaml/ci-required-test-step"
+file = ".github/workflows/ci.yml"
+code = '''
+jobs:
+  mention:
+    steps:
+      - run: echo "please run cargo test today"
+  expression:
+    steps:
+      - run: ${{ inputs.runner }} cargo test
+  static:
+    steps:
+      - run: |
+          echo "start"
+          cargo test --workspace
+  comment:
+    steps:
+      - run: |
+          echo done # npm test
+'''
+expect_lines = [2, 5, 13]
+
+[[case]]
+name = "comments, multiline strings, here documents and empty arguments are not test steps"
+law = "yaml/ci-required-test-step"
+file = ".github/workflows/ci.yml"
+code = '''
+jobs:
+  comment:
+    steps:
+      - run: |
+          echo ok # ignore ; cargo test
+  string:
+    steps:
+      - run: |
+          echo "start
+          npm test
+          end"
+  data:
+    steps:
+      - run: |
+          cat <<END
+          go test
+          END
+  empty:
+    steps:
+      - run: cargo "" test
+  folded:
+    steps:
+      - run: >-
+          cargo test
+          --workspace
+'''
+expect_lines = [2, 6, 12, 18]
+
+[[case]]
 name = "passes ci job whose test step arrives through yaml anchor alias"
 law = "yaml/ci-required-test-step"
 file = ".github/workflows/ci.yml"

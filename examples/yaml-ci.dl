@@ -52,12 +52,19 @@ violation(File, Line, 1, Uses) :-
 @fix "Add a step running the test suite (cargo test, npm test, pytest, or go test) to this job."
 @lang yaml
 
+test_command(File, Path) :-
+    yaml_command(File, Path, _, _, _, "pytest", "static").
+
+test_command(File, Path) :-
+    yaml_command(File, Path, _, _, Segment, Tool, "static"),
+    matches(Tool, "^(cargo|npm|go)$"),
+    yaml_command_arg(File, Path, Segment, 0, "test").
+
 job_runs_tests(File, JobPath) :-
     data_field(File, _, JobPath, "steps", StepsPath, "array"),
     data_array_item(File, _, StepsPath, _, StepPath, "object"),
     data_field(File, _, StepPath, "run", RunPath, "string"),
-    data_scalar(File, _, RunPath, Cmd, "string"),
-    matches(Cmd, "(^|[\\s;&|])(cargo\\s+test|npm\\s+test|pytest|go\\s+test)($|[\\s;&|])").
+    test_command(File, RunPath).
 
 violation(File, Line, 1, JobName) :-
     matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
