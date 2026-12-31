@@ -376,7 +376,14 @@ fn resolve_import_target(
     if clean_spec.is_empty() {
         return None;
     }
-    let js_ts = is_js_ts_path(from_file);
+    let ext = from_file.rsplit_once('.').map(|(_, ext)| ext);
+    let ts = matches!(ext, Some("ts" | "tsx" | "mts" | "cts"));
+    let js_ts = ts || matches!(ext, Some("js" | "jsx" | "mjs" | "cjs"));
+    let lookup = if js_ts {
+        FileLookup::Js
+    } else {
+        FileLookup::Other
+    };
     if !js_ts && known_files.contains(clean_spec) {
         return Some(clean_spec.to_string());
     }
@@ -391,7 +398,8 @@ fn resolve_import_target(
         if js_ts && matches!(clean_spec.rsplit('/').next(), Some("" | "." | "..")) {
             return match_js_ts_index(&candidate, known_files);
         }
-        return match_known_file(&candidate, known_files, js_ts);
+        let relative = if ts { FileLookup::TsRelative } else { lookup };
+        return match_known_file(&candidate, known_files, relative);
     }
 
     if let Some((rule, wildcard)) = select_alias(clean_spec, aliases) {
@@ -403,7 +411,7 @@ fn resolve_import_target(
                 }
                 _ => normalize_rel_join("", target),
             }?;
-            match_known_file(&path, known_files, js_ts)
+            match_known_file(&path, known_files, lookup)
         });
         if hit.is_some() || js_ts {
             return hit;
@@ -424,12 +432,12 @@ fn resolve_import_target(
 
     if !base_dir.is_empty() {
         let sibling = normalize_rel_join(base_dir, clean_spec)?;
-        if let Some(hit) = match_known_file(&sibling, known_files, js_ts) {
+        if let Some(hit) = match_known_file(&sibling, known_files, lookup) {
             return Some(hit);
         }
     }
 
-    match_known_file(clean_spec, known_files, js_ts)
+    match_known_file(clean_spec, known_files, lookup)
 }
 
 fn is_rust_path(path: &str) -> bool {
@@ -528,11 +536,11 @@ fn split_rust_crate_root(path: &str) -> (&str, &str) {
     ("", path)
 }
 
-fn is_js_ts_path(path: &str) -> bool {
-    matches!(
-        path.rsplit_once('.').map(|(_, ext)| ext),
-        Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileLookup {
+    TsRelative,
+    Js,
+    Other,
 }
 
 fn normalize_rel_join(base_dir: &str, rel: &str) -> Option<String> {
@@ -556,27 +564,39 @@ fn normalize_rel_join(base_dir: &str, rel: &str) -> Option<String> {
 fn match_known_file(
     candidate: &str,
     known_files: &BTreeSet<String>,
-    js_ts: bool,
+    lookup: FileLookup,
 ) -> Option<String> {
-    if known_files.contains(candidate) {
+    let source_first = lookup == FileLookup::TsRelative;
+    if !source_first && known_files.contains(candidate) {
         return Some(candidate.to_string());
     }
-    // TypeScript ESM imports often use `.js`/`.jsx`/`.mjs`/`.cjs` specifiers targeting `.ts`/`.tsx`/`.mts`/`.cts`.
-    for (js_ext, ts_exts) in [
-        (".js", &[".ts", ".tsx"][..]),
-        (".jsx", &[".tsx", ".ts"][..]),
-        (".mjs", &[".mts"][..]),
-        (".cjs", &[".cts"][..]),
-    ] {
-        if let Some(stem) = candidate.strip_suffix(js_ext) {
-            for ts_ext in ts_exts {
-                let mapped = format!("{stem}{ts_ext}");
-                if known_files.contains(&mapped) {
-                    return Some(mapped);
-                }
+    // Relative TypeScript imports can name the JS output even when both files exist.
+    let (stem, ext) = candidate.rsplit_once('.').unwrap_or((candidate, ""));
+    let (sources, alternate): (&[&str], Option<&str>) = match ext {
+        "js" => (&["ts", "tsx"], Some("jsx")),
+        "jsx" => (&["tsx", "ts"], Some("js")),
+        "mjs" => (&["mts"], None),
+        "cjs" => (&["cts"], None),
+        _ => (&[], None),
+    };
+    for source in sources {
+        let mapped = format!("{stem}.{source}");
+        if known_files.contains(&mapped) {
+            return Some(mapped);
+        }
+    }
+    if source_first {
+        if known_files.contains(candidate) {
+            return Some(candidate.to_string());
+        }
+        if let Some(ext) = alternate {
+            let path = format!("{stem}.{ext}");
+            if known_files.contains(&path) {
+                return Some(path);
             }
         }
     }
+    let js_ts = lookup != FileLookup::Other;
     // TypeScript requires an explicit extension for ESM and CommonJS variants.
     // Guessing one here can hide the next target in a paths mapping.
     let suffixes: &[&str] = if js_ts {
@@ -712,21 +732,16 @@ mod tests {
         assert_eq!(cycles.len(), 2);
     }
 
-    #[test]
-    fn resolves_explicit_js_directories_only_to_indexes() {
+    fn assert_resolved_imports(
+        files: &[&str],
+        imports: &[(&str, &str)],
+        expected: &[(&str, &str)],
+    ) {
         let mut db = FactDatabase::new();
-        for file in ["index.ts", "ui.ts", "ui/index.tsx", "leaf.js"] {
+        for &file in files {
             db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(file)]));
         }
-        for (from, spec) in [
-            ("app.ts", "./ui/"),
-            ("main.js", "./ui"),
-            ("ui/view.ts", "."),
-            ("ui/sub/view.ts", ".."),
-            ("ui/root.ts", "../"),
-            ("ui/parent.ts", "./sub/.."),
-            ("other.js", "./leaf/"),
-        ] {
+        for &(from, spec) in imports {
             db.insert_raw(&RawFact::new(REL_REPO_FILE, vec![RawValue::str(from)]));
             db.insert_raw(&RawFact::new(
                 REL_IMPORT,
@@ -747,16 +762,66 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            edges,
-            BTreeSet::from([
+        assert_eq!(edges, expected.iter().copied().collect());
+    }
+
+    #[test]
+    fn substitutes_relative_js_extensions_for_typescript_importers() {
+        assert_resolved_imports(
+            &[
+                "panel.ts",
+                "panel.tsx",
+                "panel.js",
+                "panel.jsx",
+                "esm.mts",
+                "esm.mjs",
+                "lib.cts",
+                "lib.cjs",
+                "view.jsx",
+                "util.js",
+            ],
+            &[
+                ("app.ts", "./panel.js"),
+                ("app.js", "./panel.js"),
+                ("app.tsx", "./panel.jsx"),
+                ("app.mts", "./esm.mjs"),
+                ("app.cts", "./lib.cjs"),
+                ("app.ts", "./view.js"),
+                ("app.ts", "./util.jsx"),
+            ],
+            &[
+                ("app.ts", "panel.ts"),
+                ("app.js", "panel.js"),
+                ("app.tsx", "panel.tsx"),
+                ("app.mts", "esm.mts"),
+                ("app.cts", "lib.cts"),
+                ("app.ts", "view.jsx"),
+                ("app.ts", "util.js"),
+            ],
+        );
+    }
+
+    #[test]
+    fn resolves_explicit_js_directories_only_to_indexes() {
+        assert_resolved_imports(
+            &["index.ts", "ui.ts", "ui/index.tsx", "leaf.js"],
+            &[
+                ("app.ts", "./ui/"),
+                ("main.js", "./ui"),
+                ("ui/view.ts", "."),
+                ("ui/sub/view.ts", ".."),
+                ("ui/root.ts", "../"),
+                ("ui/parent.ts", "./sub/.."),
+                ("other.js", "./leaf/"),
+            ],
+            &[
                 ("app.ts", "ui/index.tsx"),
                 ("main.js", "ui.ts"),
                 ("ui/view.ts", "ui/index.tsx"),
                 ("ui/sub/view.ts", "ui/index.tsx"),
                 ("ui/root.ts", "index.ts"),
                 ("ui/parent.ts", "ui/index.tsx"),
-            ])
+            ],
         );
     }
 
