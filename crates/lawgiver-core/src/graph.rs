@@ -405,13 +405,18 @@ fn resolve_import_target(
     if let Some((rule, wildcard)) = select_alias(clean_spec, aliases) {
         // Missing files permit fallback within this key, never to another key.
         let hit = rule.targets.iter().find_map(|target| {
-            let path = match (wildcard, target.split_once('*')) {
-                (Some(capture), Some((pre, post))) => {
-                    normalize_rel_join("", &format!("{pre}{capture}{post}"))
-                }
-                _ => normalize_rel_join("", target),
-            }?;
-            match_known_file(&path, known_files, lookup)
+            let expanded = match (wildcard, target.split_once('*')) {
+                (Some(capture), Some((pre, post))) => Some(format!("{pre}{capture}{post}")),
+                _ => None,
+            };
+            let target = expanded.as_deref().unwrap_or(target);
+            let path = normalize_rel_join("", target)?;
+            // Unlike relative imports, an expanded alias ending in "/." still tries files first.
+            if js_ts && target.ends_with('/') {
+                match_js_ts_index(&path, known_files)
+            } else {
+                match_known_file(&path, known_files, lookup)
+            }
         });
         if hit.is_some() || js_ts {
             return hit;
@@ -734,6 +739,7 @@ mod tests {
 
     fn assert_resolved_imports(
         files: &[&str],
+        aliases: &[PathAliasRule],
         imports: &[(&str, &str)],
         expected: &[(&str, &str)],
     ) {
@@ -749,7 +755,7 @@ mod tests {
             ));
         }
 
-        compute_import_graph(&mut db, &[], |rel| rel == REL_IMPORT_RESOLVED);
+        compute_import_graph(&mut db, aliases, |rel| rel == REL_IMPORT_RESOLVED);
 
         let edges: BTreeSet<_> = db
             .relation(REL_IMPORT_RESOLVED)
@@ -780,6 +786,7 @@ mod tests {
                 "view.jsx",
                 "util.js",
             ],
+            &[],
             &[
                 ("app.ts", "./panel.js"),
                 ("app.js", "./panel.js"),
@@ -805,6 +812,7 @@ mod tests {
     fn resolves_explicit_js_directories_only_to_indexes() {
         assert_resolved_imports(
             &["index.ts", "ui.ts", "ui/index.tsx", "leaf.js"],
+            &[],
             &[
                 ("app.ts", "./ui/"),
                 ("main.js", "./ui"),
@@ -821,6 +829,44 @@ mod tests {
                 ("ui/sub/view.ts", "ui/index.tsx"),
                 ("ui/root.ts", "index.ts"),
                 ("ui/parent.ts", "ui/index.tsx"),
+            ],
+        );
+    }
+
+    #[test]
+    fn resolves_directory_aliases_after_wildcard_expansion() {
+        assert_resolved_imports(
+            &["ui.ts", "ui/index.ts", "leaf.ts", "fallback.ts"],
+            &[
+                PathAliasRule {
+                    pattern: "@ui".into(),
+                    targets: vec!["./ui/".into()],
+                },
+                PathAliasRule {
+                    pattern: "@dir/*".into(),
+                    targets: vec!["./*/".into(), "./fallback".into()],
+                },
+                PathAliasRule {
+                    pattern: "@lib/*".into(),
+                    targets: vec!["./*".into()],
+                },
+            ],
+            &[
+                ("exact.ts", "@ui"),
+                ("target.ts", "@dir/ui"),
+                ("capture.js", "@lib/ui/"),
+                ("missing.ts", "@lib/leaf/"),
+                ("next.ts", "@dir/leaf"),
+                ("plain.ts", "@lib/ui"),
+                ("dot.ts", "@lib/ui/."),
+            ],
+            &[
+                ("exact.ts", "ui/index.ts"),
+                ("target.ts", "ui/index.ts"),
+                ("capture.js", "ui/index.ts"),
+                ("next.ts", "fallback.ts"),
+                ("plain.ts", "ui.ts"),
+                ("dot.ts", "ui.ts"),
             ],
         );
     }
