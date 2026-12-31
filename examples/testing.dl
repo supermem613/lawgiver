@@ -56,20 +56,20 @@ violation(File, 1, 1, Spec) :-
 @message "golden_paths.json contains malformed JSON."
 @fix "Fix the JSON syntax error in golden_paths.json."
 @lang json
+@file "golden_paths.json"
 
 violation(File, 1, 1, Error) :-
-    data_parse_error(File, _, Error),
-    matches(File, "(^|/)golden_paths\\.json$").
+    data_parse_error(File, _, Error).
 
 @law testing/golden-registry-no-missing-files
 @severity error
 @message "File referenced by golden_paths.json does not exist on disk."
 @fix "Update golden_paths.json or restore the missing referenced file."
 @lang json
+@file "golden_paths.json"
 
 violation(File, 1, 1, RefPath) :-
     data_value(File, KeyPath, RefPath),
-    matches(File, "(^|/)golden_paths\\.json$"),
     matches(KeyPath, "^(core_paths\\[\\]|guard_paths\\[\\]|paths\\[\\]\\.(spec_module|owner_files\\[\\]|entry_points\\[\\]|drift_watch_files\\[\\]))$"),
     !repo_file(RefPath).
 
@@ -78,19 +78,19 @@ violation(File, 1, 1, RefPath) :-
 @message "golden_paths.json must list itself inside guard_paths."
 @fix "Add \"golden_paths.json\" to guard_paths in golden_paths.json."
 @lang json
+@file "golden_paths.json"
 
 violation(File, 1, 1, "golden_paths.json") :-
     file(File, "json"),
-    matches(File, "(^|/)golden_paths\\.json$"),
     !data_value(File, "guard_paths[]", "golden_paths.json").
 
 @law testing/no-profile-retries
 @severity warning
 @lang toml
+@file ".config/nextest.toml"
 @message "The CI profile retries tests."
 @fix "Set retries to zero in the nextest CI profile."
 
 violation(File, Line, 1, Value) :-
     data_scalar(File, Line, "profile.ci.retries", Value, "int"),
-    File == ".config/nextest.toml",
     Value != "0".

@@ -22,9 +22,11 @@ None of these extractors embed hardcoded prose rules, skill schemas, or manifest
 - `text_link(File, Line, Label, Target, ResolvedPath)`: Local links and `@path` includes. Use `!repo_file(ResolvedPath)` to catch dead links.
 - `text_code_span(File, Line, Text)` and `text_fence(File, Line, Indent, Lang, Content)`: Inline code spans and fenced code blocks.
 - `text_section(File, Line, Heading)` and `text_paragraph(File, Line, Hash, Text)`: Active headings and normalized paragraphs.
-- Combine `text_*` relations with `glob_match(File, "**/SKILL.md")` to scope laws cleanly. Run `lawgiver doctor` to catch `W110` contradictions where guidance docs recommend a command blocked by an active hook law.
+- Use `@lang text` and `@file "SKILL.md"` for skill files at any depth. Run `lawgiver doctor` to catch `W110` contradictions where guidance docs recommend a command blocked by an active hook law.
 
-### Example prose law: ban em-dashes and placeholders in docs
+### Example prose law: check only Markdown
+
+`@file "*.md" nocase` includes `.md` and `.MD` but excludes `.mdx`, `.txt`, and `.rst`. Omit it to check all text formats. See [file selectors](../LAW-AUTHORING.md#select-files-without-a-regular-expression) for exact names and paths.
 
 ```prolog
 @law docs/no-em-dash-in-prose
@@ -32,6 +34,7 @@ None of these extractors embed hardcoded prose rules, skill schemas, or manifest
 @message "Do not use em-dashes in documentation prose."
 @fix "Replace the em-dash with a period, comma, colon, or spaced hyphen."
 @lang text
+@file "*.md" nocase
 
 violation(File, Line, 1, "em-dash") :-
     text_line(File, Line, _, Text),
@@ -75,6 +78,8 @@ violation(File, Line, 1, Target) :-
 ```
 
 ## Testing Prose and Structured Data Laws
+
+For a scoped law, set a matching `file` for a positive case. Repeat the same input with a nonmatching `file` and expect a pass. The test runner does not invent a path that matches `@file`.
 
 `@lang text` defaults to `docs/case.md`, `@lang json` to `data/case.json`, `@lang yaml` to `data/case.yml`, and `@lang toml` to `data/case.toml`. Cases can also declare `changed_files = ["M:src/app.rs"]` and `[case.changed_lines]` to unit-test git diff drift-lock laws without running git. Set top-level `file` when all cases in a suite target one named path, and add `min_precision` / `min_recall` for false-positive boundary suites:
 

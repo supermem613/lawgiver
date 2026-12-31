@@ -14,14 +14,13 @@ violation(File, Line, 1, Error) :-
 @message "Cargo.toml specifies an unpinned wildcard (*) dependency version."
 @fix "Replace '*' with an explicit semver version requirement."
 @lang toml
+@file "Cargo.toml"
 
 cargo_dep_table(File, TablePath) :-
-    matches(File, "(^|/)Cargo\\.toml$"),
     data_field(File, _, "$", Key, TablePath, "object"),
     matches(Key, "^(dependencies|dev-dependencies|build-dependencies)$").
 
 cargo_dep_table(File, TablePath) :-
-    matches(File, "(^|/)Cargo\\.toml$"),
     data_field(File, _, "workspace", "dependencies", TablePath, "object").
 
 violation(File, Line, 1, DepName) :-
@@ -40,6 +39,7 @@ violation(File, Line, 1, DepName) :-
 @message "Cargo.toml git dependency is not pinned to a rev or tag."
 @fix "Add an explicit rev = \"<sha>\" or tag = \"<tag>\" to the git dependency."
 @lang toml
+@file "Cargo.toml"
 
 has_git_pin(File, DepPath) :-
     data_field(File, _, DepPath, "rev", _, "string").
@@ -48,7 +48,6 @@ has_git_pin(File, DepPath) :-
     data_field(File, _, DepPath, "tag", _, "string").
 
 violation(File, Line, 1, DepPath) :-
-    matches(File, "(^|/)Cargo\\.toml$"),
     data_field(File, Line, DepPath, "git", _, "string"),
     !has_git_pin(File, DepPath).
 
@@ -57,6 +56,7 @@ violation(File, Line, 1, DepPath) :-
 @message "Cargo.toml [package] table must declare both edition and license."
 @fix "Set package.edition and package.license (or license-file) in Cargo.toml."
 @lang toml
+@file "Cargo.toml"
 
 has_edition(File) :-
     data_field(File, _, "package", "edition", _, _).
@@ -68,12 +68,10 @@ has_license(File) :-
     data_field(File, _, "package", "license-file", _, _).
 
 violation(File, Line, 1, "missing package.edition") :-
-    matches(File, "(^|/)Cargo\\.toml$"),
     data_field(File, Line, "$", "package", "package", "object"),
     !has_edition(File).
 
 violation(File, Line, 1, "missing package.license") :-
-    matches(File, "(^|/)Cargo\\.toml$"),
     data_field(File, Line, "$", "package", "package", "object"),
     !has_license(File).
 
@@ -82,9 +80,9 @@ violation(File, Line, 1, "missing package.license") :-
 @message "Cargo.toml [[bin]] entry references a source path that does not exist relative to the manifest directory."
 @fix "Fix the [[bin]] path or restore the missing entry-point file."
 @lang toml
+@file "Cargo.toml"
 
 violation(File, Line, 1, Resolved) :-
-    matches(File, "(^|/)Cargo\\.toml$"),
     data_array_item(File, _, "bin", _, EntryPath, "object"),
     data_field(File, Line, EntryPath, "path", PathNode, "string"),
     data_scalar(File, _, PathNode, BinPath, "string"),
@@ -96,9 +94,9 @@ violation(File, Line, 1, Resolved) :-
 @message "pyproject.toml dependency omits a version specifier."
 @fix "Add an explicit version bound (such as >=, ~=, or ==) to the dependency."
 @lang toml
+@file "pyproject.toml"
 
 violation(File, Line, 1, Spec) :-
-    matches(File, "(^|/)pyproject\\.toml$"),
     data_field(File, _, "project", "dependencies", DepsPath, "array"),
     data_array_item(File, Line, DepsPath, _, ItemPath, "string"),
     data_scalar(File, _, ItemPath, Spec, "string"),
@@ -107,6 +105,7 @@ violation(File, Line, 1, Spec) :-
 @law workspace/inherit-lints
 @severity warning
 @lang toml
+@file "crates/*/Cargo.toml"
 @message "This crate does not inherit the workspace lints."
 @fix "Set workspace = true in the member's [lints] table."
 
@@ -115,5 +114,4 @@ inherits(File) :-
 
 violation(File, 1, 1, "lints.workspace") :-
     file(File, "toml"),
-    matches(File, "^crates/[^/]+/Cargo[.]toml$"),
     !inherits(File).

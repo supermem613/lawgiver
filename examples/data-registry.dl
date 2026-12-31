@@ -5,16 +5,18 @@
 @message "Golden-path drift_watch_files entry is not declared in that same path's owner_files."
 @fix "Add the watched file to the same golden-path entry's owner_files list."
 @lang any
+@file "golden-paths.json"
+@file "golden-paths.yml"
+@file "golden-paths.yaml"
+@file "golden-paths.toml"
 
 entry_owner_file(File, EntryPath, Owner) :-
-    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
     data_array_item(File, _, "paths", _, EntryPath, "object"),
     data_field(File, _, EntryPath, "owner_files", OwnersPath, "array"),
     data_array_item(File, _, OwnersPath, _, ItemPath, "string"),
     data_scalar(File, _, ItemPath, Owner, "string").
 
 violation(File, Line, 1, Watched) :-
-    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
     data_array_item(File, _, "paths", _, EntryPath, "object"),
     data_field(File, _, EntryPath, "drift_watch_files", WatchPath, "array"),
     data_array_item(File, Line, WatchPath, _, ItemPath, "string"),
@@ -26,9 +28,12 @@ violation(File, Line, 1, Watched) :-
 @message "CLI command is claimed by more than one golden-path entry."
 @fix "Assign each CLI command to exactly one canonical golden-path entry."
 @lang any
+@file "golden-paths.json"
+@file "golden-paths.yml"
+@file "golden-paths.yaml"
+@file "golden-paths.toml"
 
 entry_command(File, Id, Cmd, Line) :-
-    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
     data_array_item(File, _, "paths", _, EntryPath, "object"),
     data_field(File, _, EntryPath, "id", IdPath, "string"),
     data_scalar(File, _, IdPath, Id, "string"),
@@ -46,9 +51,12 @@ violation(File, Line, 1, Cmd) :-
 @message "Golden-path owner_files references a file that does not exist in the repository."
 @fix "Update owner_files to match the current file path or restore the missing file."
 @lang any
+@file "golden-paths.json"
+@file "golden-paths.yml"
+@file "golden-paths.yaml"
+@file "golden-paths.toml"
 
 violation(File, Line, 1, Owner) :-
-    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
     data_array_item(File, _, "paths", _, EntryPath, "object"),
     data_field(File, _, EntryPath, "owner_files", OwnersPath, "array"),
     data_array_item(File, Line, OwnersPath, _, ItemPath, "string"),
@@ -60,9 +68,12 @@ violation(File, Line, 1, Owner) :-
 @message "Golden-path entry lacks its required specs/<id>.md formal specification document."
 @fix "Create specs/<id>.md for this golden path or update the entry id."
 @lang any
+@file "golden-paths.json"
+@file "golden-paths.yml"
+@file "golden-paths.yaml"
+@file "golden-paths.toml"
 
 violation(File, Line, 1, SpecPath) :-
-    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
     data_array_item(File, _, "paths", _, EntryPath, "object"),
     data_field(File, Line, EntryPath, "id", IdPath, "string"),
     data_scalar(File, _, IdPath, Id, "string"),
@@ -74,9 +85,12 @@ violation(File, Line, 1, SpecPath) :-
 @message "A drift-watched golden-path owner file changed without updating any oracle file for that path."
 @fix "Update the matching oracle or contract test for this golden path in the same change."
 @lang any
+@file "golden-paths.json"
+@file "golden-paths.yml"
+@file "golden-paths.yaml"
+@file "golden-paths.toml"
 
 entry_oracle_updated(File, EntryPath) :-
-    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
     data_array_item(File, _, "paths", _, EntryPath, "object"),
     data_field(File, _, EntryPath, "oracle_files", OraclesPath, "array"),
     data_array_item(File, _, OraclesPath, _, ItemPath, "string"),
@@ -84,7 +98,6 @@ entry_oracle_updated(File, EntryPath) :-
     git_changed_file(Oracle, _).
 
 violation(File, Line, 1, Watched) :-
-    matches(File, "(^|/)golden-paths\\.(json|ya?ml|toml)$"),
     data_array_item(File, _, "paths", _, EntryPath, "object"),
     data_field(File, _, EntryPath, "drift_watch_files", WatchPath, "array"),
     data_array_item(File, Line, WatchPath, _, ItemPath, "string"),

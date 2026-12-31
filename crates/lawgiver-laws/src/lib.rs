@@ -14,6 +14,13 @@ pub enum LawsError {
     },
     #[error("TOML config error in {path}: {message}")]
     Config { path: String, message: String },
+    #[error("{path} (law `{law_id}`): invalid @lang `{tag}`: {reason}")]
+    InvalidLanguage {
+        path: String,
+        law_id: String,
+        tag: String,
+        reason: String,
+    },
     #[error("{path} (law `{law_id}`): {message}")]
     InvalidRelation {
         path: String,

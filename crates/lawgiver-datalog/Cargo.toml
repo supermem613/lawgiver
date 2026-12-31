@@ -9,6 +9,7 @@ description = "Pure Datalog parser, alpha-renamed AST canonicalizer, and stratif
 
 [dependencies]
 blake3.workspace = true
+globset.workspace = true
 lawgiver-core.workspace = true
 regex.workspace = true
 serde.workspace = true

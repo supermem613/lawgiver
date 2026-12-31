@@ -15,7 +15,7 @@ use lawgiver_extract::{ExternalExtractorSpec, ExtractorRegistry};
 use lawgiver_laws::config::{default_cache_dir, LawgiverConfig};
 use lawgiver_laws::dedup::{DedupReport, LoadedLaw};
 use lawgiver_laws::loader::{
-    collect_law_and_config_manifest, load_early_config, load_workspace_laws, LoadOptions,
+    collect_law_and_config_manifest, load_early_config, load_workspace_laws_for_scan, LoadOptions,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -617,12 +617,15 @@ pub fn scan(
                 let snap_handle = scope.spawn(|| {
                     preload_snapshot_for_key(cache, &snap_key).map(|p| (snap_key.clone(), p))
                 });
-                let ws = load_workspace_laws(&load_opts);
+                let ws = load_workspace_laws_for_scan(&load_opts, opts.allow_repo_extractors);
                 let preloaded = snap_handle.join().ok().flatten();
                 (ws, preloaded)
             })
         } else {
-            (load_workspace_laws(&load_opts), None)
+            (
+                load_workspace_laws_for_scan(&load_opts, opts.allow_repo_extractors),
+                None,
+            )
         };
     let workspace = workspace_res.map_err(|err| ScanError::Load(err.to_string()))?;
     perf.counts.active_laws = workspace.law_set.laws.len();

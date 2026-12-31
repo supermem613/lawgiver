@@ -127,12 +127,12 @@ violation(File, Line, Col, Val) :-
 @law arch/domain-dependencies
 @severity warning
 @lang toml
+@file "crates/domain/Cargo.toml"
 @message "The domain crate depends on an application crate."
 @fix "Move the shared types into the domain crate."
 
 violation(File, Line, 1, Dep) :-
     data_field(File, Line, "dependencies", Dep, _, _),
-    File == "crates/domain/Cargo.toml",
     starts_with(Dep, "app-").
 
 @law app/settings-writer
@@ -149,11 +149,11 @@ violation(File, Line, Col, Path) :-
 @law storage/format-owner
 @severity warning
 @lang rust
+@file "src/**"
 @message "A second module defines FORMAT_VERSION."
 @fix "Import FORMAT_VERSION from crate::format."
 
 violation(File, Line, Col, Name) :-
     const_def(File, Line, Col, Name, _, false),
     Name == "FORMAT_VERSION",
-    starts_with(File, "src/"),
     File != "src/format.rs".

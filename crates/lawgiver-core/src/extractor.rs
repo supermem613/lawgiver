@@ -25,6 +25,11 @@ pub trait Extractor: Send + Sync {
     fn extensions(&self) -> &[String];
     fn emits(&self) -> &[String];
 
+    /// All tags this extractor can emit, independent of the current scan's paths.
+    fn language_tags(&self) -> Vec<&str> {
+        vec![self.language()]
+    }
+
     /// Language tags matched by a given path (for example `.h` headers match both `cpp` and `c`).
     fn languages_for_path(&self, _rel_path: &str) -> Vec<&str> {
         vec![self.language()]

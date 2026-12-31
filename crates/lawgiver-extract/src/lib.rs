@@ -712,6 +712,18 @@ pub struct ExtractorRegistry {
 }
 
 impl ExtractorRegistry {
+    /// Tags this build can emit, including secondary tags on shared extensions.
+    pub fn builtin_languages() -> &'static BTreeSet<String> {
+        static TAGS: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(|| {
+            let mut tags = BTreeSet::from([hook_extractor_info().language]);
+            for (ext, _) in ExtractorRegistry::with_builtins().extractors {
+                tags.extend(ext.language_tags().into_iter().map(str::to_owned));
+            }
+            tags
+        });
+        &TAGS
+    }
+
     pub fn with_builtins() -> Self {
         Self {
             extractors: vec![

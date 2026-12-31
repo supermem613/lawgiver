@@ -795,6 +795,81 @@ ancestor_has(Dir, "../.lawgiver-test-marker/meta.json").
 }
 
 #[test]
+fn file_selectors_match_the_reported_path_and_language_not_other_inputs() {
+    let mut db = FactDatabase::new();
+    for (path, language) in [
+        ("root.MD", "text"),
+        ("notes/sub/a.md", "text"),
+        ("notes/a.mdx", "text"),
+        ("notes/a.md.bak", "text"),
+        ("notes/a.md", "custom"),
+        ("build/Makefile", "text"),
+        ("build/makefile", "text"),
+        ("docs/api/V2/x.rst", "text"),
+        ("nested/docs/api/v2/x.rst", "text"),
+        ("docs/api/v2/sub/x.rst", "text"),
+        ("docs\\v1\\x.txt", "text"),
+        ("evidence.txt", "text"),
+    ] {
+        db.insert_raw(&RawFact::new(
+            "file",
+            vec![RawValue::str(path), RawValue::str(language)],
+        ));
+    }
+    let law = parse_laws(
+        r#"@law test/scope
+@lang text
+@file "*.md" nocase
+@file "Makefile"
+@file "docs/**/v[12]/?.{rst,txt}" nocase
+violation(F, 1, 1, F) :- file(F, _), file("evidence.txt", "text")."#,
+    )
+    .unwrap();
+    let files: Vec<_> = evaluate_law(&law[0], &db)
+        .unwrap()
+        .into_iter()
+        .map(|v| v.file)
+        .collect();
+    assert_eq!(
+        files,
+        [
+            "build/Makefile",
+            "docs/api/V2/x.rst",
+            "docs\\v1\\x.txt",
+            "notes/sub/a.md",
+            "root.MD"
+        ]
+    );
+}
+
+#[test]
+fn file_selectors_distinguish_root_paths_from_basenames_and_only_fold_ascii() {
+    let laws = parse_laws(
+        r#"@law test/names
+@file "./Makefile"
+@file "tools/makefile.inc"
+@file "\u{C9}*.MD" nocase
+violation("Makefile",1,1).
+violation("nested/Makefile",1,1).
+violation("tools/makefile.inc",1,1).
+violation("tools/Makefile.inc",1,1).
+violation("nested/tools/makefile.inc",1,1).
+violation("docs/\u{C9}tude.md",1,1).
+violation("docs/\u{E9}tude.md",1,1)."#,
+    )
+    .unwrap();
+    let results: Vec<_> = evaluate_law(&laws[0], &FactDatabase::new())
+        .unwrap()
+        .into_iter()
+        .map(|v| v.file)
+        .collect();
+    assert_eq!(
+        results,
+        ["Makefile", "docs/\u{C9}tude.md", "tools/makefile.inc"]
+    );
+}
+
+#[test]
 fn evaluates_glob_match_with_wildcards_braces_and_negation() {
     assert!(glob_matches("src/a/b/foo.tsx", "**/*.{ts,tsx}"));
     assert!(glob_matches("foo.ts", "**/*.{ts,tsx}"));

@@ -269,3 +269,14 @@ spec:
       image: redis
 """
 expect_lines = [10, 17]
+
+[[case]]
+name = "match nested workflow directories but not similarly named directories"
+law = "yaml/no-ci-continue-on-error"
+expect_sites = [
+    { file = "app/.github/workflows/checks/test.yaml", line = 1, column = 1, symbol = "continue-on-error" },
+]
+[case.files]
+"app/.github/workflows/checks/test.yaml" = "continue-on-error: true"
+"app/.github/workflows-old/test.yml" = "continue-on-error: true"
+"app/.github/workflows/test.YML" = "continue-on-error: true"

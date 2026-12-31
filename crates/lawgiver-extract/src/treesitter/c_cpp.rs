@@ -131,11 +131,15 @@ impl Extractor for CppExtractor {
         &self.emits
     }
 
+    fn language_tags(&self) -> Vec<&str> {
+        vec![self.language(), "c"]
+    }
+
     fn languages_for_path(&self, rel_path: &str) -> Vec<&str> {
         if is_c_cpp_shared_header(rel_path) {
-            vec!["cpp", "c"]
+            self.language_tags()
         } else {
-            vec!["cpp"]
+            vec![self.language()]
         }
     }
 

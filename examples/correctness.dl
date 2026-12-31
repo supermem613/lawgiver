@@ -89,6 +89,7 @@ violation(File, Line, Col, Text) :-
 @law render/explicit-inputs
 @severity warning
 @lang ts
+@file "src/render/**"
 @message "The renderer reads the clock or a random number."
 @fix "Pass a timestamp or stable identifier to the renderer."
 
@@ -97,15 +98,13 @@ variable_input("Math.random").
 
 violation(File, Line, Col, Callee) :-
     call(File, Line, Col, Callee, false),
-    starts_with(File, "src/render/"),
     variable_input(Callee).
 
 @law correctness/no-zip-files
 @severity error
 @message "Zip archive in the source tree."
 @fix "Delete the archive, or make the build or test create it in a temporary directory."
-@lang any
+@file "*.zip" nocase
 
 violation(File, 1, 1, File) :-
-    repo_file(File),
-    matches(File, "(?i)\\.zip$").
+    repo_file(File).

@@ -403,6 +403,15 @@ pub fn evaluate_law_with_cache(
         Some((lang_val, file_rows))
     });
 
+    // Inventory paths can exist without any file facts. A combined file and language
+    // selector needs positive evidence of the language. Hook payloads have no file table.
+    if !law.files.is_empty()
+        && lang_filter.is_none()
+        && law.lang.as_deref().is_some_and(|tag| tag != "hook")
+    {
+        return Ok(violations);
+    }
+
     if let Some(rows) = derived.get("violation") {
         for tuple in rows {
             if tuple.len() < 3 {
@@ -414,6 +423,9 @@ pub fn evaluate_law_with_cache(
                 }
             }
             let file = interner.display(tuple[0]);
+            if !law.files.is_empty() && !law.files.iter().any(|selector| selector.matches(&file)) {
+                continue;
+            }
             let line = tuple[1].as_int().unwrap_or(1);
             let column = tuple[2].as_int().unwrap_or(1);
             let symbol = tuple

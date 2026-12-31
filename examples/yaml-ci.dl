@@ -14,9 +14,9 @@ violation(File, Line, 1, Error) :-
 @message "GitHub Actions workflow step or job enables continue-on-error: true."
 @fix "Remove continue-on-error: true so CI fails loudly on broken checks."
 @lang yaml
+@file "**/.github/workflows/**/*.{yml,yaml}"
 
 violation(File, Line, 1, ChildPath) :-
-    matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
     data_field(File, Line, _, "continue-on-error", ChildPath, "bool"),
     data_scalar(File, _, ChildPath, "true", "bool").
 
@@ -25,9 +25,9 @@ violation(File, Line, 1, ChildPath) :-
 @message "GitHub Actions run step swallows command failures (|| true, ; true, or set +e)."
 @fix "Remove the error-swallowing construct so CI surfaces non-zero exit codes."
 @lang yaml
+@file "**/.github/workflows/**/*.{yml,yaml}"
 
 violation(File, Line, 1, ChildPath) :-
-    matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
     data_field(File, Line, _, "run", ChildPath, "string"),
     data_scalar(File, _, ChildPath, Cmd, "string"),
     matches(Cmd, "(\\|\\|\\s*true|;\\s*true|set\\s+\\+e)").
@@ -37,9 +37,9 @@ violation(File, Line, 1, ChildPath) :-
 @message "Third-party GitHub Action is not pinned to a full 40-character commit SHA."
 @fix "Pin the action reference to a 40-hex commit SHA (for example actions/checkout@<40-hex-sha>)."
 @lang yaml
+@file "**/.github/workflows/**/*.{yml,yaml}"
 
 violation(File, Line, 1, Uses) :-
-    matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
     data_field(File, Line, _, "uses", ChildPath, "string"),
     data_scalar(File, _, ChildPath, Uses, "string"),
     !starts_with(Uses, "./"),
@@ -51,6 +51,7 @@ violation(File, Line, 1, Uses) :-
 @message "GitHub Actions job does not include a test execution step."
 @fix "Add a step running the test suite (cargo test, npm test, pytest, or go test) to this job."
 @lang yaml
+@file "**/.github/workflows/**/*.{yml,yaml}"
 
 test_command(File, Path) :-
     yaml_command(File, Path, _, _, _, "pytest", "static").
@@ -67,7 +68,6 @@ job_runs_tests(File, JobPath) :-
     test_command(File, RunPath).
 
 violation(File, Line, 1, JobName) :-
-    matches(File, "(^|/)\\.github/workflows/.*\\.ya?ml$"),
     data_field(File, Line, "jobs", JobName, JobPath, "object"),
     data_field(File, _, JobPath, "steps", _, "array"),
     !job_runs_tests(File, JobPath).

@@ -1099,16 +1099,21 @@ pub(crate) fn load_dl_into_pool(
     file: &Path,
     cwd: &Path,
     config: &lawgiver_laws::config::LawgiverConfig,
+    skipped: Option<&BTreeSet<String>>,
+    law_filter: &BTreeSet<String>,
     pool: &mut BTreeMap<String, LawProgram>,
 ) -> Result<(), String> {
     let label = display_rel(cwd, file);
     let content = fs::read_to_string(file).map_err(|e| format!("failed to read `{label}`: {e}"))?;
     let parsed = parse_laws(&content).map_err(|e| format!("{label}: {e}"))?;
     for prog in parsed {
-        lawgiver_laws::loader::validate_fact_references(&prog, &label, config)
-            .map_err(|e| e.to_string())?;
-        evaluate_law(&prog, &FactDatabase::new())
-            .map_err(|e| format!("{label} ({}): {e}", prog.id))?;
+        if law_filter.is_empty() || law_filter.contains(&prog.id) {
+            lawgiver_laws::loader::validate_program(&prog, &label, config, skipped)
+                .map_err(|e| e.to_string())?;
+            evaluate_law(&prog, &FactDatabase::new())
+                .map_err(|e| format!("{label} ({}): {e}", prog.id))?;
+        }
+        // A filtered-out pack is still an explicit source, not a request for workspace fallback.
         pool.insert(prog.id.clone(), prog);
     }
     Ok(())

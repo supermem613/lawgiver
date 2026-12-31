@@ -38,6 +38,7 @@ violation(File, Line, Col, FullChain) :-
 @message "External mod declaration in lib.rs does not have a matching module file."
 @fix "Check the #[path] target or the default <name>.rs and <name>/mod.rs locations."
 @lang rust
+@file "lib.rs"
 
 mod_path(File, Line, Col, Rel) :-
     attr(File, AttrLine, AttrCol, "path", Rel),
@@ -67,7 +68,6 @@ mod_file_exists(File, Line, Col) :-
     repo_file(NestedPath).
 
 violation(File, Line, Col, Name) :-
-    matches(File, "(^|/)lib\\.rs$"),
     module_decl(File, Line, Col, Name, false, false),
     !mod_file_exists(File, Line, Col).
 
@@ -110,10 +110,10 @@ violation(File, Line, Col, Path) :-
 @message "Rust module participates in a circular import cycle."
 @fix "Break the cycle by extracting shared types into a lower-layer module."
 @lang rust
+@file "*.rs"
 
 violation(FileA, 1, 1, FileB) :-
-    import_cycle(FileA, FileB),
-    matches(FileA, "\\.rs$").
+    import_cycle(FileA, FileB).
 
 @law rust/max-dir-entries
 @severity error

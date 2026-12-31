@@ -3,7 +3,7 @@ use lawgiver_core::schema::{
     validate_schema_version, LAW_SCHEMA_VERSION, LEGACY_DEFAULT_SCHEMA_VERSION,
 };
 
-use crate::ast::{Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
+use crate::ast::{Atom, Clause, CompareOp, FileSelector, LawProgram, Literal, StringPredOp, Term};
 use crate::DatalogError;
 
 /// Parses a `.dl` source file containing one or more `@law` blocks into `LawProgram` values.
@@ -88,13 +88,16 @@ pub fn parse_laws(source: &str) -> Result<Vec<LawProgram>, DatalogError> {
                     builder.context = Some(unquote_or_trim(value, line_no)?);
                 }
                 "lang" => {
-                    let lang = value.trim().to_ascii_lowercase();
-                    builder.lang = if lang.is_empty() || lang == "any" {
-                        None
-                    } else {
-                        Some(lang)
-                    };
+                    if builder.lang.is_some() || value.split_whitespace().count() != 1 {
+                        return Err(DatalogError::Parse {
+                            line: line_no,
+                            column: 1,
+                            message: "use @lang once with a single language tag or `any`".into(),
+                        });
+                    }
+                    builder.lang = Some(value.to_ascii_lowercase());
                 }
+                "file" => builder.files.push(parse_file_selector(value, line_no)?),
                 "locked" => {
                     builder.locked = match value.trim().to_ascii_lowercase().as_str() {
                         "true" => true,
@@ -147,6 +150,7 @@ struct LawBuilder {
     fix: Option<String>,
     context: Option<String>,
     lang: Option<String>,
+    files: Vec<FileSelector>,
     locked: bool,
 }
 
@@ -161,11 +165,12 @@ impl LawBuilder {
             fix: None,
             context: None,
             lang: None,
+            files: Vec::new(),
             locked: false,
         }
     }
 
-    fn finish(self, body_lines: &[(usize, &str)]) -> Result<LawProgram, DatalogError> {
+    fn finish(mut self, body_lines: &[(usize, &str)]) -> Result<LawProgram, DatalogError> {
         let joined = body_lines
             .iter()
             .map(|(_, line)| *line)
@@ -186,6 +191,8 @@ impl LawBuilder {
         } else {
             self.message
         };
+        self.files.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+        self.files.dedup();
         Ok(LawProgram {
             id: self.id,
             schema_version: self.schema_version,
@@ -194,11 +201,42 @@ impl LawBuilder {
             message,
             fix: self.fix,
             context: self.context,
-            lang: self.lang,
+            lang: self.lang.filter(|lang| lang != "any"),
+            files: self.files,
             locked: self.locked,
             clauses,
         })
     }
+}
+
+fn parse_file_selector(value: &str, line: usize) -> Result<FileSelector, DatalogError> {
+    let invalid = |reason: &str| DatalogError::Parse {
+        line,
+        column: 1,
+        message: format!("invalid @file: {reason}"),
+    };
+    let tokens = tokenize(value, line).map_err(|e| invalid(&e.to_string()))?;
+    let mut tokens = tokens.into_iter();
+    let Some(TokenKind::Str(pattern)) = tokens.next().map(|t| t.kind) else {
+        return Err(invalid(
+            "expected a quoted glob followed by optional `nocase`",
+        ));
+    };
+    let nocase = match tokens.next() {
+        None => false,
+        Some(Token {
+            kind: TokenKind::Ident(mode),
+            column,
+            ..
+        }) if mode == "nocase"
+            && value.as_bytes()[column - 2].is_ascii_whitespace()
+            && tokens.next().is_none() =>
+        {
+            true
+        }
+        _ => return Err(invalid("expected only `nocase` after the quoted glob")),
+    };
+    FileSelector::new(pattern, nocase).map_err(|reason| invalid(&reason))
 }
 
 fn parse_schema_version_directive(value: &str, line: usize) -> Result<u32, DatalogError> {
@@ -892,6 +930,31 @@ fn builtin_string_op(predicate: &str) -> Option<StringPredOp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_file_selectors_and_missing_or_repeated_language() {
+        for directive in [
+            "@lang",
+            "@lang typo\n@lang any",
+            "@file *.md",
+            "@file \"\"",
+            "@file \"*.md\" insensitive",
+            "@file \"*.md\" nocase nocase",
+            "@file \"*.md\"nocase",
+            "@file \"[abc\"",
+            "@file \"{a,b\"",
+            "@file \"/absolute\"",
+            "@file \"../outside\"",
+            "@file \"docs/\"",
+        ] {
+            let src = format!("@law test/bad\n{directive}\nviolation(F,1,1) :- repo_file(F).");
+            let err = parse_laws(&src).expect_err(directive).to_string();
+            assert!(
+                err.contains(directive.split_whitespace().next().unwrap()) && err.contains("line "),
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn parses_multi_law_file_with_directives_and_builtins() {

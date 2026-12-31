@@ -32,7 +32,7 @@ files = { "skills/deploy/SKILL.md" = "---\nname: deploy\n---\n# Deploy\n" }
 name = "required_skill_frontmatter_ignores_non_skill_markdown"
 law = "skills/required-skill-frontmatter"
 expect = "pass"
-files = { "README.md" = "# Regular documentation without frontmatter\n" }
+files = { "README.md" = "# Regular documentation\n", "skills/NOTSKILL.md" = "# Other\n", "other/skill.md" = "# Lowercase\n" }
 
 [[case]]
 name = "valid_skill_name_flags_uppercase_and_dir_mismatch"
@@ -224,3 +224,17 @@ name = "no_unchecked_normative_claims_allows_normative_wording_in_advice_section
 law = "skills/no-unchecked-normative-claims"
 expect = "pass"
 files = { "CLAUDE.md" = "# Advice\nPrefer small commits and always write clear commit titles.\n" }
+
+[[case]]
+name = "check root and nested Copilot guidance against scripts in the root package"
+law = "skills/no-stale-npm-scripts"
+expect_sites = [
+    { file = ".github/copilot-instructions.md", line = 1, column = 1, symbol = "npm run lint" },
+    { file = "app/.github/copilot-instructions.md", line = 1, column = 1, symbol = "npm run lint" },
+]
+[case.files]
+"package.json" = '{"scripts":{"test":"vitest"}}'
+".github/copilot-instructions.md" = "`npm run lint` and `npm run test`"
+"app/.github/copilot-instructions.md" = "`npm run lint`"
+"app/copilot-instructions.md" = "`npm run lint`"
+"app/agents.md" = "`npm run lint`"

@@ -40,7 +40,8 @@ Note: workspace scanning excludes `.lawgiver/` from `repo_file/1` by default so 
 | `@message "..."` | Default diagnostic |
 | `@fix "..."` | Resolution guidance |
 | `@context "..."` | Hook recovery guidance |
-| `@lang <tag>` | Language or format scope |
+| `@lang <tag>` | One supported language tag, or `any`. Unknown tags fail at load time. |
+| `@file "<glob>" [nocase]` | Whole basename, or whole repository-relative path if the pattern contains `/`. Repeat for OR. `nocase` ignores ASCII case. |
 | `@locked true` | Personal guard cannot be weakened |
 
 ## Static Process Facts
@@ -70,7 +71,8 @@ Register files that native guards cannot or should not infer. When adding a gold
 
 - Prefer AST and structured data relations over raw text.
 - Pair config-value laws with a `data_parse_error/3` law so malformed configs fail closed.
-- Tag `@lang` narrowly (such as `@lang json` or `@lang ts`) so Lawgiver skips unrelated files.
+- Combine `@lang text` with `@file "*.md" nocase` for Markdown only. Both apply to the reported file. Keep filters on supporting files in the clause body.
+- For names without an extractor, use `@file "Makefile"` with `repo_file(File)` and omit `@lang`.
 - Put selective file filters (`File == "..."` or `matches(File, ...)`) before wide joins (`import_resolved`, `data_value`) and check `slowestLaws` via `lawgiver enforce -U -z`.
 - Copy legacy linter ignore scope (`scripts/`, `tests/`, `e2e/`, `*.test.*`, `*.stories.*`) into `.dl` carve-outs explicitly.
 - Put exact `expect_lines` in sibling tests.

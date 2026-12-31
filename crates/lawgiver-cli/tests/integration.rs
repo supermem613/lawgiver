@@ -753,6 +753,82 @@ pub fn check() -> usize {
 }
 
 #[test]
+fn law_language_is_validated_before_scanning_even_an_empty_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let laws = tmp.path().join(".lawgiver/laws");
+    fs::create_dir_all(&laws).unwrap();
+    let write = |directive: &str| {
+        fs::write(
+            laws.join("scope.dl"),
+            format!("@law demo/scope\n{directive}\nviolation(F,1,1,F) :- file(F,_).\n"),
+        )
+        .unwrap();
+    };
+    write("@lang md");
+    for args in [
+        &["enforce", "-U", "-N"][..],
+        &["laws", "-U"],
+        &["test", "-U", ".lawgiver/laws/scope.dl"],
+    ] {
+        let (code, out, err) = run_cli(&[&["-C", root][..], args].concat());
+        assert_eq!(code, 2, "{out} {err}");
+        for expected in ["demo/scope", "scope.dl", "@lang", "md", "text"] {
+            assert!(out.contains(expected), "{out}");
+        }
+    }
+    for directive in ["@lang TeXT", "@lang c", "@lang hook", "@lang any", ""] {
+        write(directive);
+        let (code, out, err) = run_cli(&["-C", root, "enforce", "-U", "-N"]);
+        assert_eq!(code, 0, "{directive}: {out} {err}");
+    }
+}
+
+#[test]
+fn law_language_in_an_explicit_pack_is_checked_only_for_selected_laws() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("pack.dl"),
+        r#"@law test/selected
+@lang text
+@file "*.md" nocase
+violation(F,L,1) :- text_line(F,L,_,_).
+@law test/typo
+@lang md
+violation(F,1,1) :- file(F,_)."#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("pack.test.toml"),
+        r#"[[case]]
+law = "test/selected"
+file = "docs/a.MD"
+code = "prose"
+expect_lines = [1]
+"#,
+    )
+    .unwrap();
+    let run = |id| {
+        run_cli(&[
+            "-C",
+            root.to_str().unwrap(),
+            "test",
+            "-U",
+            "-l",
+            id,
+            "pack.test.toml",
+        ])
+    };
+    let (code, out, _) = run("test/selected");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(parse_json(&out)["data"]["summary"]["casesPassed"], 1);
+    let (code, out, _) = run("test/typo");
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("test/typo") && out.contains("@lang"), "{out}");
+}
+
+#[test]
 fn external_extractor_extends_lawgiver_to_new_language() {
     let root = tempfile::tempdir().expect("tempdir");
     let repo = root.path().join("ext-repo");
@@ -804,6 +880,16 @@ command = {cmd_arr}
         serde_json::json!(["python-custom"])
     );
 
+    // Explicitly requesting a language with no trusted producer must not silently pass.
+    let path = repo.join(".lawgiver/laws/python.dl");
+    let law = fs::read_to_string(&path).unwrap();
+    fs::write(path, law.replace("@severity", "@lang python\n@severity")).unwrap();
+    let (code, out, _) = run_cli(&["-C", &repo_s, "enforce", "-U", "-N"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(
+        out.contains("@lang") && out.contains("python") && out.contains("-X"),
+        "{out}"
+    );
     // With `-X`, the extractor runs with cwd = `-C <repo>` and flags `py/no-eval`.
     let (code, out, _) = run_cli(&["-C", &repo_s, "enforce", "-U", "-N", "-X"]);
     assert_eq!(code, 1, "expected py/no-eval error, got:\n{out}");
@@ -5203,6 +5289,106 @@ fn law_that_reads_no_facts_loads_nothing_and_doctor_names_it() {
         "{detail}"
     );
     assert!(!detail.contains("test/defs"), "{detail}");
+}
+
+#[test]
+fn file_selectors_narrow_reads_and_invalidate_cached_demand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let laws = root.join(".lawgiver/laws");
+    fs::create_dir_all(&laws).unwrap();
+    fs::create_dir(root.join("docs")).unwrap();
+    for file in [
+        "docs/page.MD",
+        "docs/other.txt",
+        "docs/page.mdx",
+        "outside.md",
+    ] {
+        fs::write(root.join(file), "report this\n").unwrap();
+    }
+    let cache = cache.path().to_str().unwrap();
+    for (selector, expected) in [("*.md", "docs/page.MD"), ("*.txt", "docs/other.txt")] {
+        fs::write(
+            laws.join("scope.dl"),
+            format!(
+                r#"@law demo/scope
+@lang text
+@file "{selector}" nocase
+report(F, L) :- text_line(F,L,_,_), starts_with(F,"docs/").
+violation(F,L,1,F) :- report(F,L)."#
+            ),
+        )
+        .unwrap();
+        for extra in [&["-N"][..], &["-d", cache], &["-d", cache]] {
+            let mut args = vec!["-C", root.to_str().unwrap(), "enforce", "-U"];
+            args.extend_from_slice(extra);
+            let (code, out, _) = run_cli(&args);
+            let data = &parse_json(&out)["data"];
+            assert_eq!(code, 1, "{out}");
+            assert_eq!(data["findings"][0]["file"], expected, "{out}");
+            assert_eq!(data["findings"].as_array().unwrap().len(), 1);
+            if extra == ["-N"] {
+                assert_eq!(data["summary"]["cacheMisses"], 1, "{out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn file_selectors_keep_supporting_files_and_inventory_without_an_extractor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let laws = root.join(".lawgiver/laws");
+    fs::create_dir_all(&laws).unwrap();
+    fs::create_dir(root.join("tools")).unwrap();
+    fs::write(root.join("tools/Makefile"), "").unwrap();
+    fs::write(root.join("tools/NotMakefile"), "").unwrap();
+    fs::write(root.join("makefile.inc"), "").unwrap();
+    fs::write(
+        laws.join("scope.dl"),
+        r#"@law demo/names
+@file "Makefile"
+@file "makefile.inc"
+violation(F,1,1,F) :- repo_file(F).
+@law demo/only-text
+@lang text
+@file "Makefile"
+violation(F,1,1,"wrong language") :- repo_file(F)."#,
+    )
+    .unwrap();
+    let scan = || {
+        let (code, out, _) = run_cli(&["-C", root.to_str().unwrap(), "enforce", "-U", "-N"]);
+        assert_eq!(code, 1, "{out}");
+        let mut names: Vec<_> = parse_json(&out)["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["symbol"].as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(scan(), ["makefile.inc", "tools/Makefile"]);
+    fs::write(root.join("guide.md"), "guide\n").unwrap();
+    fs::write(root.join("support.txt"), "key\n").unwrap();
+    fs::write(root.join("index.txt"), "").unwrap();
+    fs::write(root.join("flag.json"), r#"{"allow":false}"#).unwrap();
+    fs::write(
+        laws.join("scope.dl"),
+        r#"@law demo/cross
+@file "*.md" nocase
+@lang text
+line(F,T) :- text_line(F,_,_,T).
+allowed(T) :- data_value("flag.json","allow",T).
+violation(F,1,1,S) :- line(F,_), file("index.txt","text"), line("support.txt", S), !allowed("true").
+violation(F,2,1,"missing") :- line(F,_), !line("support.txt", "key")."#,
+    )
+    .unwrap();
+    assert_eq!(scan(), ["key"]);
+    fs::write(root.join("flag.json"), r#"{"allow":true}"#).unwrap();
+    fs::write(root.join("support.txt"), "changed\n").unwrap();
+    assert_eq!(scan(), ["missing"]);
 }
 
 #[test]

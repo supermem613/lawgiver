@@ -1,6 +1,16 @@
 use std::collections::HashMap;
 
-use crate::ast::{Atom, Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
+use crate::ast::{Atom, Clause, CompareOp, FileSelector, LawProgram, Literal, StringPredOp, Term};
+
+pub(crate) fn file_fingerprint(files: &[FileSelector]) -> String {
+    use std::fmt::Write;
+    let mut key = String::from("file:");
+    for file in files {
+        let (pattern, nocase) = file.key();
+        write!(key, "{}:{}:{pattern}", u8::from(nocase), pattern.len()).unwrap();
+    }
+    key
+}
 
 /// Computes a deterministic alpha-renamed semantic BLAKE3 hash for a Datalog law.
 ///
@@ -19,6 +29,10 @@ pub fn semantic_hash(law: &LawProgram) -> String {
     if let Some(lang) = &law.lang {
         hasher.update(b"lang:");
         hasher.update(lang.as_bytes());
+        hasher.update(b"\0");
+    }
+    if !law.files.is_empty() {
+        hasher.update(file_fingerprint(&law.files).as_bytes());
         hasher.update(b"\0");
     }
     for clause in rendered_clauses {
@@ -147,6 +161,22 @@ fn canonicalize_term<'a>(
 mod tests {
     use super::*;
     use crate::parser::parse_laws;
+
+    #[test]
+    fn file_selector_hash_is_order_independent_but_scope_sensitive() {
+        let hash = |scope: &str| {
+            let src = format!("@law test/scope\n{scope}\nviolation(F,1,1) :- repo_file(F).");
+            semantic_hash(&parse_laws(&src).unwrap()[0])
+        };
+        let both = hash("@file \"Makefile\"\n@file \"*.md\" nocase");
+        assert_eq!(
+            both,
+            hash("@file \"*.md\" nocase\n@file \"Makefile\"\n@file \"Makefile\"")
+        );
+        assert_ne!(both, hash("@file \"Makefile\"\n@file \"*.md\""));
+        assert_ne!(hash("@file \"Makefile\""), hash("@file \"makefile.inc\""));
+        assert_ne!(hash("@file \"Makefile\""), hash(""));
+    }
 
     #[test]
     fn alpha_renamed_laws_produce_identical_semantic_hash() {

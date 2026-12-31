@@ -8,11 +8,11 @@
 @severity error
 @message "A published switch must be one dash and one letter or digit."
 @fix "Use a free single-letter switch and delete the long name."
-@lang any
+@lang json
+@file "cli-catalog.json"
 
 violation(File, Line, 1, Name) :-
     data_scalar(File, Line, NodePath, Name, "string"),
-    matches(File, "(^|/)cli-catalog\\.json$"),
     matches(NodePath, "^(globalSwitches|commands\\[\\d+\\]\\.switches)\\[\\d+\\]\\.name$"),
     !matches(Name, "^-[A-Za-z0-9]$").
 
@@ -44,11 +44,11 @@ violation(File, Line, Col, Text) :-
 @severity error
 @message "A command gives a second meaning to a global switch."
 @fix "Choose a free letter for the command. A global switch means the same thing everywhere."
-@lang any
+@lang json
+@file "cli-catalog.json"
 
 global_switch(File, Name) :-
     data_scalar(File, _, NodePath, Name, "string"),
-    matches(File, "(^|/)cli-catalog\\.json$"),
     matches(NodePath, "^globalSwitches\\[\\d+\\]\\.name$").
 
 violation(File, Line, 1, Name) :-
@@ -72,7 +72,8 @@ violation(File, Line, Col, "-z") :-
 @severity error
 @message "A shared switch does not have its reserved meaning."
 @fix "Start the summary with the reserved verb and match the value shape, or choose another letter."
-@lang any
+@lang json
+@file "cli-catalog.json"
 
 // Switch, whether it takes a value, and the required start of its summary.
 reserved("-n", "false", "^Preview ").
@@ -80,7 +81,6 @@ reserved("-f", "false", "^Force ").
 reserved("-m", "true", "^Maximum ").
 
 command_switch(File, Line, Name, TakesValue, Summary) :-
-    matches(File, "(^|/)cli-catalog\\.json$"),
     data_array_item(File, _, List, _, Item, "object"),
     matches(List, "^commands\\[\\d+\\]\\.switches$"),
     data_field(File, Line, Item, "name", NamePath, _),

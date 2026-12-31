@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use lawgiver_datalog::ast::LawProgram;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
-use lawgiver_laws::loader::{load_config_layers, load_workspace_laws, LoadOptions};
+use lawgiver_laws::loader::{load_config_layers, load_workspace_laws_for_scan, LoadOptions};
 
 use crate::commands::test_repro::{
     actual_sites, build_case_db, case_failure, collect_dir_files, compute_ratio, dedup_paths,
@@ -42,7 +42,7 @@ pub fn run<W: Write>(
         filter_laws: opts.laws.clone(),
     };
     let settings = if opts.paths.is_empty() {
-        load_workspace_laws(&load_opts).map(|workspace| {
+        load_workspace_laws_for_scan(&load_opts, opts.allow_repo_extractors).map(|workspace| {
             for loaded in workspace.law_set.laws {
                 law_pool.insert(loaded.program.id.clone(), loaded.program);
             }
@@ -75,6 +75,7 @@ pub fn run<W: Write>(
             )
         }
     };
+    let skipped = (!opts.allow_repo_extractors).then_some(&untrusted);
     let registry = match build_registry(
         cwd,
         &user_dir,
@@ -186,7 +187,9 @@ pub fn run<W: Write>(
 
         dedup_paths(&mut dl_paths);
         for dl in &dl_paths {
-            if let Err(err) = load_dl_into_pool(dl, cwd, &config, &mut law_pool) {
+            if let Err(err) =
+                load_dl_into_pool(dl, cwd, &config, skipped, &law_filter, &mut law_pool)
+            {
                 return write_err(
                     "test",
                     "law_load_error",
@@ -351,7 +354,9 @@ pub fn run<W: Write>(
         }
         dedup_paths(&mut extra_dl);
         for dl in &extra_dl {
-            if let Err(err) = load_dl_into_pool(dl, cwd, &config, &mut law_pool) {
+            if let Err(err) =
+                load_dl_into_pool(dl, cwd, &config, skipped, &law_filter, &mut law_pool)
+            {
                 return write_err(
                     "test",
                     "law_load_error",
@@ -374,7 +379,7 @@ pub fn run<W: Write>(
     // If explicit `.test.toml` files referenced laws from the active workspace without declaring
     // `laws = [...]`, fall back to workspace law loading.
     if !opts.paths.is_empty() && law_pool.is_empty() && !suites.is_empty() {
-        let workspace = match load_workspace_laws(&load_opts) {
+        let workspace = match load_workspace_laws_for_scan(&load_opts, opts.allow_repo_extractors) {
             Err(err) => {
                 return write_err(
                     "test",

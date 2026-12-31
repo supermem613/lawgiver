@@ -8,7 +8,8 @@ use lawgiver_core::facts::{
 };
 use regex::Regex;
 
-use crate::ast::{Clause, CompareOp, LawProgram, Literal, StringPredOp, Term};
+use crate::ast::{Clause, CompareOp, FileSelector, LawProgram, Literal, StringPredOp, Term};
+use crate::canonical::file_fingerprint;
 use crate::eval::glob_matches;
 
 const MAX_CONJUNCTION_BRANCHES: usize = 64;
@@ -281,6 +282,22 @@ impl std::fmt::Debug for CompiledPathFilter {
 }
 
 impl CompiledPathFilter {
+    fn for_selectors(files: &[FileSelector]) -> Self {
+        let fingerprint = file_fingerprint(files);
+        let selectors = files.to_vec();
+        Self {
+            fingerprint,
+            matcher: Arc::new(move |path| selectors.iter().any(|file| file.matches(path))),
+        }
+    }
+
+    fn and(self, other: Self) -> Self {
+        Self {
+            fingerprint: format!("{}&{}", self.fingerprint, other.fingerprint),
+            matcher: Arc::new(move |path| self.matches(path) && other.matches(path)),
+        }
+    }
+
     #[inline]
     pub fn matches(&self, rel_path: &str) -> bool {
         (self.matcher)(rel_path)
@@ -435,6 +452,7 @@ fn can_reach(deps: &BTreeMap<&str, BTreeSet<&str>>, start: &str, target: &str) -
 /// The backward slice of one validated law. All clauses remain available for validation.
 pub struct DemandPlan<'a> {
     clauses: Vec<&'a Clause>,
+    files: &'a [FileSelector],
     pub relations: BTreeSet<String>,
     /// Inputs whose first column is not necessarily the reported file.
     pub cross_file: BTreeSet<String>,
@@ -494,9 +512,9 @@ impl LawProgram {
                 .or_default()
                 .push(clause);
         }
-        // @lang filters the result, not the inputs to joins or negation. Revisit a helper
+        // @lang and @file filter results, not inputs to joins or negation. Revisit a helper
         // reached in both contexts, including through a recursive edge to a different file.
-        let scoped = self.lang.is_some();
+        let scoped = self.lang.is_some() || !self.files.is_empty();
         let mut pending = vec![("violation", scoped)];
         let mut visited = BTreeSet::new();
         let mut relations = BTreeSet::new();
@@ -516,7 +534,9 @@ impl LawProgram {
                         if let Literal::Pos(atom) | Literal::Neg(atom) = literal {
                             let name = atom.predicate.as_str();
                             let same_file = file.is_some() && atom.terms.first() == file;
-                            let same_lang = name == REL_FILE
+                            // A language literal alone never proves the path matches @file.
+                            let same_lang = self.files.is_empty()
+                                && name == REL_FILE
                                 && matches!(atom.terms.get(1), Some(Term::Str(lang)) if self.lang.as_ref() == Some(lang));
                             pending.push((name, same_file || same_lang));
                         }
@@ -539,9 +559,10 @@ impl LawProgram {
             .collect();
         DemandPlan {
             clauses,
+            files: &self.files,
             relations,
             cross_file,
-            needs_language_files: scoped && needs_language_files(&definitions),
+            needs_language_files: self.lang.is_some() && needs_language_files(&definitions),
         }
     }
 
@@ -784,9 +805,17 @@ impl DemandPlan<'_> {
             }
         }
 
+        let scope = (!self.files.is_empty()).then(|| CompiledPathFilter::for_selectors(self.files));
         let mut compiled = BTreeMap::new();
         for (rel, filter) in edb_filters {
-            if let Some(cf) = filter.compile() {
+            let mut filter = filter.compile();
+            if let Some(scope) = scope.as_ref().filter(|_| !self.cross_file.contains(&rel)) {
+                filter = Some(match filter {
+                    Some(body) => scope.clone().and(body),
+                    None => scope.clone(),
+                });
+            }
+            if let Some(cf) = filter {
                 compiled.insert(rel, cf);
             }
         }

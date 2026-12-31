@@ -9,7 +9,7 @@ use lawgiver_core::schema::ArtifactVersions;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
 use lawgiver_extract::hook::extract_hook_calls_with_base;
 use lawgiver_extract::text::TextExtractor;
-use lawgiver_laws::loader::{load_workspace_laws, LoadOptions, LoadedWorkspaceLaws};
+use lawgiver_laws::loader::{load_workspace_laws_for_scan, LoadOptions, LoadedWorkspaceLaws};
 use serde::Serialize;
 
 use crate::args::{DoctorOpts, GlobalOpts};
@@ -72,7 +72,7 @@ pub fn run<W: Write>(
     };
 
     let (cache_dir, user_dir, extractors_count, active_laws_count, loaded_ws) =
-        match load_workspace_laws(&load_opts) {
+        match load_workspace_laws_for_scan(&load_opts, opts.allow_repo_extractors) {
             Ok(w) => {
                 let ext_count = match build_registry(
                     cwd,

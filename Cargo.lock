@@ -515,6 +515,7 @@ name = "lawgiver-datalog"
 version = "1.0.0"
 dependencies = [
  "blake3",
+ "globset",
  "lawgiver-core",
  "regex",
  "serde",
@@ -557,6 +558,7 @@ dependencies = [
  "blake3",
  "lawgiver-core",
  "lawgiver-datalog",
+ "lawgiver-extract",
  "rayon",
  "serde",
  "serde_json",

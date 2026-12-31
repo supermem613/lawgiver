@@ -9,7 +9,7 @@ use lawgiver_core::finding::{Finding, Severity};
 use lawgiver_core::schema::BASELINE_SCHEMA_VERSION;
 use lawgiver_datalog::eval::evaluate_law;
 use lawgiver_extract::ExtractOptions;
-use lawgiver_laws::loader::{load_workspace_laws, LoadOptions};
+use lawgiver_laws::loader::{load_workspace_laws_for_scan, LoadOptions};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -158,7 +158,7 @@ pub fn run<W: Write>(
         include_user_laws: !opts.no_user_laws,
         filter_laws: opts.laws.clone(),
     };
-    let workspace = match load_workspace_laws(&load_opts) {
+    let workspace = match load_workspace_laws_for_scan(&load_opts, opts.allow_repo_extractors) {
         Ok(w) => w,
         Err(err) => {
             return write_err(

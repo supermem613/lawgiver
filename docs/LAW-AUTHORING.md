@@ -28,8 +28,49 @@ Supported directives:
 - `@message "<text>"`: Default diagnostic message when the `violation` head has four arguments.
 - `@fix "<text>"`: Fix guidance attached to each finding.
 - `@context "<text>"`: Optional extra guidance emitted as `additionalContext` when a `PreToolUse` hook denies or warns on a call. When omitted, `additionalContext` falls back to `@fix`. Does not affect the law's semantic AST hash.
-- `@lang <tag>`: Active language filter tag (`rust`, `ts`, `c`, `cpp`, `csharp`, `scala`, `text`, `json`, `yaml`, `toml`, `hook`). Lawgiver skips extractors that no active law needs, and filters evaluation results to files tagged with `<tag>`. Shared `.h` headers match both `c` and `cpp`.
+- `@lang <tag>`: Set one language tag for the reported file. Omit it or use `@lang any` for no language restriction. The full CLI supports `rust`, `ts`, `c`, `cpp`, `csharp`, `scala`, `text`, `json`, `yaml`, `toml`, and `hook`. Shared `.h` headers match both `c` and `cpp`.
+- `@file "<glob>" [nocase]`: Select the reported file by name or repository-relative path. Repeat the directive to allow any of the patterns.
 - `@locked true|false`: Prevents repository laws or `lawgiver.toml` overrides from disabling, weakening, or replacing a personal-layer law.
+
+### Select files without a regular expression
+
+Use `lawgiver schema -r` to check the built-in tags and extensions for your build. An unsupported tag is a load error even in an empty repository. A supported tag with no matching files is valid. External extractors add their configured language tags. If a scan needs a tag available only from a repository command, review that command before you enable it with `-X`.
+
+For Markdown only, use both directives. `text` also covers `.mdx`, `.txt`, and `.rst`. `md` is an extension, not a built-in language tag.
+
+```prolog
+@law docs/no-draft-marker
+@severity warning
+@lang text
+@file "*.md" nocase
+violation(File, Line, 1, "DRAFT") :-
+    text_line(File, Line, "prose", Text),
+    contains(Text, "DRAFT").
+```
+
+| Selector | Matches |
+| --- | --- |
+| `@file "Makefile"` | The entire basename at any depth, not `NotMakefile` or `makefile` |
+| `@file "./Makefile"` | Only the root `Makefile` |
+| `@file "tools/makefile.inc"` | Only that path from the repository root |
+| `@file "docs/*.md"` | Direct children of `docs` with a lowercase `.md` extension |
+| `@file "docs/**/*.md" nocase` | Markdown at any depth under `docs`, including `docs/Guide.MD` |
+
+Write `/` between path components. Without `/`, the glob matches the whole basename. With `/`, it matches the whole relative path. Matching is case-sensitive unless you add `nocase`, which ignores ASCII case in the entire pattern. `*` stays within one component. Use `**/` for zero or more directories. Character classes, `?`, and alternatives such as `*.{md,mdx}` are also supported.
+
+Use `repo_file` for name checks that do not require an extractor:
+
+```prolog
+@law repo/review-makefiles
+@severity info
+@file "Makefile"
+@file "makefile.inc"
+violation(File, 1, 1, File) :- repo_file(File).
+```
+
+`@file` does not enable an extractor or override scan exclusions. To inspect file contents, use a relation from an extractor that handles the file. If you set `@lang` and `@file`, both must match the first argument of `violation`. Other files can still supply evidence for joins and negation. Keep conditions on those files in the clause body. Use `glob_match` there for dynamic patterns.
+
+Lawgiver can skip content extraction when no active law needs the file. Measure with `lawgiver enforce -U -N -z` before and after a scope change. Other laws or cross-file dependencies can still require the same input.
 
 ## Law Unit Tests and Precision Suites (`lawgiver test`)
 

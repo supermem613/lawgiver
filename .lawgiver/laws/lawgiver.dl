@@ -39,9 +39,9 @@ violation(File, 1, 1, Spec) :-
 @message "Name a fact for its concept, not the code extractor that produces it."
 @fix "Remove the producer prefix. Keep syntax terms such as JSX when they name the concept."
 @lang rust
+@file "crates/lawgiver-core/src/facts.rs"
 
 violation(File, Line, Col, Name) :-
     string_lit(File, Line, Col, Name),
-    File == "crates/lawgiver-core/src/facts.rs",
     matches(Name, "(?i)^(rust|typescript|ts|javascript|js|c|cpp|csharp|scala)_[a-z][a-z0-9_]*$"),
     test_context(File, Line, Col, false).

@@ -265,10 +265,11 @@ fn load_snapshot_from_dir(
         // The base may predate a fact migration. Only the current laws must run today.
         if current {
             for program in &programs {
-                lawgiver_laws::loader::validate_fact_references(
+                lawgiver_laws::loader::validate_program(
                     program,
                     &file.to_string_lossy(),
                     &config,
+                    None,
                 )
                 .map_err(|e| e.to_string())?;
             }

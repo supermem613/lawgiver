@@ -208,6 +208,15 @@ fn collect_dl_dir_stats(dir: &Path, prefix: &str, out: &mut Vec<SnapshotFileStat
 }
 
 pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws, LawsError> {
+    // Metadata-only callers can inspect configured laws without running extractors.
+    load_workspace_laws_for_scan(options, true)
+}
+
+/// Validate active laws against the extractors available to this scan.
+pub fn load_workspace_laws_for_scan(
+    options: &LoadOptions,
+    allow_repo_extractors: bool,
+) -> Result<LoadedWorkspaceLaws, LawsError> {
     let ConfigLayers {
         user_dir,
         config: merged_config,
@@ -283,7 +292,12 @@ pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws,
 
     let law_set = deduplicate_laws(candidates);
     for law in &law_set.laws {
-        validate_fact_references(&law.program, &law.source_path, &merged_config)?;
+        validate_program(
+            &law.program,
+            &law.source_path,
+            &merged_config,
+            (!allow_repo_extractors).then_some(&untrusted_repo_extractors),
+        )?;
     }
 
     Ok(LoadedWorkspaceLaws {
@@ -293,6 +307,58 @@ pub fn load_workspace_laws(options: &LoadOptions) -> Result<LoadedWorkspaceLaws,
         user_dir,
         untrusted_repo_extractors,
         effective_params,
+    })
+}
+
+/// Validate against the build and configuration, not the current input files.
+pub fn validate_program(
+    program: &LawProgram,
+    path: &str,
+    config: &LawgiverConfig,
+    skipped: Option<&BTreeSet<String>>,
+) -> Result<(), LawsError> {
+    validate_language(program, path, config, skipped)?;
+    validate_fact_references(program, path, config)
+}
+
+fn validate_language(
+    program: &LawProgram,
+    path: &str,
+    config: &LawgiverConfig,
+    skipped: Option<&BTreeSet<String>>,
+) -> Result<(), LawsError> {
+    let Some(tag) = &program.lang else {
+        return Ok(());
+    };
+    let builtins = lawgiver_extract::ExtractorRegistry::builtin_languages();
+    if builtins.contains(tag) {
+        return Ok(());
+    }
+    let mut available = BTreeSet::new();
+    let mut disabled = false;
+    for (id, ext) in &config.extractors {
+        if skipped.is_some_and(|ids| ids.contains(id)) {
+            disabled |= ext.language == *tag;
+        } else if ext.language == *tag {
+            return Ok(());
+        } else {
+            available.insert(ext.language.as_str());
+        }
+    }
+    available.extend(builtins.iter().map(String::as_str));
+    available.insert("any");
+    Err(LawsError::InvalidLanguage {
+        path: path.to_owned(),
+        law_id: program.id.clone(),
+        tag: tag.clone(),
+        reason: if disabled {
+            "repository extractor skipped. Review its command before enabling it with -X".into()
+        } else {
+            format!(
+                "supported tags: {}",
+                available.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        },
     })
 }
 
