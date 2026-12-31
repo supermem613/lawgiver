@@ -5,6 +5,76 @@ use std::fs;
 use lawgiver::{enforce_at, Error, Severity};
 
 #[test]
+fn direct_rust_suppressions_report_each_attribute_site() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let laws = root.join(".lawgiver/laws");
+    let file = "crates/duckling-core/src/lib.rs";
+    fs::create_dir_all(&laws).unwrap();
+    fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+    fs::write(
+        laws.join("guards.dl"),
+        r#"@schema 1
+
+@law duckling/no-lint-suppression
+@severity error
+@lang rust
+@message "Fix the lint instead of suppressing it with #[allow] or #[expect]."
+
+violation(File, Line, Col, Text) :-
+    suppression(File, Line, Col, Text),
+    starts_with(File, "crates/").
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(file),
+        r#"#![allow(dead_code)]
+#[derive(Debug)]
+struct Clean;
+#[expect(unused_variables)]
+fn read() {
+    #[allow(unused_mut)]
+    let mut x = 0;
+    #[expect(unused_variables)]
+    let y = 1;
+}
+struct Record {
+    #[allow(dead_code)]
+    value: i32,
+}
+enum Choice {
+    #[expect(dead_code)]
+    Unused,
+}
+#[cfg_attr(test, allow(dead_code))]
+fn conditional() {}
+"#,
+    )
+    .unwrap();
+
+    let Error::Violations(findings) = enforce_at(root).unwrap_err() else {
+        panic!("expected lint suppression findings");
+    };
+    let mut sites: Vec<_> = findings
+        .iter()
+        .map(|f| (f.file.as_str(), f.line, f.column))
+        .collect();
+    sites.sort_unstable();
+    assert_eq!(
+        sites,
+        [
+            (file, 1, 1),
+            (file, 4, 1),
+            (file, 6, 5),
+            (file, 8, 5),
+            (file, 12, 5),
+            (file, 16, 5),
+        ]
+    );
+}
+
+#[test]
 fn discovery_stops_before_personal_laws() {
     use std::process::Command;
 

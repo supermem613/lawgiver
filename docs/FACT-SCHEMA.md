@@ -272,6 +272,8 @@ test_module_path(File, Line, Col, Path) :-
 
 The owner position matches the existing declaration fact. For modules it starts at the first outer attribute if present. For functions it starts at the signature. An inner attribute belongs to its enclosing item, not the next declaration. The relation covers item attributes emitted by `attr`, without expanding macros or `cfg_attr`. Laws that do not request it incur no ownership rows.
 
+Rust `attr` records direct attributes at the `#`, including those on local bindings, fields, and enum variants. Each direct `allow` or `expect` also emits one `suppression`. For `#[cfg_attr(test, allow(dead_code))]`, `attr` records `cfg_attr` and `conditional_attr` records `allow`. The extractor does not evaluate `test` or emit an unconditional `suppression` for the nested attribute.
+
 `conditional_attr` reports each attribute that a `cfg_attr` could apply, without evaluating the condition. For `#[cfg_attr(test, cfg_attr(unix, tool::check), doc = "allow")]`, the two names are `tool::check` and `doc`. The extractor skips the conditions, nested wrappers and argument contents. It removes `r#` from path segments. It does not resolve aliases or expand macros.
 
 `Line` and `Col` locate the nested path. `AttrLine` and `AttrCol` locate the outermost `#` for joins with `attr` or `attr_owner`. The relation covers the same sites as Rust `attr`, including crate attributes. Only laws that request it parse the payloads. The direct `attr`, `suppression` and `ignored_test` facts do not change.

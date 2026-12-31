@@ -89,7 +89,7 @@ impl Extractor for RustExtractor {
     }
 
     fn version(&self) -> &str {
-        "22"
+        "23"
     }
 
     fn domain(&self) -> RelationDomain {
@@ -158,7 +158,8 @@ impl Extractor for RustExtractor {
             needs_conditional_attr: facts.wants_any(&[REL_CONDITIONAL_ATTR]),
             needs_path_ref: facts.wants_any(&[REL_PATH_REF]),
             cfg_requirements: facts.wants_any(&[REL_CFG_REQUIREMENT]).then(Vec::new),
-            needs_attr_details: facts.wants_any(&[REL_ATTR, REL_SUPPRESSION, REL_IGNORED_TEST]),
+            needs_attr_details: facts.wants_any(&[REL_ATTR, REL_SUPPRESSION]),
+            needs_ignored_test: facts.wants_any(&[REL_IGNORED_TEST]),
             inline_mod_dir: facts.wants_any(&[REL_MODULE_STEM]).then(String::new),
             needs_test_context: contexts.wants(Sites::ALL)
                 || facts.wants_any(&[
@@ -223,6 +224,7 @@ struct RustVisitor<'a, 'n> {
     needs_conditional_attr: bool,
     needs_path_ref: bool,
     needs_attr_details: bool,
+    needs_ignored_test: bool,
     needs_test_context: bool,
     contexts: crate::source::TestContexts<'a>,
     context: cfg::Context,
@@ -255,15 +257,14 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         (start.line as i64, (start.column + 1) as i64)
     }
 
+    // Only item visitors know the owner coordinates and the ignored function's name.
     fn record_attrs(
         &mut self,
         attrs: &[syn::Attribute],
         owner: Option<Span>,
         fn_name: Option<&str>,
     ) {
-        if attrs.is_empty()
-            || !(self.needs_attr_owner || self.needs_attr_details || self.needs_conditional_attr)
-        {
+        if attrs.is_empty() || !(self.needs_attr_owner || self.needs_ignored_test) {
             return;
         }
         let owner = owner.filter(|_| self.needs_attr_owner).map(Self::line_col);
@@ -280,33 +281,46 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
                     ]
                 });
             }
-            if self.needs_attr_details {
-                self.record_attr_details(attr, (line, col), fn_name);
-            }
-            if self.needs_conditional_attr {
-                for (span, name) in cfg::conditional_paths(attr) {
-                    let (inner_line, inner_col) = Self::line_col(span);
-                    self.facts.push(REL_CONDITIONAL_ATTR, || {
-                        vec![
-                            RawValue::str(self.rel_path),
-                            RawValue::int(inner_line),
-                            RawValue::int(inner_col),
-                            RawValue::int(line),
-                            RawValue::int(col),
-                            RawValue::str(name),
-                        ]
-                    });
-                }
+            if self.needs_ignored_test && attr.path().is_ident("ignore") {
+                self.facts.push(REL_IGNORED_TEST, || {
+                    vec![
+                        RawValue::str(self.rel_path),
+                        RawValue::int(line),
+                        RawValue::int(col),
+                        RawValue::str(fn_name.unwrap_or("unknown")),
+                    ]
+                });
             }
         }
     }
 
-    fn record_attr_details(
-        &mut self,
-        attr: &syn::Attribute,
-        (line, col): (i64, i64),
-        fn_name: Option<&str>,
-    ) {
+    fn record_attr_details(&mut self, attr: &syn::Attribute) {
+        if !(self.needs_attr_details || self.needs_conditional_attr) {
+            return;
+        }
+        let (line, col) = Self::line_col(attr.pound_token.span);
+        if self.needs_conditional_attr {
+            for (span, name) in cfg::conditional_paths(attr) {
+                let (inner_line, inner_col) = Self::line_col(span);
+                self.facts.push(REL_CONDITIONAL_ATTR, || {
+                    vec![
+                        RawValue::str(self.rel_path),
+                        RawValue::int(inner_line),
+                        RawValue::int(inner_col),
+                        RawValue::int(line),
+                        RawValue::int(col),
+                        RawValue::str(name),
+                    ]
+                });
+            }
+        }
+        if !self.needs_attr_details {
+            return;
+        }
+        let suppression = attr.path().is_ident("allow") || attr.path().is_ident("expect");
+        if !suppression && !self.facts.wants(REL_ATTR) {
+            return;
+        }
         let name = path_to_string(attr.path());
         let raw = quote_attr_tokens(attr);
         self.facts.push(REL_ATTR, || {
@@ -318,23 +332,13 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
                 RawValue::str(&raw),
             ]
         });
-        if name == "allow" || name == "expect" {
+        if suppression {
             self.facts.push(REL_SUPPRESSION, || {
                 vec![
                     RawValue::str(self.rel_path),
                     RawValue::int(line),
                     RawValue::int(col),
                     RawValue::str(format!("#[{name}({raw})]")),
-                ]
-            });
-        }
-        if name == "ignore" {
-            self.facts.push(REL_IGNORED_TEST, || {
-                vec![
-                    RawValue::str(self.rel_path),
-                    RawValue::int(line),
-                    RawValue::int(col),
-                    RawValue::str(fn_name.unwrap_or("unknown")),
                 ]
             });
         }
@@ -748,6 +752,24 @@ impl<'a, 'n> RustVisitor<'a, 'n> {
         let is_exported = matches!(definition, Some((syn::Visibility::Public(_), _)));
 
         self.record_attrs(attrs, Some(span), Some(&name));
+        // Inputs and return types use the normal visitor below. Walk the remaining
+        // signature for attributes only, without emitting new type or call facts.
+        if self.needs_attr_details || self.needs_conditional_attr {
+            struct SignatureAttrs<'v, 'a, 'n>(&'v mut RustVisitor<'a, 'n>);
+            impl<'ast> Visit<'ast> for SignatureAttrs<'_, '_, '_> {
+                fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+                    self.0.record_attr_details(attr);
+                }
+            }
+            let mut visitor = SignatureAttrs(self);
+            for attr in attrs {
+                visitor.visit_attribute(attr);
+            }
+            visitor.visit_generics(&sig.generics);
+            if let Some(variadic) = &sig.variadic {
+                visitor.visit_variadic(variadic);
+            }
+        }
 
         self.contexts.push(
             self.facts,
@@ -844,6 +866,11 @@ macro_rules! cfg_scopes {
 }
 
 impl<'ast, 'a, 'n> Visit<'ast> for RustVisitor<'a, 'n> {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        self.record_attr_details(attr);
+        visit::visit_attribute(self, attr);
+    }
+
     cfg_scopes! {
         visit_item_foreign_mod: ItemForeignMod,
         visit_item_macro: ItemMacro,

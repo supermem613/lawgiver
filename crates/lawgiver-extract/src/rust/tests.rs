@@ -141,6 +141,99 @@ a.write(true).field.open(x);
 }
 
 #[test]
+fn direct_rust_attributes_are_recorded_once_across_syntax_nodes() {
+    let ext = RustExtractor::new();
+    let input = ExtractInput {
+        rel_path: "src/lib.rs",
+        abs_path: Path::new("src/lib.rs"),
+        source: r##"#![allow(dead_code)]
+#[derive(Debug)]
+struct Record { #[expect(dead_code)] field: i32 }
+enum Choice { #[allow(dead_code)] Unused }
+#[test]
+#[ignore]
+fn skipped() {
+    #[allow(unused_mut)] let mut x = 0;
+    #[expect(unused_variables)] let y = "#[allow(fake)]";
+    // #[expect(fake)]
+    #[cfg_attr(test, allow(unused))] let z = 1;
+    #[allow(unused)] match x { #[expect(unused)] _ => () }
+}
+#[expect(unused)]
+fn read<#[allow(unused)] T>(#[allow(unused)] arg: T) {}
+trait Trait<const N: usize> {}
+fn bounded<T>() where T: Trait<{
+    #[allow(unused_variables)] let unused = 0;
+    1
+}> {}
+"##,
+        content_hash: "h",
+    };
+    let facts = ext.extract_all(&input).unwrap();
+    let rows = |relation: &str| {
+        facts
+            .iter()
+            .filter(|fact| fact.relation == relation)
+            .map(|fact| fact.args.as_slice())
+            .collect::<Vec<_>>()
+    };
+    let attrs = rows(REL_ATTR);
+    let sites: Vec<_> = attrs
+        .iter()
+        .map(|args| match args {
+            [RawValue::Str(file), RawValue::Int(line), RawValue::Int(col), RawValue::Str(name), RawValue::Str(args)] => {
+                assert_eq!(file, input.rel_path);
+                (*line, *col, name.as_str(), args.as_str())
+            }
+            _ => panic!("invalid attr: {args:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            (1, 1, "allow", "dead_code"),
+            (2, 1, "derive", "Debug"),
+            (3, 17, "expect", "dead_code"),
+            (4, 15, "allow", "dead_code"),
+            (5, 1, "test", ""),
+            (6, 1, "ignore", ""),
+            (8, 5, "allow", "unused_mut"),
+            (9, 5, "expect", "unused_variables"),
+            (11, 5, "cfg_attr", "test , allow (unused)"),
+            (12, 5, "allow", "unused"),
+            (12, 32, "expect", "unused"),
+            (14, 1, "expect", "unused"),
+            (15, 9, "allow", "unused"),
+            (15, 29, "allow", "unused"),
+            (18, 5, "allow", "unused_variables"),
+        ]
+    );
+    let suppressions: Vec<_> = sites
+        .iter()
+        .filter(|(_, _, name, _)| matches!(*name, "allow" | "expect"))
+        .map(|(line, col, name, args)| {
+            [
+                RawValue::str(input.rel_path),
+                RawValue::int(*line),
+                RawValue::int(*col),
+                RawValue::str(format!("#[{name}({args})]")),
+            ]
+        })
+        .collect();
+    assert_eq!(rows(REL_SUPPRESSION), suppressions);
+    assert_eq!(
+        rows(REL_IGNORED_TEST),
+        [[
+            RawValue::str(input.rel_path),
+            RawValue::int(6),
+            RawValue::int(1),
+            RawValue::str("skipped"),
+        ]]
+    );
+    assert_needed_facts_match_full_extraction(&ext, &input, &facts);
+}
+
+#[test]
 fn conditional_attr_links_payload_paths_to_the_outer_attribute() {
     let ext = RustExtractor::new();
     let input = ExtractInput {
