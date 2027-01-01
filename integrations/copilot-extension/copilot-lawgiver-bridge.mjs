@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 // Measured on Windows (release binary, 7 hook laws + ancestor_has):
 // cold first call ~55 ms, warm p50 0.21 ms, warm p95 0.42 ms.
@@ -26,7 +27,7 @@ function failClosedResponse(eventName, reason) {
 }
 
 /**
- * Creates a persistent NDJSON stream bridge backed by `lawgiver hook -S`.
+ * Creates a persistent NDJSON stream bridge backed by `lawgiver hook -S -p <laws-dir>`.
  *
  * The child process starts lazily on the first request, retains parsed `.dl`
  * laws and `ancestor_has` filesystem probe caches across the session, and
@@ -35,6 +36,7 @@ function failClosedResponse(eventName, reason) {
 export function createLawgiverBridge(options = {}) {
   const binary = options.binary ?? "lawgiver";
   const cwd = options.cwd ?? process.cwd();
+  const lawsDir = options.lawsDir ?? fileURLToPath(new URL("./laws", import.meta.url));
   const extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
   const spawnArgs = Array.isArray(options.spawnArgs) ? options.spawnArgs : null;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -99,7 +101,7 @@ export function createLawgiverBridge(options = {}) {
     }
 
     stderrTail = "";
-    const args = spawnArgs ?? ["-C", cwd, "hook", "-S", ...extraArgs];
+    const args = spawnArgs ?? ["-C", cwd, "hook", "-S", ...extraArgs, "-p", lawsDir];
     let proc;
     try {
       proc = spawn(binary, args, {

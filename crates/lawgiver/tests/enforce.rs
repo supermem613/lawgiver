@@ -75,7 +75,7 @@ fn conditional() {}
 }
 
 #[test]
-fn discovery_stops_before_personal_laws() {
+fn discovery_stops_before_home_state() {
     use std::process::Command;
 
     if let Ok(case) = std::env::var("LAWGIVER_DISCOVERY_CHILD") {
@@ -83,7 +83,7 @@ fn discovery_stops_before_personal_laws() {
         let home = cwd.parent().unwrap().parent().unwrap();
         assert!(matches!(
             enforce_at(home),
-            Err(Error::Execution(message)) if message.contains("personal policy directory")
+            Err(Error::Execution(message)) if message.contains("not a repository policy root")
         ));
         let result = lawgiver::enforce_workspace();
         assert_eq!(std::env::current_dir().unwrap(), cwd);
@@ -108,7 +108,7 @@ fn discovery_stops_before_personal_laws() {
     .unwrap();
     let run = |case| {
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "discovery_stops_before_personal_laws"])
+            .args(["--exact", "discovery_stops_before_home_state"])
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("LAWGIVER_DISCOVERY_CHILD", case)

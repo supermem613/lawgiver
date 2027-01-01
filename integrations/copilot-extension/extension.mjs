@@ -23,4 +23,4 @@ const session = await joinSession({
   },
 });
 
-await session.log("Lawgiver hook stream active (`lawgiver hook -S`)", { ephemeral: true });
+await session.log("Lawgiver hook stream active (`lawgiver hook -S -p <laws-dir>`)", { ephemeral: true });

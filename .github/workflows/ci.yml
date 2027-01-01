@@ -55,14 +55,14 @@ jobs:
         shell: bash
         run: |
           ./target/debug/lawgiver test examples
-          ./target/debug/lawgiver enforce -U -f github
+          ./target/debug/lawgiver enforce -f github
           ./target/debug/lawgiver doctor
       - name: Verify example law suites, self-enforce, and doctor (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           .\target\debug\lawgiver.exe test examples
-          .\target\debug\lawgiver.exe enforce -U -f github
+          .\target\debug\lawgiver.exe enforce -f github
           .\target\debug\lawgiver.exe doctor
 
   test-macos:
@@ -80,5 +80,5 @@ jobs:
         shell: bash
         run: |
           ./target/debug/lawgiver test examples
-          ./target/debug/lawgiver enforce -U -f github
+          ./target/debug/lawgiver enforce -f github
           ./target/debug/lawgiver doctor

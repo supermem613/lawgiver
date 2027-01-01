@@ -92,7 +92,7 @@ External extractors configured in `lawgiver.toml` can also declare `domain` (def
 | `git_changed_file(File, Status)` | `str, str` | `primitive` | `engine` | Changed or untracked file from `<base>...HEAD` (`-r`), working tree `git status`, or `-G` (`A`, `M`, `D`, `R`, `?`) |
 | `git_changed_line(File, Line)` | `str, int` | `primitive` | `engine` | 1-based added or modified line number from `<base>...HEAD` (`-r`) or `git diff -U0 HEAD` |
 | `git_base_data_value(File, KeyPath, Value)` | `str, str, str` | `primitive` | `engine` | Structured data key-value leaf from the git base ref for changed JSON, JSONC, YAML, and TOML files |
-| `law_param(LawId, Key, Value)` | `str, str, str` | `primitive` | `engine` | Configured parameter value from `[laws."<id>".params]` in `lawgiver.toml` (immutable on `@locked true` user laws) |
+| `law_param(LawId, Key, Value)` | `str, str, str` | `primitive` | `engine` | Value from `[laws."<id>".params]` in the selected `lawgiver.toml` |
 | `loaded_policy(RelPath)` | `str` | `primitive` | `engine` | Scan only. One repository-relative path with `/` separators per repo-layer file that contributes an active law after overrides, selection, and deduplication. A registry entry or `repo_file` alone does not prove a load. |
 
 ## Cross-Language Code Relations

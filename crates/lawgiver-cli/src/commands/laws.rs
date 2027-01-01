@@ -30,8 +30,7 @@ struct LawInfo {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LawsOutput {
-    user_laws_dir: String,
-    repo_laws_dir: String,
+    repo_laws_dir: Option<String>,
     dedup: DedupReport,
     laws: Vec<LawInfo>,
 }
@@ -56,8 +55,7 @@ pub fn run<W: Write>(
                 cwd.join(pb)
             }
         }),
-        user_dir: None,
-        include_user_laws: !opts.no_user_laws,
+        hook_laws_dir: None,
         filter_laws: Vec::new(),
     };
 
@@ -81,16 +79,9 @@ pub fn run<W: Write>(
         workspace.law_set.report.collapsed_by_id + workspace.law_set.report.collapsed_by_ast;
     perf.record_phase("load_laws", phase_start.elapsed(), None);
 
-    let user_laws_dir = workspace
-        .user_dir
-        .join("laws")
-        .to_string_lossy()
-        .to_string();
-    let repo_laws_dir = cwd
-        .join(".lawgiver")
-        .join("laws")
-        .to_string_lossy()
-        .to_string();
+    let repo_dot_dir = cwd.join(".lawgiver");
+    let repo_laws_dir = (!lawgiver_laws::config::is_user_state_dir(&repo_dot_dir))
+        .then(|| repo_dot_dir.join("laws").to_string_lossy().into_owned());
 
     let laws = workspace
         .law_set
@@ -112,7 +103,6 @@ pub fn run<W: Write>(
     write_ok(
         "laws",
         LawsOutput {
-            user_laws_dir,
             repo_laws_dir,
             dedup: workspace.law_set.report,
             laws,

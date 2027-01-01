@@ -154,8 +154,7 @@ pub fn run<W: Write>(
     let load_opts = LoadOptions {
         repo_root: cwd.to_path_buf(),
         config_path: opts.config.as_deref().map(|p| resolve_path(cwd, p)),
-        user_dir: None,
-        include_user_laws: !opts.no_user_laws,
+        hook_laws_dir: None,
         filter_laws: opts.laws.clone(),
     };
     let workspace = match load_workspace_laws_for_scan(&load_opts, opts.allow_repo_extractors) {
@@ -172,13 +171,7 @@ pub fn run<W: Write>(
             );
         }
     };
-    let (registry, _) = match build_registry(
-        cwd,
-        &workspace.user_dir,
-        &workspace.config,
-        &workspace.untrusted_repo_extractors,
-        opts.allow_repo_extractors,
-    ) {
+    let (registry, _) = match build_registry(cwd, &workspace.config, opts.allow_repo_extractors) {
         Ok(r) => r,
         Err(err) => {
             return write_err(

@@ -9,7 +9,7 @@ lawgiver schema enforce
 
 ## Matrix v5 CLI
 
-Every public flag uses one hyphen and one ASCII letter, for example `-l`, `-n`, `-m`, `-U`, `-z`, `-b`, `-r`, and `-f`. Long flags and multi-character flags are invalid.
+Every public flag uses one hyphen and one ASCII letter, for example `-l`, `-n`, `-m`, `-z`, `-b`, `-r`, and `-f`. Long flags and multi-character flags are invalid.
 
 Use `lawgiver test -n <index>` for exact case selection, `lawgiver test -n <index> -m` for exact mutation proof, and `lawgiver test -l <law-id>` for law filtering. For `lawgiver enforce`, pass repeatable `-l <law-id>` flags to run a subset of laws; there is no `-L <file>` flag.
 
@@ -56,7 +56,7 @@ Baseline v2 is the only supported format. It records exact severity keying; chan
 
 ```powershell
 lawgiver baseline -o .lawgiver/baseline.json
-lawgiver enforce -U -b .lawgiver/baseline.json
+lawgiver enforce -b .lawgiver/baseline.json
 ```
 
 Do not describe or support older baseline formats.
@@ -73,7 +73,7 @@ Register files that native guards cannot or should not infer. When adding a gold
 - Pair config-value laws with a `data_parse_error/3` law so malformed configs fail closed.
 - Combine `@lang text` with `@file "*.md" nocase` for Markdown only. Both apply to the reported file. Keep filters on supporting files in the clause body.
 - For names without an extractor, use `@file "Makefile"` with `repo_file(File)` and omit `@lang`.
-- Put selective file filters (`File == "..."` or `matches(File, ...)`) before wide joins (`import_resolved`, `data_value`) and check `slowestLaws` via `lawgiver enforce -U -z`.
+- Put selective file filters (`File == "..."` or `matches(File, ...)`) before wide joins (`import_resolved`, `data_value`) and check `slowestLaws` via `lawgiver enforce -z`.
 - Copy legacy linter ignore scope (`scripts/`, `tests/`, `e2e/`, `*.test.*`, `*.stories.*`) into `.dl` carve-outs explicitly.
 - Put exact `expect_lines` in sibling tests.
 - Heuristic laws require 15 or more diverse hard negatives.

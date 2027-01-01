@@ -3,7 +3,7 @@
   "version": "0.5.1",
   "type": "module",
   "private": true,
-  "description": "Thin Copilot CLI SDK adapter that streams hook and permission events to a persistent `lawgiver hook -S` child process.",
+  "description": "Streams Copilot CLI hook events to Lawgiver with the laws directory beside this extension.",
   "scripts": {
     "test": "node --test tests/*.test.mjs"
   }

@@ -170,7 +170,7 @@ pub struct HookAuditEntry<'a> {
 }
 
 /// Appends one compact JSONL audit record when `[hooks] audit_log = true` is enabled
-/// in user config. Stores decision metadata and law IDs only; omits raw finding symbols
+/// in the selected hook config. Stores decision metadata and law IDs only; omits raw finding symbols
 /// and tool arguments so sensitive values are never written to disk.
 pub fn append_hook_audit_entry(
     custom_path: Option<&str>,

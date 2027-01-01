@@ -154,7 +154,7 @@ pub fn default_cache_dir() -> PathBuf {
     std::env::temp_dir().join("lawgiver-cache")
 }
 
-/// Resolves the per-user lawgiver directory (`~/.lawgiver`, holding `laws/` and `lawgiver.toml`).
+/// Resolves the per-user runtime state directory (`~/.lawgiver`).
 pub fn default_user_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -170,6 +170,17 @@ pub fn default_user_dir() -> PathBuf {
         }
     }
     PathBuf::from(".lawgiver")
+}
+
+pub fn is_user_state_dir(path: &Path) -> bool {
+    let state_dir = default_user_dir();
+    state_dir.is_absolute()
+        && (path == state_dir
+            || path
+                .canonicalize()
+                .ok()
+                .zip(state_dir.canonicalize().ok())
+                .is_some_and(|(path, state)| path == state))
 }
 
 #[cfg(test)]

@@ -34,7 +34,6 @@ pub struct CliCatalog {
     pub artifact_versions: ArtifactVersions,
     pub flag_contract: &'static str,
     pub default_cache_dir: &'static str,
-    pub default_user_laws_dir: &'static str,
     pub global_flags: &'static [FlagSchema],
     pub commands: &'static [CommandSchema],
     pub domains: Vec<DomainSummary>,
@@ -77,6 +76,12 @@ pub static GLOBAL_FLAGS: &[FlagSchema] = &[
 
 static ENFORCE_FLAGS: &[FlagSchema] = &[
     FlagSchema {
+        flag: "-p",
+        value: Some("<law.dl>"),
+        repeatable: true,
+        description: "Check exactly one target file using only the named .dl files. No config, Git, other files, or disk cache.",
+    },
+    FlagSchema {
         flag: "-l",
         value: Some("<law>"),
         repeatable: true,
@@ -117,12 +122,6 @@ static ENFORCE_FLAGS: &[FlagSchema] = &[
         value: None,
         repeatable: false,
         description: "Bypass cache reads and writes for this run",
-    },
-    FlagSchema {
-        flag: "-U",
-        value: None,
-        repeatable: false,
-        description: "Disable per-user laws (~/.lawgiver/laws)",
     },
     FlagSchema {
         flag: "-X",
@@ -170,16 +169,10 @@ static HOOK_FLAGS: &[FlagSchema] = &[
         description: "Run only the specified law ID(s)",
     },
     FlagSchema {
-        flag: "-c",
-        value: Some("<file>"),
+        flag: "-p",
+        value: Some("<laws-dir>"),
         repeatable: false,
-        description: "Explicit lawgiver.toml config path",
-    },
-    FlagSchema {
-        flag: "-U",
-        value: None,
-        repeatable: false,
-        description: "Disable per-user laws (~/.lawgiver/laws)",
+        description: "Required directory of .dl laws and optional lawgiver.toml",
     },
     FlagSchema {
         flag: "-f",
@@ -195,20 +188,12 @@ static HOOK_FLAGS: &[FlagSchema] = &[
     },
 ];
 
-static LAWS_FLAGS: &[FlagSchema] = &[
-    FlagSchema {
-        flag: "-c",
-        value: Some("<file>"),
-        repeatable: false,
-        description: "Explicit lawgiver.toml config path",
-    },
-    FlagSchema {
-        flag: "-U",
-        value: None,
-        repeatable: false,
-        description: "Disable per-user laws (~/.lawgiver/laws)",
-    },
-];
+static LAWS_FLAGS: &[FlagSchema] = &[FlagSchema {
+    flag: "-c",
+    value: Some("<file>"),
+    repeatable: false,
+    description: "Explicit lawgiver.toml config path",
+}];
 
 static TEST_FLAGS: &[FlagSchema] = &[
     FlagSchema {
@@ -222,12 +207,6 @@ static TEST_FLAGS: &[FlagSchema] = &[
         value: Some("<file>"),
         repeatable: false,
         description: "Explicit lawgiver.toml config path",
-    },
-    FlagSchema {
-        flag: "-U",
-        value: None,
-        repeatable: false,
-        description: "Disable per-user laws and tests (~/.lawgiver/laws, ~/.lawgiver/tests)",
     },
     FlagSchema {
         flag: "-X",
@@ -324,12 +303,6 @@ static DOCTOR_FLAGS: &[FlagSchema] = &[
         value: Some("<dir>"),
         repeatable: false,
         description: "Override cache directory",
-    },
-    FlagSchema {
-        flag: "-U",
-        value: None,
-        repeatable: false,
-        description: "Disable per-user laws (~/.lawgiver/laws)",
     },
     FlagSchema {
         flag: "-X",
@@ -435,12 +408,6 @@ static BASELINE_FLAGS: &[FlagSchema] = &[
         value: None,
         repeatable: false,
         description: "Bypass cache reads and writes",
-    },
-    FlagSchema {
-        flag: "-U",
-        value: None,
-        repeatable: false,
-        description: "Disable per-user laws (~/.lawgiver/laws)",
     },
     FlagSchema {
         flag: "-X",
@@ -572,8 +539,8 @@ static UPDATE_FLAGS: &[FlagSchema] = &[
 pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "enforce",
-        summary: "Extract facts and evaluate active Datalog laws across repository files",
-        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-b <file>] [-r <git-ref>] [-G <csv>] [-N] [-U] [-X] [-e <glob>] [-f json|sarif|github] [-q] [-S] [-z|-Z] [paths...]",
+        summary: "Evaluate repository laws or check one file against exact law files without a cache",
+        usage: "lawgiver enforce [-l <law>] [-c <file>] [-d <dir>] [-b <file>] [-r <git-ref>] [-G <csv>] [-N] [-X] [-e <glob>] [-f json|sarif|github] [-q] [-S] [-z|-Z] [paths...]\n  lawgiver enforce -p <law.dl> [-p <law.dl>] [-f json|sarif|github] [-q] [-z|-Z] <file>",
         exit_codes: &[
             "0: clean (zero error-severity findings)",
             "1: one or more error-severity findings",
@@ -583,8 +550,8 @@ pub static COMMANDS: &[CommandSchema] = &[
     },
     CommandSchema {
         name: "hook",
-        summary: "Evaluate one agent CLI hook JSON payload (or an NDJSON stream with -S) against Datalog hook laws",
-        usage: "lawgiver hook [-i <file>] [-l <law>] [-c <file>] [-U] [-S] [-f copilot|claude|codex|json] [-z|-Z]",
+        summary: "Evaluate an agent hook payload or NDJSON stream against one explicit laws directory",
+        usage: "lawgiver hook -p <laws-dir> [-i <file>] [-l <law>] [-S] [-f copilot|claude|codex|json] [-z|-Z]",
         exit_codes: &[
             "0: evaluated in copilot/claude/codex host mode or -S stream mode (JSON carries allow/deny decision), or allowed in one-shot -f json mode",
             "2: blocked in one-shot -f json mode, or invalid payload/args/runtime error",
@@ -604,14 +571,14 @@ pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "laws",
         summary: "List active laws, layers, lock status, AST hashes, and dedup summary",
-        usage: "lawgiver laws [-c <file>] [-U] [-z|-Z]",
+        usage: "lawgiver laws [-c <file>] [-z|-Z]",
         exit_codes: &["0: success", "2: invalid arguments or law error"],
         flags: LAWS_FLAGS,
     },
     CommandSchema {
         name: "test",
         summary: "Run optional *.test.toml unit test and precision/recall suites against laws",
-        usage: "lawgiver test [-l <law>] [-c <file>] [-U] [-X] [-z|-Z] [paths...]",
+        usage: "lawgiver test [-l <law>] [-c <file>] [-X] [-z|-Z] [paths...]",
         exit_codes: &[
             "0: all test cases and suite precision/recall thresholds passed",
             "1: one or more test cases or precision/recall thresholds failed",
@@ -629,7 +596,7 @@ pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "baseline",
         summary: "Snapshot existing findings into a line-independent baseline file for incremental ratcheting",
-        usage: "lawgiver baseline [-o <file>] [-l <law>] [-c <file>] [-d <dir>] [-N] [-U] [-X] [-e <glob>] [paths...]",
+        usage: "lawgiver baseline [-o <file>] [-l <law>] [-c <file>] [-d <dir>] [-N] [-X] [-e <glob>] [paths...]",
         exit_codes: &["0: baseline written", "2: invalid arguments or runtime/config error"],
         flags: BASELINE_FLAGS,
     },
@@ -647,7 +614,7 @@ pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "hook-install",
         summary: "Install or merge hook config files for Copilot CLI, Claude Code, and Codex CLI",
-        usage: "lawgiver hook-install [-a copilot|claude|codex|all] [-n] [-z|-Z]",
+        usage: "lawgiver hook-install [-a copilot|claude|codex|all] [-g [-j]] [-n] [-z|-Z]",
         exit_codes: &["0: success", "2: invalid arguments or I/O error"],
         flags: HOOK_INSTALL_FLAGS,
     },
@@ -675,7 +642,7 @@ pub static COMMANDS: &[CommandSchema] = &[
     CommandSchema {
         name: "doctor",
         summary: "Verify extractors, workspace laws, configs, and cache health",
-        usage: "lawgiver doctor [-c <file>] [-d <dir>] [-U] [-X] [-z|-Z]",
+        usage: "lawgiver doctor [-c <file>] [-d <dir>] [-X] [-z|-Z]",
         exit_codes: &["0: healthy", "2: invalid arguments or broken health check"],
         flags: DOCTOR_FLAGS,
     },
@@ -703,7 +670,6 @@ pub fn catalog() -> CliCatalog {
         artifact_versions: ArtifactVersions::current(),
         flag_contract: "Matrix v5: single '-' + single-letter flags only. No --name or multi-character -word public flags.",
         default_cache_dir: "~/.lawgiver/cache",
-        default_user_laws_dir: "~/.lawgiver/laws",
         global_flags: GLOBAL_FLAGS,
         commands: COMMANDS,
         domains: matrix.domains,

@@ -38,11 +38,11 @@ Run `cargo test` once to update the workspace lockfile. Commit the lockfile befo
 `cargo test --release --workspace --all-targets --locked` in CI. No CLI, build script,
 or runtime dependency is needed.
 
-The test scans from the nearest ancestor with `.lawgiver/laws/`, `lawgiver.toml`, or
-`.lawgiver/lawgiver.toml`. Discovery stops at the Git root or before the home directory.
+The test scans repository laws from the nearest ancestor with `.lawgiver/laws/`,
+`lawgiver.toml`, or `.lawgiver/lawgiver.toml`. Discovery stops at the Git root.
 Use `lawgiver::enforce_at(path)` to select the root without changing the working directory.
-It rejects a root whose `.lawgiver` directory is the personal policy directory.
-Both functions ignore personal rules and config, like `lawgiver enforce -U`, and skip the disk cache.
+It rejects a root whose `.lawgiver` directory is an explicit hook law directory.
+Both functions use repository laws only and skip the disk cache.
 Warnings alone return `Ok(Vec<Finding>)`. Error findings return `Error::Violations` with
 the findings. Invalid rules and scan failures return `Error::Execution`.
 
@@ -55,7 +55,7 @@ use. Other features are `typescript` (including JS and JSX), `c`, `cpp`, `scala`
 
 **Upgrading to 1.0:** Fact schema 2 replaces producer-prefixed names without aliases. Unknown facts and incorrect built-in argument counts now stop law loading, even if no files match. Update personal and repository laws with the [migration guide](docs/FACT-SCHEMA.md#upgrading-to-fact-schema-2), check `lawgiver schema -r`, and rerun their tests. Keep `@schema 1` in `.dl` files.
 
-Lawgiver ships with no built-in laws enabled. It evaluates only the `.dl` files you place in `~/.lawgiver/laws/` (personal) and `<repo>/.lawgiver/laws/` (repository).
+Lawgiver ships with no built-in laws enabled. Normal builds, tests, and enforcement evaluate only repository `.dl` laws in `<repo>/.lawgiver/laws/` and the repository config. There is no implicit home law or config lookup.
 
 **[Browse Law Examples](docs/LAW-EXAMPLES.md)** by category. Each entry explains what the law checks and links to its definition and tests.
 
@@ -109,14 +109,14 @@ For contributors without `lawgiver` installed locally, commit `scripts/lawgiver.
 
 ### 3. Use with Copilot CLI hooks
 
-Copy the starter hook laws into your personal `~/.lawgiver/laws/` directory:
+Choose one explicit plain directory for hook laws. It directly contains `.dl` files and may contain an optional `lawgiver.toml`. No implicit repository or home policy is looked up. Put the starter laws in the selected directory before wiring a hook:
 
 ```powershell
-New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
-Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
+New-Item -ItemType Directory -Force "$PWD\.claude\hooks\lawgiver\laws" | Out-Null
+Copy-Item examples\hooks.dl "$PWD\.claude\hooks\lawgiver\laws\"
 ```
 
-Save this file to `~/.copilot/hooks/lawgiver.json` to guard every repository, or to `.github/hooks/lawgiver.json` for one repository:
+Save this file to `~/.copilot/hooks/lawgiver.json` for the global Copilot JSON default of `~/.copilot/hooks/lawgiver-laws`, or to `.github/hooks/lawgiver.json` for the repository default of `.github/hooks/lawgiver-laws`. Installer-generated JSON commands always include explicit `-p`. Manual JSON must use an absolute laws path and correct host quoting:
 
 ```json
 {
@@ -125,8 +125,8 @@ Save this file to `~/.copilot/hooks/lawgiver.json` to guard every repository, or
     "preToolUse": [
       {
         "type": "command",
-        "bash": "lawgiver hook",
-        "powershell": "lawgiver hook",
+        "bash": "lawgiver hook -p \"/absolute/path/laws\"",
+        "powershell": "lawgiver hook -p \"C:\\absolute\\path\\laws\"",
         "matcher": "bash|powershell|edit|create"
       }
     ]
@@ -134,32 +134,32 @@ Save this file to `~/.copilot/hooks/lawgiver.json` to guard every repository, or
 }
 ```
 
-Test a blocked call and an allowed call in Copilot host mode (the default `-f copilot` output):
+Test a blocked call and an allowed call in Copilot host mode (the default `-f copilot` output). Replace the laws path with an absolute directory:
 
 ```powershell
-'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook
+'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook -p "C:\absolute\path\laws"
 # {"permissionDecision":"deny","permissionDecisionReason":"[hooks/no-force-push] Force push commands are blocked by hook policy. Fix: Push without --force or -f, or confirm with the operator first.","additionalContext":"Push without --force or -f, or confirm with the operator first."}
 
-'{"toolName":"powershell","toolArgs":{"command":"git status"}}' | lawgiver hook
+'{"toolName":"powershell","toolArgs":{"command":"git status"}}' | lawgiver hook -p "C:\absolute\path\laws"
 # {"permissionDecision":"allow"}
 ```
 
-For sub-millisecond warm latency and `PermissionRequest` support inside Copilot CLI without per-call process spawn overhead, install the thin Copilot CLI SDK extension from `integrations/copilot-extension/`:
+For persistent `PermissionRequest` support inside Copilot CLI without per-call process spawn overhead, install the thin Copilot CLI SDK extension from `integrations/copilot-extension/`:
 
 ```powershell
 .\integrations\copilot-extension\install.cmd
 ```
 
-The extension keeps `lawgiver hook -S` warm across tool bursts, auto-closes the child after 30 seconds of inactivity so edited `.dl` laws reload and binaries stay unlocked on Windows, forwards both `PreToolUse` and `PermissionRequest` events, and fails closed if the stream stops. All policy rules still live in your `.dl` laws under `~/.lawgiver/laws/` and `<repo>/.lawgiver/laws/`.
+The extension keeps `lawgiver hook -S -p <laws-dir>` warm across tool bursts, auto-closes the child after inactivity, forwards `PreToolUse` and `PermissionRequest` events, and fails closed if the stream stops. The Copilot SDK resolves `laws/` beside its installed extension. Global Copilot JSON defaults to `~/.copilot/hooks/lawgiver-laws`, and repository Copilot JSON defaults to `.github/hooks/lawgiver-laws`. Claude defaults to `.claude/hooks/lawgiver/laws`; Codex defaults to `.codex/hooks/lawgiver/laws`. This documentation does not enable or modify the current Copilot user profile.
 
-Pass `-f json` when a script wants full finding details and exit code `2` on block, or `-i <file>` to test a saved payload:
+Pass `-f json` with `-p <laws-dir>` when a script wants full finding details and exit code `2` on block, or use `-i <file>` to test a saved payload:
 
 ```powershell
-'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook -f json
-lawgiver hook -i payload.json -f json
+'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook -p "C:\absolute\path\laws" -f json
+lawgiver hook -p "C:\absolute\path\laws" -i payload.json -f json
 ```
 
-To enforce a personal hook law across all repositories that no repository config can disable, add a `.dl` file with `@locked true` under `~/.lawgiver/laws/`:
+To mark an explicit hook law as locked, put the `.dl` file in the selected hook laws directory and use `@locked true`:
 
 ```prolog
 @law user/no-co-authored-by
@@ -173,6 +173,8 @@ violation("<hook>", 1, 1, Cmd) :-
     hook_command(_, Cmd),
     contains_ci(Cmd, "co-authored-by:").
 ```
+
+An explicit directory does not create a system-wide policy. A repository cannot override or weaken the selected directory. Locked explicit hook laws use global approvals; `lawgiver approve` remains the approval mechanism.
 
 ### 4. Enforce laws on a repository
 
@@ -192,11 +194,11 @@ lawgiver -C C:\repos\my-app enforce
 # Run one law against one directory
 lawgiver enforce -l correctness/no-lint-suppression crates/lawgiver-core
 
-# CI mode: skip personal laws (-U), hide info findings (-q), ratchet baseline (-b), or emit SARIF/GitHub annotations
-lawgiver enforce -U -q
-lawgiver enforce -U -b .lawgiver/baseline.json
-lawgiver enforce -U -f sarif > results.sarif
-lawgiver enforce -U -f github
+# CI mode: hide info findings (-q), ratchet baseline (-b), or emit SARIF/GitHub annotations
+lawgiver enforce -q
+lawgiver enforce -b .lawgiver/baseline.json
+lawgiver enforce -f sarif > results.sarif
+lawgiver enforce -f github
 
 # Safe rollout, scoped approvals, anti-weakening CI diff, and agent hook config installation
 lawgiver baseline -o .lawgiver/baseline.json
@@ -216,6 +218,14 @@ lawgiver enforce -X
 ```
 
 Exit codes for `enforce`: `0` when clean, `1` when any `error`-severity law fires, `2` on invalid flags, bad syntax, or runtime error.
+
+#### Check one file without repository discovery or a cache
+
+```powershell
+lawgiver enforce -p .\rule.dl .\target.md
+```
+
+`-p` selects exact law files. Repeat it to supply more than one `.dl` file. Give exactly one target file supported by a built-in extractor. Lawgiver reads only those law files and that target. It does not load configuration, discover other files, consult Git, or read or write a disk cache. No `-N` flag is necessary. Laws that use `ancestor_has` are rejected because that predicate probes the filesystem.
 
 ### 5. Configure a repository
 
@@ -322,11 +332,13 @@ Each starter pack in [examples/](examples/) pairs a `.dl` file with a sibling `*
 
 ## Agent CLI Guides
 
+**Upgrading to 1.1:** Each hook now requires `-p <laws-dir>`. Put its `.dl` files and optional `lawgiver.toml` beside the host integration and reinstall or update the hook. Hooks do not discover repository or home policy. Repository commands use repository policy by default and no longer accept `-U`.
+
 | Agent CLI | Guide | Integration | Supported Events & Features |
 |---|---|---|---|
-| GitHub Copilot CLI | [docs/agents/copilot-cli.md](docs/agents/copilot-cli.md) | `lawgiver hook`, `lawgiver hook-install -a copilot`, or [`integrations/copilot-extension/`](integrations/copilot-extension/) (`lawgiver hook -S`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `@decision ask/warn/deny`, `@severity shadow`, `shell_*`, `approve`, 0.21 ms warm latency |
-| Claude Code | [docs/agents/claude-code.md](docs/agents/claude-code.md) | `lawgiver hook -f claude` (`lawgiver hook-install -a claude`) | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, non-bypassing `{}` allow, `@decision`, `@severity shadow` |
-| OpenAI Codex CLI | [docs/agents/codex-cli.md](docs/agents/codex-cli.md) | `lawgiver hook -f codex` (`lawgiver hook-install -a codex`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, `command_windows`, `@decision`, `@severity shadow`, shared `~/.lawgiver/laws/` |
+| GitHub Copilot CLI | [docs/agents/copilot-cli.md](docs/agents/copilot-cli.md) | `lawgiver hook -p <laws-dir>`, `lawgiver hook-install -a copilot`, or [`integrations/copilot-extension/`](integrations/copilot-extension/) (`lawgiver hook -S -p <laws-dir>`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `@decision ask/warn/deny`, `@severity shadow`, `shell_*`, `approve` |
+| Claude Code | [docs/agents/claude-code.md](docs/agents/claude-code.md) | `lawgiver hook -p <laws-dir> -f claude` (`lawgiver hook-install -a claude`) | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, non-bypassing `{}` allow, `@decision`, `@severity shadow` |
+| OpenAI Codex CLI | [docs/agents/codex-cli.md](docs/agents/codex-cli.md) | `lawgiver hook -p <laws-dir> -f codex` (`lawgiver hook-install -a codex`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, `command_windows`, `@decision`, `@severity shadow`, explicit plain law directory |
 
 ## Agentic Skills and Sub-Agents
 

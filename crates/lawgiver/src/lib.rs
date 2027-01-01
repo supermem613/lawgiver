@@ -54,27 +54,15 @@ impl fmt::Debug for Error {
 
 impl std::error::Error for Error {}
 
-fn is_personal_policy_dir(root: &Path) -> bool {
-    let user = lawgiver_laws::config::default_user_dir();
-    let policy = root.join(".lawgiver");
-    if policy == user {
-        return true;
-    }
-    match (policy.canonicalize(), user.canonicalize()) {
-        (Ok(policy), Ok(user)) => policy == user,
-        _ => false,
-    }
-}
-
 /// Find the nearest repository policy from the test's working directory.
-/// Personal laws and caches are not used. The working directory is never changed.
+/// Caches are not used. The working directory is never changed.
 ///
 /// # Errors
 /// Returns an execution error if discovery fails, or the errors from [`enforce_at`].
 pub fn enforce_workspace() -> Result<Vec<Finding>, Error> {
     let cwd = std::env::current_dir().map_err(|e| Error::Execution(e.to_string()))?;
     for dir in cwd.ancestors() {
-        if is_personal_policy_dir(dir) {
+        if lawgiver_laws::config::is_user_state_dir(&dir.join(".lawgiver")) {
             break;
         }
         if dir.join(".lawgiver/laws").is_dir()
@@ -100,9 +88,9 @@ pub fn enforce_workspace() -> Result<Vec<Finding>, Error> {
 /// for invalid paths, configuration, rules, extraction, or evaluation failures.
 pub fn enforce_at(root: impl AsRef<Path>) -> Result<Vec<Finding>, Error> {
     let root = root.as_ref();
-    if is_personal_policy_dir(root) {
+    if lawgiver_laws::config::is_user_state_dir(&root.join(".lawgiver")) {
         return Err(Error::Execution(format!(
-            "{} would load the personal policy directory",
+            "{} is the root of Lawgiver's user state, not a repository policy root",
             root.display()
         )));
     }

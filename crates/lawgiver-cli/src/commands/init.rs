@@ -63,7 +63,7 @@ jobs:
       - name: Test repository laws
         run: lawgiver test .lawgiver/laws
       - name: Enforce repository laws
-        run: lawgiver enforce -U -f github
+        run: lawgiver enforce -f github
       - name: Block law weakening on pull requests
         if: github.event_name == 'pull_request'
         run: lawgiver diff -r origin/${{ github.base_ref }}
@@ -252,7 +252,7 @@ pub fn run<W: Write>(
 
     let next_steps = vec![
         "lawgiver test .lawgiver/laws",
-        "lawgiver enforce -U",
+        "lawgiver enforce",
         "lawgiver baseline -o .lawgiver/baseline.json",
         "lawgiver doctor",
     ];

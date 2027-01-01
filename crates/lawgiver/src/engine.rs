@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lawgiver_core::cache::{snapshot_stat_matches, FlatCache, SnapshotFileStat};
-use lawgiver_core::facts::{FactValue, REL_CALL, REL_FILE, REL_LOADED_POLICY, REL_TEST_CONTEXT};
+use lawgiver_core::facts::{
+    FactDatabase, FactValue, REL_CALL, REL_FILE, REL_LOADED_POLICY, REL_TEST_CONTEXT,
+};
 use lawgiver_core::finding::{Finding, HookDecision, LawLayer, Severity};
 use lawgiver_core::schema::CACHE_SCHEMA_VERSION;
 use lawgiver_datalog::ast::LawProgram;
@@ -15,7 +17,8 @@ use lawgiver_extract::{ExternalExtractorSpec, ExtractorRegistry};
 use lawgiver_laws::config::{default_cache_dir, LawgiverConfig};
 use lawgiver_laws::dedup::{DedupReport, LoadedLaw};
 use lawgiver_laws::loader::{
-    collect_law_and_config_manifest, load_early_config, load_workspace_laws_for_scan, LoadOptions,
+    collect_law_and_config_manifest, load_explicit_law_files, load_policy_config,
+    load_workspace_laws_for_scan, LoadOptions,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -31,7 +34,6 @@ pub struct ScanOptions {
     pub base_ref: Option<String>,
     pub changed_files: Vec<String>,
     pub use_cache: bool,
-    pub include_user_laws: bool,
     pub allow_repo_extractors: bool,
     pub excludes: Vec<String>,
 }
@@ -135,11 +137,7 @@ fn current_exe_fingerprint() -> (u64, u64, u32) {
         .unwrap_or((0, 0, 0))
 }
 
-fn findings_cache_key(
-    user_dir: &Path,
-    opts: &ScanOptions,
-    resolved_config: Option<&Path>,
-) -> String {
+fn findings_cache_key(opts: &ScanOptions, resolved_config: Option<&Path>) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(FINDINGS_CACHE_MAGIC);
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -149,12 +147,8 @@ fn findings_cache_key(
     hasher.update(&exe_len.to_le_bytes());
     hasher.update(&exe_secs.to_le_bytes());
     hasher.update(&exe_nanos.to_le_bytes());
-    hasher.update(user_dir.to_string_lossy().as_bytes());
     hasher.update(b"\0");
-    hasher.update(&[
-        u8::from(!opts.include_user_laws),
-        u8::from(opts.allow_repo_extractors),
-    ]);
+    hasher.update(&[u8::from(opts.allow_repo_extractors)]);
     if let Some(cfg) = resolved_config {
         hasher.update(b"cfg:");
         hasher.update(cfg.to_string_lossy().as_bytes());
@@ -266,26 +260,16 @@ pub fn resolve_cache_dir(
 
 pub fn build_registry(
     repo_root: &Path,
-    user_dir: &Path,
     config: &LawgiverConfig,
-    untrusted_repo_extractors: &std::collections::BTreeSet<String>,
     allow_repo_extractors: bool,
 ) -> Result<(ExtractorRegistry, Vec<String>), String> {
     let mut registry = ExtractorRegistry::with_builtins();
     let mut skipped_untrusted = Vec::new();
     for (id, ext) in &config.extractors {
-        let is_repo_defined = untrusted_repo_extractors.contains(id);
-        if is_repo_defined && !allow_repo_extractors {
+        if !allow_repo_extractors {
             skipped_untrusted.push(id.clone());
             continue;
         }
-        // Personal extractors run from `user_dir` so relative scripts cannot be hijacked
-        // by files inside an untrusted scanned repository.
-        let work_dir = if is_repo_defined {
-            repo_root.to_path_buf()
-        } else {
-            user_dir.to_path_buf()
-        };
         registry
             .register_external(ExternalExtractorSpec {
                 id: id.clone(),
@@ -295,7 +279,7 @@ pub fn build_registry(
                 extensions: ext.extensions.clone(),
                 emits: ext.emits.clone(),
                 command: ext.command.clone(),
-                work_dir: Some(work_dir),
+                work_dir: Some(repo_root.to_path_buf()),
             })
             .map_err(|e| e.to_string())?;
     }
@@ -412,6 +396,64 @@ pub struct ScanReport {
     pub law_errors: Vec<String>,
 }
 
+pub fn scan_explicit_file(
+    cwd: &Path,
+    input: &str,
+    policy_files: &[String],
+    perf: &mut PerfCollector,
+) -> Result<ScanReport, ScanError> {
+    let started = Instant::now();
+    let paths: Vec<_> = policy_files.iter().map(|p| resolve_path(cwd, p)).collect();
+    let law_set =
+        load_explicit_law_files(&paths).map_err(|err| ScanError::Load(err.to_string()))?;
+    perf.counts.active_laws = law_set.laws.len();
+    perf.counts.deduped_laws = law_set.report.collapsed_by_id + law_set.report.collapsed_by_ast;
+    perf.record_phase("load_laws", started.elapsed(), None);
+
+    let started = Instant::now();
+    let path = resolve_path(cwd, input);
+    if !path.is_file() {
+        return Err(ScanError::Extract(format!(
+            "expected a target file: {}",
+            path.display()
+        )));
+    }
+    let name = path
+        .strip_prefix(cwd)
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let registry = ExtractorRegistry::with_builtins();
+    let extractor = registry
+        .find_for_path(&name)
+        .ok_or_else(|| ScanError::Extract(format!("no built-in extractor for `{name}`")))?;
+    let source = std::fs::read_to_string(&path)
+        .map_err(|err| ScanError::Extract(format!("{}: {err}", path.display())))?;
+    let demands = build_law_demands(&law_set.laws);
+    let db = registry
+        .extract_single_file_for_demands(&name, &source, &demands)
+        .map_err(|err| ScanError::Extract(err.to_string()))?;
+    perf.counts.files_scanned = 1;
+    perf.counts.total_facts = db.total_facts();
+    perf.counts.relations = db.relation_names().len();
+    perf.record_phase("extract_file", started.elapsed(), None);
+
+    let (raw_findings, law_errors) = evaluate_scan_laws(&law_set.laws, &db, perf);
+    Ok(ScanReport {
+        files_scanned: 1,
+        files_skipped: 0,
+        laws_evaluated: law_set.laws.len(),
+        languages_seen: vec![extractor.language().to_owned()],
+        cache_dir: None,
+        cache_hits: 0,
+        cache_misses: 0,
+        skipped_untrusted_extractors: Vec::new(),
+        dedup_report: law_set.report,
+        raw_findings,
+        law_errors,
+    })
+}
+
 pub fn scan(
     cwd: &Path,
     opts: &ScanOptions,
@@ -426,8 +468,7 @@ pub fn scan(
     let load_opts = LoadOptions {
         repo_root: cwd.to_path_buf(),
         config_path: resolved_config.clone(),
-        user_dir: None,
-        include_user_laws: opts.include_user_laws,
+        hook_laws_dir: None,
         filter_laws: opts.laws.clone(),
     };
 
@@ -444,7 +485,8 @@ pub fn scan(
 
     if eligible_for_findings_cache {
         let probe_start = Instant::now();
-        if let Ok((user_dir, early_config)) = load_early_config(&load_opts) {
+        if let Ok(settings) = load_policy_config(&load_opts) {
+            let early_config = settings.config;
             if early_config.extractors.is_empty() {
                 let cache_root = resolve_cache_dir(
                     opts.cache_dir.as_deref(),
@@ -453,7 +495,7 @@ pub fn scan(
                 );
                 let mut expected_excludes = early_config.exclude;
                 expected_excludes.extend(opts.excludes.iter().cloned());
-                let key = findings_cache_key(&user_dir, opts, resolved_config.as_deref());
+                let key = findings_cache_key(opts, resolved_config.as_deref());
                 let collect_timings = perf.enabled();
 
                 // Overlap the parallel workspace walk with cache bucket open, law/config manifest
@@ -642,14 +684,9 @@ pub fn scan(
     );
 
     let phase_start = Instant::now();
-    let (registry, skipped_untrusted_extractors) = build_registry(
-        cwd,
-        &workspace.user_dir,
-        &workspace.config,
-        &workspace.untrusted_repo_extractors,
-        opts.allow_repo_extractors,
-    )
-    .map_err(ScanError::Registry)?;
+    let (registry, skipped_untrusted_extractors) =
+        build_registry(cwd, &workspace.config, opts.allow_repo_extractors)
+            .map_err(ScanError::Registry)?;
 
     let cache = if !opts.use_cache {
         None
@@ -734,59 +771,7 @@ pub fn scan(
         perf.record_phase(sample.name, sample.duration, sample.detail);
     }
 
-    // 3. Parallel Datalog law evaluation.
-    let phase_start = Instant::now();
-    let measure_laws = perf.enabled();
-    struct LawEvalOutcome {
-        result: Result<Vec<Finding>, String>,
-        timing: Option<LawTiming>,
-    }
-
-    let eval_results: Vec<LawEvalOutcome> = workspace
-        .law_set
-        .laws
-        .par_iter()
-        .map_init(EvalCache::new, |cache, loaded| {
-            let l_start = if measure_laws {
-                Some(Instant::now())
-            } else {
-                None
-            };
-            let result = evaluate_law_with_cache(&loaded.program, &db, cache)
-                .map(|raws| {
-                    raws.into_iter()
-                        .map(|raw| raw_to_finding(loaded, raw))
-                        .collect::<Vec<_>>()
-                })
-                .map_err(|e| format!("{}: {e}", loaded.program.id));
-            let count = result.as_ref().map(Vec::len).unwrap_or(0);
-            let timing = l_start.map(|t| LawTiming {
-                law_id: loaded.program.id.clone(),
-                duration_ms: duration_ms(t.elapsed()),
-                findings: count,
-            });
-            LawEvalOutcome { result, timing }
-        })
-        .collect();
-
-    let mut raw_findings = Vec::new();
-    let mut law_errors = Vec::new();
-    let mut law_timings = Vec::new();
-    for outcome in eval_results {
-        match outcome.result {
-            Ok(mut findings) => raw_findings.append(&mut findings),
-            Err(err) => law_errors.push(err),
-        }
-        if let Some(t) = outcome.timing {
-            law_timings.push(t);
-        }
-    }
-    perf.set_law_timings(law_timings);
-    perf.record_phase(
-        "evaluate_laws",
-        phase_start.elapsed(),
-        Some(format!("{} raw findings", raw_findings.len())),
-    );
+    let (raw_findings, law_errors) = evaluate_scan_laws(&workspace.law_set.laws, &db, perf);
 
     // Persist deterministic findings-result cache when all inputs are stat/git-verifiable, pure,
     // and strictly older than `safe_cutoff` (writing an entry with unsettled files can never hit).
@@ -805,9 +790,8 @@ pub fn scan(
                 safe_cutoff,
             ) {
                 let write_start = Instant::now();
-                let key = findings_key.unwrap_or_else(|| {
-                    findings_cache_key(&workspace.user_dir, opts, resolved_config.as_deref())
-                });
+                let key = findings_key
+                    .unwrap_or_else(|| findings_cache_key(opts, resolved_config.as_deref()));
                 let entry = FindingsCacheEntry {
                     written_at_secs: run_started_secs,
                     config_manifest: manifest.config_manifest,
@@ -853,6 +837,64 @@ pub fn scan(
         raw_findings,
         law_errors,
     })
+}
+
+fn evaluate_scan_laws(
+    laws: &[LoadedLaw],
+    db: &FactDatabase,
+    perf: &mut PerfCollector,
+) -> (Vec<Finding>, Vec<String>) {
+    let phase_start = Instant::now();
+    let measure_laws = perf.enabled();
+    struct LawEvalOutcome {
+        result: Result<Vec<Finding>, String>,
+        timing: Option<LawTiming>,
+    }
+
+    let eval_results: Vec<LawEvalOutcome> = laws
+        .par_iter()
+        .map_init(EvalCache::new, |cache, loaded| {
+            let l_start = if measure_laws {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let result = evaluate_law_with_cache(&loaded.program, db, cache)
+                .map(|raws| {
+                    raws.into_iter()
+                        .map(|raw| raw_to_finding(loaded, raw))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| format!("{}: {e}", loaded.program.id));
+            let count = result.as_ref().map(Vec::len).unwrap_or(0);
+            let timing = l_start.map(|t| LawTiming {
+                law_id: loaded.program.id.clone(),
+                duration_ms: duration_ms(t.elapsed()),
+                findings: count,
+            });
+            LawEvalOutcome { result, timing }
+        })
+        .collect();
+
+    let mut raw_findings = Vec::new();
+    let mut law_errors = Vec::new();
+    let mut law_timings = Vec::new();
+    for outcome in eval_results {
+        match outcome.result {
+            Ok(mut findings) => raw_findings.append(&mut findings),
+            Err(err) => law_errors.push(err),
+        }
+        if let Some(t) = outcome.timing {
+            law_timings.push(t);
+        }
+    }
+    perf.set_law_timings(law_timings);
+    perf.record_phase(
+        "evaluate_laws",
+        phase_start.elapsed(),
+        Some(format!("{} raw findings", raw_findings.len())),
+    );
+    (raw_findings, law_errors)
 }
 
 pub fn resolve_path(cwd: &Path, input: &str) -> PathBuf {

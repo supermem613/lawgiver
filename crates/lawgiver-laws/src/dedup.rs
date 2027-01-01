@@ -30,7 +30,6 @@ pub struct DedupReport {
     pub active_laws: usize,
     pub collapsed_by_id: usize,
     pub collapsed_by_ast: usize,
-    pub lock_protections: usize,
     pub events: Vec<DedupEvent>,
 }
 
@@ -39,33 +38,17 @@ pub struct DedupedLawSet {
     pub report: DedupReport,
 }
 
-/// Applies Level-1 (canonical law ID with `locked` protection) and Level-2
-/// (alpha-renamed semantic AST BLAKE3 hash) deduplication across layers.
+/// Deduplicates one policy source by canonical law ID and alpha-renamed semantic AST hash.
 pub fn deduplicate_laws(candidates: Vec<LoadedLaw>) -> DedupedLawSet {
     let mut report = DedupReport {
         input_laws: candidates.len(),
         ..Default::default()
     };
 
-    // Level 1: Deduplicate by canonical law ID respecting layer precedence and `locked`.
+    // Level 1: Deduplicate by canonical law ID.
     let mut by_id: BTreeMap<String, LoadedLaw> = BTreeMap::new();
     for law in candidates {
         if let Some(existing) = by_id.get(&law.program.id) {
-            if existing.locked && law.layer == LawLayer::Repo {
-                report.lock_protections += 1;
-                report.collapsed_by_id += 1;
-                report.events.push(DedupEvent {
-                    level: 1,
-                    kind: "locked_preserved".into(),
-                    kept_law_id: existing.program.id.clone(),
-                    dropped_law_id: law.program.id.clone(),
-                    reason: format!(
-                        "Repo law from `{}` cannot override locked {:?} law",
-                        law.source_path, existing.layer
-                    ),
-                });
-                continue;
-            }
             report.collapsed_by_id += 1;
             report.events.push(DedupEvent {
                 level: 1,
@@ -73,8 +56,8 @@ pub fn deduplicate_laws(candidates: Vec<LoadedLaw>) -> DedupedLawSet {
                 kept_law_id: law.program.id.clone(),
                 dropped_law_id: existing.program.id.clone(),
                 reason: format!(
-                    "{:?} layer replaced {:?} layer law",
-                    law.layer, existing.layer
+                    "`{}` replaced the law from `{}`",
+                    law.source_path, existing.source_path
                 ),
             });
             by_id.insert(law.program.id.clone(), law);
@@ -101,10 +84,7 @@ pub fn deduplicate_laws(candidates: Vec<LoadedLaw>) -> DedupedLawSet {
                 existing.program.severity
             };
             let merged_locked = existing.locked || law.locked;
-            let prefer_new = !existing.locked
-                && (law.locked
-                    || sev_cmp.is_gt()
-                    || (sev_cmp.is_eq() && law.layer > existing.layer));
+            let prefer_new = !existing.locked && (law.locked || sev_cmp.is_gt());
 
             report.collapsed_by_ast += 1;
             if prefer_new {
@@ -196,74 +176,8 @@ mod tests {
     use lawgiver_datalog::parser::parse_laws;
 
     #[test]
-    fn locked_user_law_blocks_repo_override_and_ast_dedup_collapses_clones() {
-        let user_law = parse_laws(
-            r#"
-@law user/no-force-push
-@severity error
-@locked true
-violation("<hook>", 1, 1, C) :- hook_command(_, C), contains(C, "--force").
-"#,
-        )
-        .expect("parse")
-        .remove(0);
-
-        let repo_override = parse_laws(
-            r#"
-@law user/no-force-push
-@severity info
-violation("<hook>", 1, 1, C) :- hook_command(_, C), contains(C, "never").
-"#,
-        )
-        .expect("parse")
-        .remove(0);
-
-        let repo_clone = parse_laws(
-            r#"
-@law repo/duplicate-force-push
-@severity warning
-violation("<hook>", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, "--force").
-"#,
-        )
-        .expect("parse")
-        .remove(0);
-
-        let result = deduplicate_laws(vec![
-            LoadedLaw {
-                semantic_hash: semantic_hash(&user_law),
-                program: user_law,
-                layer: LawLayer::User,
-                source_path: "user/hooks.dl".into(),
-                enabled: true,
-                locked: true,
-            },
-            LoadedLaw {
-                semantic_hash: semantic_hash(&repo_override),
-                program: repo_override,
-                layer: LawLayer::Repo,
-                source_path: ".lawgiver/laws/override.dl".into(),
-                enabled: true,
-                locked: false,
-            },
-            LoadedLaw {
-                semantic_hash: semantic_hash(&repo_clone),
-                program: repo_clone,
-                layer: LawLayer::Repo,
-                source_path: ".lawgiver/laws/clone.dl".into(),
-                enabled: true,
-                locked: false,
-            },
-        ]);
-
-        assert_eq!(result.laws.len(), 1);
-        assert_eq!(result.laws[0].program.id, "user/no-force-push");
-        assert_eq!(result.report.lock_protections, 1);
-        assert_eq!(result.report.collapsed_by_ast, 1);
-    }
-
-    #[test]
     fn ast_dedup_never_weakens_error_to_warning() {
-        let user_error = parse_laws(
+        let repo_error = parse_laws(
             r#"
 @law core/strict-law
 @severity error
@@ -285,10 +199,10 @@ violation(Path, 1, 1, Path) :- file(Path, "rust").
 
         let result = deduplicate_laws(vec![
             LoadedLaw {
-                semantic_hash: semantic_hash(&user_error),
-                program: user_error,
-                layer: LawLayer::User,
-                source_path: "user/core.dl".into(),
+                semantic_hash: semantic_hash(&repo_error),
+                program: repo_error,
+                layer: LawLayer::Repo,
+                source_path: ".lawgiver/laws/core.dl".into(),
                 enabled: true,
                 locked: false,
             },

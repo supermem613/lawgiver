@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 
 use lawgiver_core::cache::{stat_snapshot_path, SnapshotFileStat};
 use lawgiver_core::facts::{relation_spec, FactDatabase, RawFact, RawValue, REL_LAW_PARAM};
-use lawgiver_core::finding::{HookDecision, LawLayer, Severity};
-use lawgiver_datalog::ast::{LawProgram, Literal};
+use lawgiver_core::finding::LawLayer;
+use lawgiver_datalog::ast::{LawProgram, Literal, StringPredOp};
 use lawgiver_datalog::canonical::semantic_hash;
 use lawgiver_datalog::parser::parse_laws;
 use walkdir::WalkDir;
 
-use crate::config::{default_user_dir, HooksConfig, LawOverride, LawgiverConfig};
+use crate::config::{HooksConfig, LawOverride, LawgiverConfig};
 use crate::dedup::{deduplicate_laws, DedupedLawSet, LoadedLaw};
 use crate::LawsError;
 
@@ -18,8 +18,7 @@ use crate::LawsError;
 pub struct LoadOptions {
     pub repo_root: PathBuf,
     pub config_path: Option<PathBuf>,
-    pub user_dir: Option<PathBuf>,
-    pub include_user_laws: bool,
+    pub hook_laws_dir: Option<PathBuf>,
     pub filter_laws: Vec<String>,
 }
 
@@ -27,11 +26,9 @@ pub struct LoadedWorkspaceLaws {
     pub config: LawgiverConfig,
     pub law_set: DedupedLawSet,
     pub repo_config_path: Option<PathBuf>,
-    pub user_dir: PathBuf,
-    /// Extractor IDs defined in the repository's `lawgiver.toml` without a matching
-    /// personal-config definition. Callers must explicitly opt in before executing them.
+    /// Extractor IDs defined by the repository. Callers must opt in to execute them.
     pub untrusted_repo_extractors: BTreeSet<String>,
-    /// Effective merged `[laws."<id>".params]` respecting `@locked true` user laws.
+    /// Parameters from the selected configuration.
     pub effective_params: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
@@ -66,131 +63,117 @@ pub fn inject_law_params_map(
 /// Stat manifest covering every config file and `.dl` law file that affects `load_workspace_laws`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LawConfigManifest {
-    pub user_dir: PathBuf,
     pub config_manifest: Vec<SnapshotFileStat>,
     pub law_manifest: Vec<SnapshotFileStat>,
 }
 
-/// Loads only the merged `lawgiver.toml` configuration (without parsing `.dl` files) so callers
-/// can resolve `cache_dir`, `exclude`, and external extractor configuration before probing caches.
-pub fn load_early_config(options: &LoadOptions) -> Result<(PathBuf, LawgiverConfig), LawsError> {
-    let layers = load_config_layers(options)?;
-    Ok((layers.user_dir, layers.config))
-}
-
-pub struct ConfigLayers {
-    pub user_dir: PathBuf,
+pub struct PolicyConfig {
     pub config: LawgiverConfig,
     pub untrusted_repo_extractors: BTreeSet<String>,
-    user_config: Option<LawgiverConfig>,
-    repo_config: Option<LawgiverConfig>,
-    repo_config_path: Option<PathBuf>,
-    repo_is_user_home: bool,
+    config_path: Option<PathBuf>,
+    repo_policy_dir: Option<PathBuf>,
 }
 
-/// Resolve extractor declarations and trust without loading unrelated workspace laws.
-pub fn load_config_layers(options: &LoadOptions) -> Result<ConfigLayers, LawsError> {
-    let user_dir = options.user_dir.clone().unwrap_or_else(default_user_dir);
-    let user_config = if options.include_user_laws {
-        LawgiverConfig::load_optional(&user_dir.join("lawgiver.toml"))?
-    } else {
-        None
-    };
+fn repo_policy_dir(options: &LoadOptions) -> Option<PathBuf> {
+    if options.hook_laws_dir.is_some() {
+        return None;
+    }
+    let dir = options.repo_root.join(".lawgiver");
+    (!crate::config::is_user_state_dir(&dir)).then_some(dir)
+}
 
-    let repo_dot_dir = options.repo_root.join(".lawgiver");
-    let repo_is_user_home = options.include_user_laws && repo_dot_dir == user_dir;
-    let repo_config_path = match &options.config_path {
-        Some(explicit) => Some(explicit.clone()),
-        None => {
+/// Load the selected policy's configuration without parsing its laws.
+pub fn load_policy_config(options: &LoadOptions) -> Result<PolicyConfig, LawsError> {
+    let repo_policy_dir = repo_policy_dir(options);
+    let config_path = match (&options.hook_laws_dir, &options.config_path) {
+        (Some(dir), _) => Some(dir.join("lawgiver.toml")).filter(|path| path.exists()),
+        (None, Some(explicit)) => Some(explicit.clone()),
+        (None, None) => repo_policy_dir.as_ref().and_then(|dir| {
             let root_cfg = options.repo_root.join("lawgiver.toml");
-            let dot_cfg = repo_dot_dir.join("lawgiver.toml");
             if root_cfg.exists() {
                 Some(root_cfg)
-            } else if !repo_is_user_home && dot_cfg.exists() {
-                Some(dot_cfg)
             } else {
-                None
+                let dot_cfg = dir.join("lawgiver.toml");
+                Some(dot_cfg).filter(|path| path.exists())
             }
-        }
+        }),
     };
 
-    let repo_config = match &repo_config_path {
-        Some(path) => Some(LawgiverConfig::load_from_file(path)?),
-        None => None,
+    let mut config = match &config_path {
+        Some(path) => LawgiverConfig::load_from_file(path)?,
+        None => LawgiverConfig::default(),
     };
 
-    let untrusted_repo_extractors = repo_config
-        .iter()
-        .flat_map(|cfg| cfg.extractors.keys().cloned())
-        .collect();
-    Ok(ConfigLayers {
-        user_dir,
-        config: merge_configs(user_config.as_ref(), repo_config.as_ref()),
+    let untrusted_repo_extractors = if options.hook_laws_dir.is_none() {
+        config.hooks = HooksConfig::default();
+        config.extractors.keys().cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
+    Ok(PolicyConfig {
+        config,
         untrusted_repo_extractors,
-        user_config,
-        repo_config,
-        repo_config_path,
-        repo_is_user_home,
+        config_path,
+        repo_policy_dir,
     })
 }
 
 /// Captures stat metadata for every config location and `.dl` file inspected by `load_workspace_laws`.
 pub fn collect_law_and_config_manifest(options: &LoadOptions) -> LawConfigManifest {
-    let user_dir = options.user_dir.clone().unwrap_or_else(default_user_dir);
-    let repo_dot_dir = options.repo_root.join(".lawgiver");
-    let repo_is_user_home = options.include_user_laws && repo_dot_dir == user_dir;
-    let mut config_manifest = Vec::with_capacity(3);
-    if options.include_user_laws {
-        let p = user_dir.join("lawgiver.toml");
+    let repo_policy_dir = repo_policy_dir(options);
+    let mut config_manifest = Vec::with_capacity(2);
+    if let Some(dir) = &options.hook_laws_dir {
+        let p = dir.join("lawgiver.toml");
         config_manifest.push(stat_snapshot_path(
             &p,
-            format!("user:{}", p.to_string_lossy()),
+            format!("hook:{}", p.to_string_lossy()),
         ));
-    }
-    match &options.config_path {
-        Some(explicit) => {
-            config_manifest.push(stat_snapshot_path(
-                explicit,
-                format!("explicit:{}", explicit.to_string_lossy()),
-            ));
-        }
-        None => {
-            let root_cfg = options.repo_root.join("lawgiver.toml");
-            config_manifest.push(stat_snapshot_path(
-                &root_cfg,
-                format!("repo-root:{}", root_cfg.to_string_lossy()),
-            ));
-            if !repo_is_user_home {
-                let dot_cfg = repo_dot_dir.join("lawgiver.toml");
-                config_manifest.push(stat_snapshot_path(
-                    &dot_cfg,
-                    format!("repo-dot:{}", dot_cfg.to_string_lossy()),
-                ));
-            }
-        }
+    } else if let Some(explicit) = &options.config_path {
+        config_manifest.push(stat_snapshot_path(
+            explicit,
+            format!("explicit:{}", explicit.to_string_lossy()),
+        ));
+    } else if let Some(dir) = &repo_policy_dir {
+        let root_cfg = options.repo_root.join("lawgiver.toml");
+        config_manifest.push(stat_snapshot_path(
+            &root_cfg,
+            format!("repo-root:{}", root_cfg.to_string_lossy()),
+        ));
+        let dot_cfg = dir.join("lawgiver.toml");
+        config_manifest.push(stat_snapshot_path(
+            &dot_cfg,
+            format!("repo-dot:{}", dot_cfg.to_string_lossy()),
+        ));
     }
 
     let mut law_manifest = Vec::new();
-    if options.include_user_laws {
-        collect_dl_dir_stats(&user_dir.join("laws"), "user:", &mut law_manifest);
-    }
-    if !repo_is_user_home {
-        collect_dl_dir_stats(&repo_dot_dir.join("laws"), "repo:", &mut law_manifest);
+    if let Some(dir) = &options.hook_laws_dir {
+        collect_dl_dir_stats(dir, "hook:", true, &mut law_manifest);
+    } else if let Some(dir) = repo_policy_dir {
+        collect_dl_dir_stats(&dir.join("laws"), "repo:", false, &mut law_manifest);
     }
 
     LawConfigManifest {
-        user_dir,
         config_manifest,
         law_manifest,
     }
 }
 
-fn collect_dl_dir_stats(dir: &Path, prefix: &str, out: &mut Vec<SnapshotFileStat>) {
+fn dl_entries(dir: &Path, direct: bool) -> walkdir::IntoIter {
+    let walker = WalkDir::new(dir).follow_links(false);
+    if direct {
+        walker.min_depth(1).max_depth(1).into_iter()
+    } else {
+        walker.into_iter()
+    }
+}
+
+fn collect_dl_dir_stats(dir: &Path, prefix: &str, direct: bool, out: &mut Vec<SnapshotFileStat>) {
     if !dir.exists() {
         return;
     }
     let mut files = Vec::new();
-    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+    for entry in dl_entries(dir, direct).flatten() {
         if entry.file_type().is_file()
             && entry
                 .path()
@@ -217,64 +200,53 @@ pub fn load_workspace_laws_for_scan(
     options: &LoadOptions,
     allow_repo_extractors: bool,
 ) -> Result<LoadedWorkspaceLaws, LawsError> {
-    let ConfigLayers {
-        user_dir,
-        config: merged_config,
+    let PolicyConfig {
+        config,
         untrusted_repo_extractors,
-        user_config,
-        repo_config,
-        repo_config_path,
-        repo_is_user_home,
-    } = load_config_layers(options)?;
+        config_path,
+        repo_policy_dir,
+    } = load_policy_config(options)?;
 
     let mut candidates = Vec::new();
 
-    // 1. Per-user `.dl` laws (`~/.lawgiver/laws/*.dl`).
-    if options.include_user_laws {
-        let user_laws_dir = user_dir.join("laws");
-        for (path, program) in load_dl_dir(&user_laws_dir)? {
+    let layer = if let Some(laws_dir) = &options.hook_laws_dir {
+        let laws = load_dl_dir(laws_dir, true)?;
+        if laws.is_empty() {
+            return Err(LawsError::Config {
+                path: laws_dir.display().to_string(),
+                message: "Hook policy must contain at least one .dl law.".into(),
+            });
+        }
+        for (path, program) in laws {
             let hash = semantic_hash(&program);
-            let locked = program.locked
-                || user_config
-                    .as_ref()
-                    .and_then(|c| c.laws.get(&program.id))
-                    .and_then(|o| o.locked)
-                    .unwrap_or(false);
+            let locked = program.locked;
             candidates.push(LoadedLaw {
                 program,
-                layer: LawLayer::User,
+                layer: LawLayer::Hook,
                 source_path: path.to_string_lossy().to_string(),
                 semantic_hash: hash,
                 enabled: true,
                 locked,
             });
         }
-        if let Some(ucfg) = &user_config {
-            apply_overrides(&mut candidates, &ucfg.laws, LawLayer::User);
+        LawLayer::Hook
+    } else {
+        if let Some(dir) = repo_policy_dir {
+            for (path, program) in load_dl_dir(&dir.join("laws"), false)? {
+                let hash = semantic_hash(&program);
+                candidates.push(LoadedLaw {
+                    program,
+                    layer: LawLayer::Repo,
+                    source_path: path.to_string_lossy().to_string(),
+                    semantic_hash: hash,
+                    enabled: true,
+                    locked: false,
+                });
+            }
         }
-    }
-
-    // 2. Per-repo `.dl` laws (`<repo>/.lawgiver/laws/*.dl`).
-    // Skip when `repo_root` is `$HOME` and user laws are already loaded to avoid double-loading
-    // `~/.lawgiver/laws` as unlocked repo laws.
-    if !repo_is_user_home {
-        let repo_laws_dir = options.repo_root.join(".lawgiver").join("laws");
-        for (path, program) in load_dl_dir(&repo_laws_dir)? {
-            let hash = semantic_hash(&program);
-            candidates.push(LoadedLaw {
-                program,
-                layer: LawLayer::Repo,
-                source_path: path.to_string_lossy().to_string(),
-                semantic_hash: hash,
-                enabled: true,
-                locked: false,
-            });
-        }
-    }
-
-    if let Some(rcfg) = &repo_config {
-        apply_overrides(&mut candidates, &rcfg.laws, LawLayer::Repo);
-    }
+        LawLayer::Repo
+    };
+    apply_overrides(&mut candidates, &config.laws, layer);
 
     // Optional explicit `-l <law>` filter.
     if !options.filter_laws.is_empty() {
@@ -282,29 +254,35 @@ pub fn load_workspace_laws_for_scan(
         candidates.retain(|l| allowed.contains(l.program.id.as_str()));
     }
 
-    let locked_ids: BTreeSet<String> = candidates
+    let effective_params = config
+        .laws
         .iter()
-        .filter(|l| l.locked)
-        .map(|l| l.program.id.clone())
+        .filter(|(_, rule)| !rule.params.is_empty())
+        .map(|(id, rule)| {
+            (
+                id.clone(),
+                rule.params
+                    .iter()
+                    .map(|(key, values)| (key.clone(), values.to_vec()))
+                    .collect(),
+            )
+        })
         .collect();
-    let effective_params =
-        build_effective_params(user_config.as_ref(), repo_config.as_ref(), &locked_ids);
 
     let law_set = deduplicate_laws(candidates);
     for law in &law_set.laws {
         validate_program(
             &law.program,
             &law.source_path,
-            &merged_config,
+            &config,
             (!allow_repo_extractors).then_some(&untrusted_repo_extractors),
         )?;
     }
 
     Ok(LoadedWorkspaceLaws {
-        config: merged_config,
+        config,
         law_set,
-        repo_config_path,
-        user_dir,
+        repo_config_path: (layer == LawLayer::Repo).then_some(config_path).flatten(),
         untrusted_repo_extractors,
         effective_params,
     })
@@ -319,6 +297,64 @@ pub fn validate_program(
 ) -> Result<(), LawsError> {
     validate_language(program, path, config, skipped)?;
     validate_fact_references(program, path, config)
+}
+
+/// Read and validate only the named law files, without policy discovery or configuration.
+pub fn load_explicit_law_files(paths: &[PathBuf]) -> Result<DedupedLawSet, LawsError> {
+    let config = LawgiverConfig::default();
+    let mut laws = Vec::new();
+    for path in paths {
+        let source_path = path.to_string_lossy().into_owned();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dl"))
+            || !path.is_file()
+        {
+            return Err(LawsError::Io {
+                path: source_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "expected a .dl file",
+                ),
+            });
+        }
+        for program in read_dl_file(path)? {
+            validate_program(&program, &source_path, &config, None)?;
+            validate_payload_only(&program, &source_path, "isolated scans")?;
+            laws.push(LoadedLaw {
+                semantic_hash: semantic_hash(&program),
+                program,
+                layer: LawLayer::Explicit,
+                source_path: source_path.clone(),
+                enabled: true,
+                locked: false,
+            });
+        }
+    }
+    Ok(deduplicate_laws(laws))
+}
+
+pub fn validate_payload_only(
+    program: &LawProgram,
+    path: &str,
+    mode: &str,
+) -> Result<(), LawsError> {
+    if program.clauses.iter().flat_map(|c| &c.body).any(|literal| {
+        matches!(
+            literal,
+            Literal::StringPred {
+                op: StringPredOp::AncestorHas,
+                ..
+            }
+        )
+    }) {
+        return Err(LawsError::InvalidRelation {
+            path: path.into(),
+            law_id: program.id.clone(),
+            message: format!("`ancestor_has` is unavailable in {mode}."),
+        });
+    }
+    Ok(())
 }
 
 fn validate_language(
@@ -427,120 +463,6 @@ pub fn validate_fact_references(
     Ok(())
 }
 
-fn build_effective_params(
-    user: Option<&LawgiverConfig>,
-    repo: Option<&LawgiverConfig>,
-    locked_ids: &BTreeSet<String>,
-) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
-    let mut out: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-    if let Some(u) = user {
-        for (law_id, ov) in &u.laws {
-            if ov.params.is_empty() {
-                continue;
-            }
-            let entry = out.entry(law_id.clone()).or_default();
-            for (k, v) in &ov.params {
-                entry.insert(k.clone(), v.to_vec());
-            }
-        }
-    }
-    if let Some(r) = repo {
-        for (law_id, ov) in &r.laws {
-            if ov.params.is_empty() || locked_ids.contains(law_id) {
-                continue;
-            }
-            let entry = out.entry(law_id.clone()).or_default();
-            for (k, v) in &ov.params {
-                entry.insert(k.clone(), v.to_vec());
-            }
-        }
-    }
-    out
-}
-
-fn merge_configs(user: Option<&LawgiverConfig>, repo: Option<&LawgiverConfig>) -> LawgiverConfig {
-    let mut exclude = Vec::new();
-    if let Some(u) = user {
-        exclude.extend(u.exclude.iter().cloned());
-    }
-    if let Some(r) = repo {
-        exclude.extend(r.exclude.iter().cloned());
-    }
-
-    let cache_dir = repo
-        .and_then(|r| r.cache_dir.clone())
-        .or_else(|| user.and_then(|u| u.cache_dir.clone()));
-
-    // Hook audit logging and its destination path are user-owned settings only so an
-    // untrusted repository cannot enable host logging or redirect writes to arbitrary paths.
-    let hooks = HooksConfig {
-        audit_log: user.is_some_and(|u| u.hooks.audit_log),
-        audit_log_path: user.and_then(|u| u.hooks.audit_log_path.clone()),
-    };
-
-    let mut extractors = BTreeMap::new();
-    if let Some(u) = user {
-        for (k, v) in &u.extractors {
-            extractors.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(r) = repo {
-        for (k, v) in &r.extractors {
-            extractors.insert(k.clone(), v.clone());
-        }
-    }
-
-    let mut laws = BTreeMap::new();
-    if let Some(u) = user {
-        for (k, v) in &u.laws {
-            laws.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(r) = repo {
-        for (k, v) in &r.laws {
-            laws.insert(k.clone(), v.clone());
-        }
-    }
-
-    LawgiverConfig {
-        schema_version: lawgiver_core::schema::CONFIG_SCHEMA_VERSION,
-        exclude,
-        cache_dir,
-        hooks,
-        laws,
-        extractors,
-    }
-}
-
-fn severity_rank(severity: Severity) -> u8 {
-    match severity {
-        Severity::Shadow => 0,
-        Severity::Info => 1,
-        Severity::Warning => 2,
-        Severity::Error => 3,
-    }
-}
-
-fn decision_rank(decision: HookDecision) -> u8 {
-    match decision {
-        HookDecision::Allow => 0,
-        HookDecision::Warn => 1,
-        HookDecision::Ask => 2,
-        HookDecision::Deny => 3,
-    }
-}
-
-fn effective_law_decision(program: &lawgiver_datalog::ast::LawProgram) -> HookDecision {
-    if program.severity == Severity::Shadow {
-        return HookDecision::Allow;
-    }
-    program.decision.unwrap_or(match program.severity {
-        Severity::Error => HookDecision::Deny,
-        Severity::Warning | Severity::Info => HookDecision::Warn,
-        Severity::Shadow => HookDecision::Allow,
-    })
-}
-
 fn apply_overrides(
     candidates: &mut [LoadedLaw],
     overrides: &BTreeMap<String, LawOverride>,
@@ -550,21 +472,6 @@ fn apply_overrides(
         let Some(ov) = overrides.get(&law.program.id) else {
             continue;
         };
-        if law.locked && override_layer == LawLayer::Repo {
-            // A repository may tighten a locked user law (stricter severity or hook decision)
-            // but may never disable, unlock, weaken, or alter its guidance/parameters.
-            if let Some(severity) = ov.severity {
-                if severity_rank(severity) > severity_rank(law.program.severity) {
-                    law.program.severity = severity;
-                }
-            }
-            if let Some(decision) = ov.decision {
-                if decision_rank(decision) > decision_rank(effective_law_decision(&law.program)) {
-                    law.program.decision = Some(decision);
-                }
-            }
-            continue;
-        }
         if let Some(enabled) = ov.enabled {
             law.enabled = enabled;
         }
@@ -584,19 +491,29 @@ fn apply_overrides(
             law.program.context = Some(context.clone());
         }
         if let Some(locked) = ov.locked {
-            if override_layer == LawLayer::User {
+            if override_layer == LawLayer::Hook {
                 law.locked = locked;
             }
         }
     }
 }
 
-fn load_dl_dir(dir: &Path) -> Result<Vec<(PathBuf, lawgiver_datalog::ast::LawProgram)>, LawsError> {
-    if !dir.exists() {
+fn load_dl_dir(dir: &Path, direct: bool) -> Result<Vec<(PathBuf, LawProgram)>, LawsError> {
+    if !direct && !dir.exists() {
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
-    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+    for entry in dl_entries(dir, direct) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if direct => {
+                return Err(LawsError::Config {
+                    path: dir.display().to_string(),
+                    message: err.to_string(),
+                })
+            }
+            Err(_) => continue,
+        };
         if entry.file_type().is_file()
             && entry
                 .path()
@@ -609,18 +526,10 @@ fn load_dl_dir(dir: &Path) -> Result<Vec<(PathBuf, lawgiver_datalog::ast::LawPro
     files.sort();
 
     use rayon::prelude::*;
-    let load_one =
-        |path: PathBuf| -> Result<(PathBuf, Vec<lawgiver_datalog::ast::LawProgram>), LawsError> {
-            let raw = fs::read_to_string(&path).map_err(|source| LawsError::Io {
-                path: path.to_string_lossy().to_string(),
-                source,
-            })?;
-            let parsed = parse_laws(&raw).map_err(|source| LawsError::Datalog {
-                path: path.to_string_lossy().to_string(),
-                source,
-            })?;
-            Ok((path, parsed))
-        };
+    let load_one = |path: PathBuf| {
+        let parsed = read_dl_file(&path)?;
+        Ok((path, parsed))
+    };
     let parsed_files: Result<Vec<_>, LawsError> = if files.len() >= 4 {
         files.into_par_iter().map(load_one).collect()
     } else {
@@ -634,4 +543,15 @@ fn load_dl_dir(dir: &Path) -> Result<Vec<(PathBuf, lawgiver_datalog::ast::LawPro
         }
     }
     Ok(out)
+}
+
+fn read_dl_file(path: &Path) -> Result<Vec<LawProgram>, LawsError> {
+    let raw = fs::read_to_string(path).map_err(|source| LawsError::Io {
+        path: path.to_string_lossy().into_owned(),
+        source,
+    })?;
+    parse_laws(&raw).map_err(|source| LawsError::Datalog {
+        path: path.to_string_lossy().into_owned(),
+        source,
+    })
 }

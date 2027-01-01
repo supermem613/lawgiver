@@ -197,7 +197,7 @@ fn install_copilot_extension(
 fn merge_hook_event_entry(
     map: &mut serde_json::Map<String, Value>,
     event: &str,
-    hook_cmd: &str,
+    format: &str,
     matcher_entry: Value,
 ) -> Result<(), String> {
     let slot = map.entry(event.to_string()).or_insert_with(|| json!([]));
@@ -205,18 +205,28 @@ fn merge_hook_event_entry(
         .as_array_mut()
         .ok_or_else(|| format!("hooks.{event} must be a JSON array"))?;
     let expected_matcher = matcher_entry.get("matcher").and_then(Value::as_str);
-    let already_present = arr.iter().any(|item| {
-        item.get("matcher").and_then(Value::as_str) == expected_matcher
-            && item
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_some_and(|hooks| {
-                    hooks.iter().any(|h| {
-                        h.get("type").and_then(Value::as_str) == Some("command")
-                            && h.get("command").and_then(Value::as_str) == Some(hook_cmd)
-                    })
-                })
-    });
+    let expected = &matcher_entry["hooks"][0];
+    let previous = format!("lawgiver hook -f {format}");
+    let mut already_present = false;
+    for item in arr.iter_mut() {
+        let same_matcher = item.get("matcher").and_then(Value::as_str) == expected_matcher;
+        if let Some(hooks) = item.get_mut("hooks").and_then(Value::as_array_mut) {
+            for hook in hooks {
+                if hook["type"] != "command" {
+                    continue;
+                }
+                if hook["command"] == previous {
+                    hook["command"] = expected["command"].clone();
+                    if let Some(windows) = expected.get("command_windows") {
+                        hook["command_windows"] = windows.clone();
+                    }
+                    already_present |= same_matcher;
+                } else if same_matcher && hook["command"] == expected["command"] {
+                    already_present = true;
+                }
+            }
+        }
+    }
     if !already_present {
         arr.push(matcher_entry);
     }
@@ -234,7 +244,12 @@ fn install_claude(cwd: &Path, dry_run: bool) -> Result<HookInstallFileResult, St
         json!({})
     };
 
-    let hook_cmd = "lawgiver hook -f claude";
+    let laws_dir = cwd
+        .join(".claude")
+        .join("hooks")
+        .join("lawgiver")
+        .join("laws");
+    let hook_cmd = hook_command("claude", &laws_dir, false);
     let hook_entry = json!({
         "matcher": ".*",
         "hooks": [{ "type": "command", "command": hook_cmd }]
@@ -257,7 +272,7 @@ fn install_claude(cwd: &Path, dry_run: bool) -> Result<HookInstallFileResult, St
         "SessionStart",
         "Stop",
     ] {
-        merge_hook_event_entry(map, event, hook_cmd, hook_entry.clone())?;
+        merge_hook_event_entry(map, event, "claude", hook_entry.clone())?;
     }
 
     write_hook_json("claude", &path, &root, dry_run)
@@ -274,10 +289,16 @@ fn install_codex(cwd: &Path, dry_run: bool) -> Result<HookInstallFileResult, Str
         json!({})
     };
 
-    let hook_cmd = "lawgiver hook -f codex";
+    let laws_dir = cwd
+        .join(".codex")
+        .join("hooks")
+        .join("lawgiver")
+        .join("laws");
+    let hook_cmd = hook_command("codex", &laws_dir, false);
+    let command_windows = hook_command("codex", &laws_dir, true);
     let hook_entry = json!({
         "matcher": ".*",
-        "hooks": [{ "type": "command", "command": hook_cmd }]
+        "hooks": [{ "type": "command", "command": hook_cmd, "command_windows": command_windows }]
     });
 
     let hooks_obj = root
@@ -296,29 +317,64 @@ fn install_codex(cwd: &Path, dry_run: bool) -> Result<HookInstallFileResult, Str
         "SessionStart",
         "Stop",
     ] {
-        merge_hook_event_entry(map, event, hook_cmd, hook_entry.clone())?;
+        merge_hook_event_entry(map, event, "codex", hook_entry.clone())?;
     }
 
     write_hook_json("codex", &path, &root, dry_run)
 }
 
 fn install_copilot_json(path: &PathBuf, dry_run: bool) -> Result<HookInstallFileResult, String> {
-    let cmd = "lawgiver hook -f copilot";
-    let entry = json!([{
+    let laws_dir = path.with_file_name("lawgiver-laws");
+    let entry = json!({
         "type": "command",
-        "bash": cmd,
-        "powershell": cmd
-    }]);
-    let root = json!({
-        "version": 1,
-        "hooks": {
-            "preToolUse": entry,
-            "postToolUse": entry,
-            "sessionStart": entry,
-            "agentStop": entry
-        }
+        "bash": hook_command("copilot", &laws_dir, false),
+        "powershell": hook_command("copilot", &laws_dir, true)
     });
+    let mut root: Value = if path.is_file() {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?
+    } else {
+        json!({ "version": 1 })
+    };
+    let hooks = root
+        .as_object_mut()
+        .ok_or_else(|| format!("{} must contain a JSON object", path.display()))?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("{}: `hooks` must be a JSON object", path.display()))?;
+    for event in ["preToolUse", "postToolUse", "sessionStart", "agentStop"] {
+        let entries = hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("hooks.{event} must be a JSON array"))?;
+        let mut present = false;
+        for hook in entries.iter_mut().filter(|hook| hook["type"] == "command") {
+            for shell in ["bash", "powershell"] {
+                if hook[shell] == "lawgiver hook -f copilot" {
+                    hook[shell] = entry[shell].clone();
+                }
+                present |= hook[shell] == entry[shell];
+            }
+        }
+        if !present {
+            entries.push(entry.clone());
+        }
+    }
     write_hook_json("copilot", path, &root, dry_run)
+}
+
+fn hook_command(format: &str, laws_dir: &Path, powershell: bool) -> String {
+    let path = laws_dir.to_string_lossy();
+    let quoted = if powershell {
+        path.replace('\'', "''")
+    } else {
+        path.replace('\'', "'\\''")
+    };
+    format!("lawgiver hook -f {format} -p '{quoted}'")
 }
 
 fn write_hook_text(

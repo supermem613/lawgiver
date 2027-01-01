@@ -40,13 +40,68 @@ function createFixtureWorkspace() {
   return { root, managedDir, plainDir };
 }
 
+test("ignores invalid repo laws and enforces the explicit hook laws", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lawgiver-ext-isolation-"));
+  const home = path.join(root, "home");
+  const repo = path.join(root, "repo");
+  const lawsDir = path.join(root, "laws");
+  const bridge = createLawgiverBridge({ binary: resolveLawgiverBinary(), cwd: repo, lawsDir });
+  const previousHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  t.after(async () => {
+    await bridge.close();
+    for (const [key, value] of Object.entries(previousHome)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+
+  const repoLaws = path.join(repo, ".lawgiver", "laws");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+  fs.mkdirSync(repoLaws, { recursive: true });
+  fs.writeFileSync(path.join(repoLaws, "contracts.dl"), `@law repo/conflict-side-names
+@severity error
+@message "Use the conflict side names."
+violation(File, Line, 1, "module") :- rust_mod(File, Line, _, _, true, true).
+`);
+  fs.writeFileSync(path.join(repo, "lawgiver.toml"), "[invalid");
+  fs.mkdirSync(lawsDir);
+  fs.mkdirSync(path.join(lawsDir, "nested"));
+  fs.writeFileSync(path.join(lawsDir, "nested", "invalid.dl"), "not a law\n");
+  fs.writeFileSync(path.join(lawsDir, "guardrails.dl"), `@law user/block-guard-test
+@severity error
+@lang hook
+@message "Blocked by the personal test guard."
+violation("<hook>", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, "user-guard-test").
+`);
+
+  const read = await bridge.preToolUse({
+    toolName: "read",
+    toolArgs: { path: "README.md" },
+    cwd: repo,
+  });
+  const blocked = await bridge.preToolUse({
+    toolName: "powershell",
+    toolArgs: { command: "echo user-guard-test" },
+    cwd: repo,
+  });
+
+  assert.deepEqual(
+    [read, blocked?.permissionDecisionReason?.includes("user/block-guard-test") && blocked.permissionDecision],
+    [undefined, "deny"],
+    JSON.stringify({ read, blocked }),
+  );
+});
+
 test("streams PreToolUse and PermissionRequest decisions over one persistent lawgiver process", async () => {
   const binary = resolveLawgiverBinary();
   const { root, managedDir, plainDir } = createFixtureWorkspace();
   const bridge = createLawgiverBridge({
     binary,
     cwd: root,
-    extraArgs: ["-U"],
+    lawsDir: path.join(root, ".lawgiver", "laws"),
   });
 
   try {
@@ -157,7 +212,7 @@ test("closes child after idle timeout and reloads updated laws on next call", as
   const bridge = createLawgiverBridge({
     binary,
     cwd: root,
-    extraArgs: ["-U"],
+    lawsDir: path.join(root, ".lawgiver", "laws"),
     idleTimeoutMs: 120,
   });
 
@@ -210,7 +265,7 @@ test("preserves warn additionalContext and hot-reloads laws while stream stays w
   const bridge = createLawgiverBridge({
     binary,
     cwd: root,
-    extraArgs: ["-U"],
+    lawsDir: path.join(root, ".lawgiver", "laws"),
     idleTimeoutMs: 30_000,
   });
 
@@ -272,7 +327,7 @@ test("preserves warn additionalContext and hot-reloads laws while stream stays w
   }
 });
 
-test("retires timed-out child so a late reply cannot shift subsequent FIFO responses", async () => {
+test("retires a timed-out child before sending the next request", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lawgiver-ext-timeout-"));
   const stateFile = path.join(root, "runs.txt");
   const mockServer = path.join(root, "mock-lawgiver.mjs");
@@ -291,12 +346,7 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({ permissionDecision: "allow" }) + "\\n");
     return;
   }
-  if (runIdx === 0) {
-    // Delay well past bridge timeout, then emit a late allow reply.
-    setTimeout(() => {
-      process.stdout.write(JSON.stringify({ permissionDecision: "allow" }) + "\\n");
-    }, 5000);
-  } else {
+  if (runIdx !== 0) {
     const decision = req.toolArgs?.command === "must-deny"
       ? { permissionDecision: "deny", permissionDecisionReason: "fresh-child-deny" }
       : { permissionDecision: "allow" };
@@ -309,13 +359,11 @@ rl.on("line", (line) => {
   const bridge = createLawgiverBridge({
     binary: process.execPath,
     spawnArgs: [mockServer],
-    cwd: root,
-    timeoutMs: 800,
-    idleTimeoutMs: 30_000,
+    cwd: os.tmpdir(),
+    idleTimeoutMs: 0,
   });
 
   try {
-    // Synchronize on child startup so process spawn time is excluded from the timeout probe.
     const warmup = await bridge.preToolUse({
       toolName: "powershell",
       toolArgs: { command: "ready" },
@@ -323,16 +371,18 @@ rl.on("line", (line) => {
     assert.equal(warmup, undefined);
     assert.equal(bridge.isRunning(), true);
 
-    // 1. Hung request times out fail-closed and retires the hung child.
-    const timedOut = await bridge.preToolUse({
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = bridge.preToolUse({
       toolName: "powershell",
       toolArgs: { command: "hang-once" },
     });
+    t.mock.timers.runAll();
+    t.mock.timers.reset();
+    const timedOut = await pending;
     assert.equal(timedOut?.permissionDecision, "deny");
     assert.match(timedOut?.permissionDecisionReason ?? "", /timed out/i);
     assert.equal(bridge.isRunning(), false);
 
-    // 2. Subsequent request spawns a fresh child and gets its own deny (never the late allow!).
     const second = await bridge.preToolUse({
       toolName: "powershell",
       toolArgs: { command: "must-deny" },

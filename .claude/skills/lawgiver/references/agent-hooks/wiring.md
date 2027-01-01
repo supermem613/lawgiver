@@ -1,6 +1,6 @@
 # Wiring Hooks Across Copilot CLI, Claude Code, and Codex CLI
 
-One `.dl` law set enforces all three agent hosts via `lawgiver hook-install` and `lawgiver hook`.
+Use `lawgiver hook-install` to wire each host to its own laws directory, or name that directory with `lawgiver hook -p <laws-dir>`. The directory directly contains `.dl` files and an optional `lawgiver.toml`. The hook does not look for repository or home policy.
 
 ## Automated Wiring with `lawgiver hook-install`
 
@@ -13,15 +13,15 @@ lawgiver hook-install -a codex     # writes .codex/hooks.json
 lawgiver hook-install -a all       # installs hook configs for all three hosts at once
 ```
 
-Pass `-n` (`lawgiver hook-install -a all -n`) for a dry run that reports target files without writing. For user-global `@locked true` guardrails across every repository, place `.dl` laws in `~/.lawgiver/laws/` and add the `lawgiver hook` entry to your user-level host config (`~/.claude/settings.json`, etc.).
+Pass `-n` (`lawgiver hook-install -a all -n`) for a dry run that reports target files without writing. Put `.dl` files in the selected directory before using the hook. Installer-generated commands include explicit `-p`. Copilot SDK `laws/` is beside the installed extension; global Copilot JSON defaults to `~/.copilot/hooks/lawgiver-laws`, repository Copilot JSON to `.github/hooks/lawgiver-laws`, Claude to `.claude/hooks/lawgiver/laws`, and Codex to `.codex/hooks/lawgiver/laws`. Existing hook-install flags remain.
 
 ## Host-Specific Notes
 
 | Host | Invocation Flag | Config Location | Key Behavior |
 |------|-----------------|-----------------|--------------|
-| **Copilot CLI** | `lawgiver hook -f copilot` (or persistent `lawgiver hook -S` via SDK extension) | `.github/hooks/lawgiver.json` or `.github/extensions/lawgiver/extension.mjs` | Use persistent `-S` bridge extension when sub-millisecond hot-path latency matters; returns `{}` on allow so other hooks keep running |
-| **Claude Code** | `lawgiver hook -f claude` | `.claude/settings.json` (repo) or `~/.claude/settings.json` (global) | Supports `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, and `Stop` (`{"decision":"block","reason":...}`) |
-| **Codex CLI** | `lawgiver hook -f codex` | `.codex/hooks.json` (plus `codex_hooks = true` in `~/.codex/config.toml`) | Intercepts shell (`Bash`) and lifecycle events; fail-closed on malformed payloads |
+| **Copilot CLI** | `lawgiver hook -p <laws-dir> -f copilot` (or persistent `lawgiver hook -S -p <laws-dir>` via SDK extension) | `.github/hooks/lawgiver.json` or `.github/extensions/lawgiver/extension.mjs` | JSON installer uses an explicit `-p`; Copilot SDK uses `laws/` beside the extension |
+| **Claude Code** | `lawgiver hook -p <laws-dir> -f claude` | `.claude/settings.json` (repo) or absolute manual `-p` path | Supports `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, and `Stop` |
+| **Codex CLI** | `lawgiver hook -p <laws-dir> -f codex` | `.codex/hooks.json` (plus `codex_hooks = true` in `~/.codex/config.toml`) | Uses the explicit Codex directory and absolute manual paths |
 
 ## Live Verification Protocol
 
@@ -30,11 +30,11 @@ Test both an allowed payload and a denied payload directly against the CLI befor
 ```bash
 # Verify clean allow returns empty JSON object {}
 echo '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status"}}' \
-  | lawgiver hook -f claude
+  | lawgiver hook -p "/absolute/path/laws" -f claude
 
 # Verify blocked command returns deny decision + recovery context
 echo '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf /"}}' \
-  | lawgiver hook -f claude
+  | lawgiver hook -p "/absolute/path/laws" -f claude
 ```
 
-Also run `lawgiver doctor` after wiring hooks to verify `W110` detects zero contradictions between your agent guidance files and active hook denials.
+Run `lawgiver doctor` to check repository policy and guidance. It does not load the selected host laws, so use the direct payload checks above to verify hook behavior.

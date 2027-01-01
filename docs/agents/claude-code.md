@@ -1,6 +1,6 @@
 # Claude Code Guide
 
-Lawgiver integrates directly with Claude Code command hooks through `lawgiver hook -f claude`. No Node wrapper or plugin is required because Claude Code invokes command hooks directly with JSON on `stdin` and reads `hookSpecificOutput` JSON from `stdout`.
+Lawgiver integrates directly with Claude Code command hooks through `lawgiver hook -p <laws-dir> -f claude`. No Node wrapper or plugin is required because Claude Code invokes command hooks directly with JSON on `stdin` and reads `hookSpecificOutput` JSON from `stdout`. The selected directory directly contains `.dl` laws and an optional `lawgiver.toml`.
 
 ## Setup
 
@@ -8,12 +8,12 @@ Lawgiver integrates directly with Claude Code command hooks through `lawgiver ho
    ```powershell
    cargo install --path crates/lawgiver-cli --locked --bin lawgiver --force
    ```
-2. Copy starter hook laws into your personal `~/.lawgiver/laws/` directory (or `<repo>/.lawgiver/laws/` for repository-local rules):
+2. Copy starter hook laws into `.claude/hooks/lawgiver/laws`, the Claude hook default:
    ```powershell
-   New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
-   Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
+   New-Item -ItemType Directory -Force "$PWD\.claude\hooks\lawgiver\laws" | Out-Null
+   Copy-Item examples\hooks.dl "$PWD\.claude\hooks\lawgiver\laws\"
    ```
-3. Run `lawgiver hook-install -a claude` to merge Lawgiver hooks into `.claude/settings.json` while preserving existing keys, or wire `lawgiver hook -f claude` manually into `~/.claude/settings.json` (global) or `.claude/settings.json` (project):
+3. Run `lawgiver hook-install -a claude` to merge Lawgiver hooks into `.claude/settings.json` while preserving existing keys. Installer-generated commands include `-p`; existing hook-install flags remain. Or wire the command manually with an absolute laws path:
 
 ```json
 {
@@ -24,7 +24,7 @@ Lawgiver integrates directly with Claude Code command hooks through `lawgiver ho
         "hooks": [
           {
             "type": "command",
-            "command": "lawgiver hook -f claude"
+            "command": "lawgiver hook -p \"C:\\absolute\\path\\laws\" -f claude"
           }
         ]
       }
@@ -35,7 +35,7 @@ Lawgiver integrates directly with Claude Code command hooks through `lawgiver ho
         "hooks": [
           {
             "type": "command",
-            "command": "lawgiver hook -f claude"
+            "command": "lawgiver hook -p \"C:\\absolute\\path\\laws\" -f claude"
           }
         ]
       }
@@ -48,7 +48,7 @@ Lawgiver integrates directly with Claude Code command hooks through `lawgiver ho
 
 `lawgiver-extract` natively parses Claude Code hook payloads (`hook_event_name`, `tool_name`, `tool_input`, `cwd`) into the same eleven hook, shell lexer, and session relations (`hook_*`, `shell_*`, `session_edited`, `session_test_run`) used by Copilot CLI and Codex CLI.
 
-In `-f claude` mode, `lawgiver hook` exits `0` and emits the exact `hookSpecificOutput` JSON contract Claude Code expects:
+In `-f claude` mode, `lawgiver hook -p <laws-dir>` exits `0` and emits the exact `hookSpecificOutput` JSON contract Claude Code expects:
 
 - **`PreToolUse` allow / warn**: `{}` on clean allow (never bypassing normal operator confirmation prompts), or `additionalContext` without denial for `@decision warn`.
 - **`PreToolUse` ask**: `hookSpecificOutput` with `"permissionDecision": "ask"` when a law sets `@decision ask`.
@@ -82,7 +82,7 @@ In `-f claude` mode, `lawgiver hook` exits `0` and emits the exact `hookSpecific
 
 ## Writing Shared Laws for Claude Code
 
-Because tool names differ slightly across agents (`Bash` in Claude Code vs `bash` or `powershell` in Copilot CLI), prefer matching `hook_command(_, Cmd)`, `hook_path(_, Path)`, and `hook_target_dir(Tool, Dir)` rather than hardcoding one host's tool name. That lets one `.dl` file under `~/.lawgiver/laws/` guard Claude Code, Copilot CLI, and Codex CLI together.
+Because tool names differ slightly across agents (`Bash` in Claude Code vs `bash` or `powershell` in Copilot CLI), prefer matching `hook_command(_, Cmd)`, `hook_path(_, Path)`, and `hook_target_dir(Tool, Dir)` rather than hardcoding one host's tool name. The same explicit `.dl` directory can be selected for Claude Code, Copilot CLI, and Codex CLI, but it is never discovered implicitly.
 
 ### Example: block edits to protected files
 
@@ -109,10 +109,10 @@ Use `hook_target_dir` and `ancestor_has` so commands running inside a managed re
 Test Claude Code payloads directly from your terminal:
 
 ```powershell
-'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}' | lawgiver hook -f claude
-'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status"}}' | lawgiver hook -f claude
+'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}' | lawgiver hook -p "C:\absolute\path\laws" -f claude
+'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status"}}' | lawgiver hook -p "C:\absolute\path\laws" -f claude
 lawgiver test examples/hooks.test.toml
 ```
 
-- **Personal locks**: Set `@locked true` on laws in `~/.lawgiver/laws/` so project `.lawgiver/laws/` files cannot disable them.
+- **Explicit locks**: Set `@locked true` on a law in the selected hook directory. A repository cannot disable or weaken that law; it uses global approvals.
 - **Examples**: See [`examples/hooks.dl`](../../examples/hooks.dl) and [`examples/hooks.test.toml`](../../examples/hooks.test.toml) for 10 starter laws and 31 unit, adversarial shell bypass, and Stop lifecycle test cases.

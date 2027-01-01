@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use lawgiver_datalog::ast::LawProgram;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
-use lawgiver_laws::loader::{load_config_layers, load_workspace_laws_for_scan, LoadOptions};
+use lawgiver_laws::loader::{load_policy_config, load_workspace_laws_for_scan, LoadOptions};
 
 use crate::commands::test_repro::{
     actual_sites, build_case_db, case_failure, collect_dir_files, compute_ratio, dedup_paths,
@@ -37,8 +37,7 @@ pub fn run<W: Write>(
     let load_opts = LoadOptions {
         repo_root: cwd.to_path_buf(),
         config_path: opts.config.as_deref().map(|p| resolve_path(cwd, p)),
-        user_dir: None,
-        include_user_laws: !opts.no_user_laws,
+        hook_laws_dir: None,
         filter_laws: opts.laws.clone(),
     };
     let settings = if opts.paths.is_empty() {
@@ -46,22 +45,13 @@ pub fn run<W: Write>(
             for loaded in workspace.law_set.laws {
                 law_pool.insert(loaded.program.id.clone(), loaded.program);
             }
-            (
-                workspace.user_dir,
-                workspace.config,
-                workspace.untrusted_repo_extractors,
-            )
+            (workspace.config, workspace.untrusted_repo_extractors)
         })
     } else {
-        load_config_layers(&load_opts).map(|layers| {
-            (
-                layers.user_dir,
-                layers.config,
-                layers.untrusted_repo_extractors,
-            )
-        })
+        load_policy_config(&load_opts)
+            .map(|settings| (settings.config, settings.untrusted_repo_extractors))
     };
-    let (user_dir, config, untrusted) = match settings {
+    let (config, untrusted) = match settings {
         Ok(settings) => settings,
         Err(err) => {
             return write_err(
@@ -76,13 +66,7 @@ pub fn run<W: Write>(
         }
     };
     let skipped = (!opts.allow_repo_extractors).then_some(&untrusted);
-    let registry = match build_registry(
-        cwd,
-        &user_dir,
-        &config,
-        &untrusted,
-        opts.allow_repo_extractors,
-    ) {
+    let registry = match build_registry(cwd, &config, opts.allow_repo_extractors) {
         Ok((reg, _)) => reg,
         Err(err) => {
             return write_err(
@@ -97,16 +81,11 @@ pub fn run<W: Write>(
         }
     };
 
-    if opts.paths.is_empty() {
-        // Discover workspace and user *.test.toml suites.
-        let mut search_dirs = vec![
+    if opts.paths.is_empty() && !lawgiver_laws::config::is_user_state_dir(&cwd.join(".lawgiver")) {
+        let search_dirs = [
             cwd.join(".lawgiver").join("tests"),
             cwd.join(".lawgiver").join("laws"),
         ];
-        if !opts.no_user_laws {
-            search_dirs.push(user_dir.join("tests"));
-            search_dirs.push(user_dir.join("laws"));
-        }
         for dir in search_dirs {
             if dir.is_dir() {
                 if let Err(err) = collect_dir_files(&dir, is_test_toml, &mut suite_paths) {

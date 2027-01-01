@@ -2189,6 +2189,24 @@ impl ExtractorRegistry {
         files: &[(&str, &str)],
         demands: Option<&[LawDemand]>,
     ) -> Result<FactDatabase, CoreError> {
+        self.extract_memory(files, demands, true)
+    }
+
+    pub fn extract_single_file_for_demands(
+        &self,
+        path: &str,
+        source: &str,
+        demands: &[LawDemand],
+    ) -> Result<FactDatabase, CoreError> {
+        self.extract_memory(&[(path, source)], Some(demands), false)
+    }
+
+    fn extract_memory(
+        &self,
+        files: &[(&str, &str)],
+        demands: Option<&[LawDemand]>,
+        workspace: bool,
+    ) -> Result<FactDatabase, CoreError> {
         let plan = ExtractionPlan::new(demands);
         let graph = plan.graph();
         let repo_files = graph || plan.needs(REL_REPO_FILE);
@@ -2234,7 +2252,7 @@ impl ExtractorRegistry {
                 }
             }
         }
-        self.link_sources(&mut db, &plan, &[], true);
+        self.link_sources(&mut db, &plan, &[], workspace);
         if graph {
             let mut aliases = TsAliases::default();
             if let Some((_, src)) = tsconfig_src {

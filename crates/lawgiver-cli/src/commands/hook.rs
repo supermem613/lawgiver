@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,11 +15,9 @@ use lawgiver_datalog::ast::{LawProgram, Literal, Term};
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
 use lawgiver_extract::extract_git_diff_facts_with_options;
 use lawgiver_extract::hook::{extract_hook_calls, ExtractedHookCall, SessionEvent};
-use lawgiver_laws::config::default_user_dir;
 use lawgiver_laws::dedup::deduplicate_findings;
 use lawgiver_laws::loader::{
-    collect_law_and_config_manifest, load_workspace_laws, LawConfigManifest, LoadOptions,
-    LoadedWorkspaceLaws,
+    collect_law_and_config_manifest, load_workspace_laws, LoadOptions, LoadedWorkspaceLaws,
 };
 use serde::Serialize;
 
@@ -32,10 +31,6 @@ use crate::session::{
     record_denial, HookAuditEntry, SessionEntry, REPEAT_DENY_ESCALATION_THRESHOLD,
 };
 use crate::RunOutcome;
-
-/// Maximum cached workspace law bundles retained by a persistent `lawgiver hook -S` stream.
-/// Normal Copilot CLI sessions touch 1-4 repositories; 16 prevents unbounded memory growth.
-const MAX_STREAM_WORKSPACE_CACHE: usize = 16;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -370,11 +365,8 @@ pub fn run<W: Write>(
         .unwrap_or(0);
     perf.record_phase("extract_hook", phase_start.elapsed(), None);
 
-    // 2. Load user + repo laws for the target workspace `cwd`.
-    // One-shot invocations honor explicit `-C <dir>`; persistent `-S` stream mode routes each
-    // incoming payload to its own `workingDirectory`/`cwd` repository automatically.
     let phase_start = Instant::now();
-    let workspace = match load_hook_laws(&opts, cwd, cwd) {
+    let workspace = match load_workspace_laws(&build_hook_load_options(&opts, cwd)) {
         Ok(w) => w,
         Err(err) => {
             return match opts.format {
@@ -388,7 +380,7 @@ pub fn run<W: Write>(
                 HookFormat::Json => write_err(
                     "hook",
                     "law_load_error",
-                    err,
+                    err.to_string(),
                     None,
                     started,
                     perf.finish(),
@@ -404,7 +396,14 @@ pub fn run<W: Write>(
 
     let session_start = Instant::now();
     let session_id = extract_session_id(&payload);
-    if let Err(err) = apply_session_lifecycle(cwd, &session_id, &payload, &mut calls, &workspace) {
+    let workspace_root = || cwd;
+    if let Err(err) = apply_session_lifecycle(
+        &workspace_root,
+        &session_id,
+        &payload,
+        &mut calls,
+        &workspace,
+    ) {
         return write_hook_runtime_error(
             HookErrorTarget {
                 format: opts.format,
@@ -424,7 +423,7 @@ pub fn run<W: Write>(
     }
     let mut eval_cache = EvalCache::new();
     let req = HookEvalRequest {
-        cwd,
+        workspace_root: &workspace_root,
         session_id: &session_id,
         is_batch,
         calls: &calls,
@@ -435,26 +434,19 @@ pub fn run<W: Write>(
     evaluate_and_write(&req, &mut eval_cache, perf, stdout)
 }
 
-struct CachedWorkspace {
-    manifest: LawConfigManifest,
-    loaded: Result<LoadedWorkspaceLaws, String>,
-}
-
 /// NDJSON stream mode (`lawgiver hook -S`): retains `EvalCache` (compiled regexes + `ancestor_has`
-/// probes) and a stat-validated workspace law cache across stdin lines. Automatically resolves the
-/// per-call target repository from payload `workingDirectory`/`cwd` and hot-reloads whenever any
-/// `.dl` file or `lawgiver.toml` changes on disk.
+/// probes) and the selected policy across stdin lines. Reloads when that policy's files change.
+/// Payload `workingDirectory`/`cwd` selects the workspace for evaluation and state, not policy.
 fn run_stream<W: Write>(
     opts: HookOpts,
     global: &GlobalOpts,
     cwd: &Path,
     stdout: &mut W,
 ) -> RunOutcome {
-    let mut workspace_cache: HashMap<PathBuf, CachedWorkspace> = HashMap::new();
-    let initial_opts = build_hook_load_options(&opts, cwd, cwd);
-    let initial_manifest = collect_law_and_config_manifest(&initial_opts);
-    let initial_loaded = load_workspace_laws(&initial_opts).map_err(|e| e.to_string());
-    if let Err(ref err) = initial_loaded {
+    let load_opts = build_hook_load_options(&opts, cwd);
+    let mut manifest = collect_law_and_config_manifest(&load_opts);
+    let mut loaded = load_workspace_laws(&load_opts).map_err(|e| e.to_string());
+    if let Err(ref err) = loaded {
         if opts.format == HookFormat::Json {
             let started = Instant::now();
             return write_err(
@@ -468,14 +460,6 @@ fn run_stream<W: Write>(
             );
         }
     }
-    workspace_cache.insert(
-        cwd.to_path_buf(),
-        CachedWorkspace {
-            manifest: initial_manifest,
-            loaded: initial_loaded,
-        },
-    );
-
     let mut eval_cache = EvalCache::new();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -549,31 +533,15 @@ fn run_stream<W: Write>(
             }
         };
 
-        let effective_cwd = resolve_payload_workspace_root(trimmed, cwd);
-        let load_opts = build_hook_load_options(&opts, &effective_cwd, cwd);
         let current_manifest = collect_law_and_config_manifest(&load_opts);
-        let needs_reload = workspace_cache
-            .get(&effective_cwd)
-            .is_none_or(|cached| cached.manifest != current_manifest);
-        if needs_reload {
-            if workspace_cache.len() >= MAX_STREAM_WORKSPACE_CACHE
-                && !workspace_cache.contains_key(&effective_cwd)
-            {
-                workspace_cache.clear();
-            }
-            let reloaded = load_workspace_laws(&load_opts).map_err(|e| e.to_string());
-            workspace_cache.insert(
-                effective_cwd.clone(),
-                CachedWorkspace {
-                    manifest: current_manifest,
-                    loaded: reloaded,
-                },
-            );
+        if manifest != current_manifest {
+            loaded = load_workspace_laws(&load_opts).map_err(|e| e.to_string());
+            manifest = current_manifest;
         }
 
-        let workspace = match workspace_cache.get(&effective_cwd).map(|c| &c.loaded) {
-            Some(Ok(w)) => w,
-            Some(Err(err)) => {
+        let workspace = match &loaded {
+            Ok(w) => w,
+            Err(err) => {
                 let _ = write_host_error_denial(
                     opts.format,
                     is_batch,
@@ -584,7 +552,6 @@ fn run_stream<W: Write>(
                 let _ = stdout.flush();
                 continue;
             }
-            None => unreachable!(),
         };
 
         perf.counts.files_scanned = calls.len().max(1);
@@ -601,8 +568,14 @@ fn run_stream<W: Write>(
 
         let session_start = Instant::now();
         let session_id = extract_session_id(trimmed);
+        let effective_cwd = OnceCell::new();
+        let workspace_root = || {
+            effective_cwd
+                .get_or_init(|| resolve_payload_workspace_root(trimmed, cwd))
+                .as_path()
+        };
         if let Err(err) =
-            apply_session_lifecycle(&effective_cwd, &session_id, trimmed, &mut calls, workspace)
+            apply_session_lifecycle(&workspace_root, &session_id, trimmed, &mut calls, workspace)
         {
             let _ = write_hook_runtime_error(
                 HookErrorTarget {
@@ -624,7 +597,7 @@ fn run_stream<W: Write>(
             workspace.inject_law_params(&mut call.db);
         }
         let req = HookEvalRequest {
-            cwd: &effective_cwd,
+            workspace_root: &workspace_root,
             session_id: &session_id,
             is_batch,
             calls: &calls,
@@ -767,19 +740,21 @@ fn observes_event(program: &LawProgram, event: &str) -> bool {
     })
 }
 
-fn apply_session_lifecycle(
-    cwd: &Path,
+fn apply_session_lifecycle<'a>(
+    workspace_root: &dyn Fn() -> &'a Path,
     session_id: &str,
     raw_json: &str,
     calls: &mut [ExtractedHookCall],
     workspace: &LoadedWorkspaceLaws,
 ) -> Result<(), String> {
     let mut ordered = false;
+    let mut legacy = false;
     let mut inject_history = false;
     let mut need_git_diff = false;
     for l in &workspace.law_set.laws {
         let refs = l.program.edb_relations();
         need_git_diff |= refs.contains(REL_GIT_CHANGED_FILE) || refs.contains(REL_GIT_CHANGED_LINE);
+        legacy |= refs.contains(REL_SESSION_EDITED) || refs.contains(REL_SESSION_TEST_RUN);
         if refs.contains(REL_SESSION_EVENT)
             || refs.contains(REL_SESSION_EVENT_PATH)
             || refs.contains(REL_SESSION_EVENT_COMMAND)
@@ -793,10 +768,12 @@ fn apply_session_lifecycle(
     let mut observations = Vec::new();
     if ordered
         || calls.iter().any(|call| {
-            matches!(
-                call.event_name.as_str(),
-                "PostToolUse" | "PostToolUseFailure" | "SessionStart"
-            )
+            call.event_name == "SessionStart"
+                || (legacy
+                    && matches!(
+                        call.event_name.as_str(),
+                        "PostToolUse" | "PostToolUseFailure"
+                    ))
         })
     {
         let payload: serde_json::Value =
@@ -831,9 +808,15 @@ fn apply_session_lifecycle(
         }
     }
     let session_entry = if observations.is_empty() {
-        load_session_store_checked(cwd)?.sessions.remove(session_id)
+        if legacy || inject_history {
+            load_session_store_checked(workspace_root())?
+                .sessions
+                .remove(session_id)
+        } else {
+            None
+        }
     } else {
-        Some(observe_session(cwd, session_id, |entry| {
+        Some(observe_session(workspace_root(), session_id, |entry| {
             for event in observations {
                 if event.event == "SessionStart" {
                     *entry = SessionEntry::default();
@@ -883,7 +866,7 @@ fn apply_session_lifecycle(
             }
         }
         if need_git_diff && call.event_name == "Stop" {
-            extract_git_diff_facts_with_options(cwd, None, &[], &mut call.db)
+            extract_git_diff_facts_with_options(workspace_root(), None, &[], &mut call.db)
                 .map_err(|err| err.to_string())?;
         }
     }
@@ -945,7 +928,6 @@ fn extract_payload_working_dir(raw_json: &str) -> Option<PathBuf> {
 }
 
 /// Resolves the target workspace root for a hook payload using its `workingDirectory`/`cwd`.
-/// Skips `$HOME/.lawgiver` as a repo marker so user laws are never double-loaded as repo laws.
 fn resolve_payload_workspace_root(raw_json: &str, fallback_cwd: &Path) -> PathBuf {
     let Some(candidate) = extract_payload_working_dir(raw_json) else {
         return fallback_cwd.to_path_buf();
@@ -966,59 +948,25 @@ fn resolve_payload_workspace_root(raw_json: &str, fallback_cwd: &Path) -> PathBu
         return fallback_cwd.to_path_buf();
     };
 
-    let user_dir = default_user_dir();
-    let canonical_user_home = user_dir.parent().and_then(|home| home.canonicalize().ok());
     for ancestor in existing_dir.ancestors() {
-        let dot_dir = ancestor.join(".lawgiver");
-        let is_user_home = dot_dir == user_dir
-            || canonical_user_home
-                .as_ref()
-                .is_some_and(|home| ancestor.canonicalize().is_ok_and(|dir| dir == *home));
-        if (!is_user_home && dot_dir.is_dir()) || ancestor.join("lawgiver.toml").is_file() {
-            return ancestor.to_path_buf();
-        }
         if crate::session::has_worktree_marker(ancestor) {
             return ancestor.to_path_buf();
-        }
-        if is_user_home {
-            break;
         }
     }
     existing_dir
 }
 
-fn build_hook_load_options(
-    opts: &HookOpts,
-    effective_cwd: &Path,
-    config_base_cwd: &Path,
-) -> LoadOptions {
+fn build_hook_load_options(opts: &HookOpts, cwd: &Path) -> LoadOptions {
     LoadOptions {
-        repo_root: effective_cwd.to_path_buf(),
-        config_path: opts.config.as_deref().map(|p| {
-            let pb = PathBuf::from(p);
-            if pb.is_absolute() {
-                pb
-            } else {
-                config_base_cwd.join(pb)
-            }
-        }),
-        user_dir: None,
-        include_user_laws: !opts.no_user_laws,
+        repo_root: cwd.to_path_buf(),
+        config_path: None,
+        hook_laws_dir: Some(cwd.join(&opts.policy_dir)),
         filter_laws: opts.laws.clone(),
     }
 }
 
-fn load_hook_laws(
-    opts: &HookOpts,
-    effective_cwd: &Path,
-    config_base_cwd: &Path,
-) -> Result<LoadedWorkspaceLaws, String> {
-    let load_opts = build_hook_load_options(opts, effective_cwd, config_base_cwd);
-    load_workspace_laws(&load_opts).map_err(|e| e.to_string())
-}
-
 struct HookEvalRequest<'a> {
-    cwd: &'a Path,
+    workspace_root: &'a dyn Fn() -> &'a Path,
     session_id: &'a str,
     is_batch: bool,
     calls: &'a [ExtractedHookCall],
@@ -1197,20 +1145,26 @@ fn evaluate_and_write<W: Write>(
         .iter()
         .filter(|f| f.severity == Severity::Shadow)
         .collect();
-    if let Err(err) = append_shadow_findings(req.cwd, req.session_id, event_name, &shadow_findings)
-    {
-        return write_hook_runtime_error(
-            HookErrorTarget {
-                format: req.format,
-                is_batch,
-                calls,
-            },
-            "shadow_log_error",
-            err,
-            req.started,
-            perf.finish(),
-            stdout,
-        );
+    if !shadow_findings.is_empty() {
+        if let Err(err) = append_shadow_findings(
+            (req.workspace_root)(),
+            req.session_id,
+            event_name,
+            &shadow_findings,
+        ) {
+            return write_hook_runtime_error(
+                HookErrorTarget {
+                    format: req.format,
+                    is_batch,
+                    calls,
+                },
+                "shadow_log_error",
+                err,
+                req.started,
+                perf.finish(),
+                stdout,
+            );
+        }
     }
 
     let deny_findings: Vec<&Finding> = findings
@@ -1241,7 +1195,7 @@ fn evaluate_and_write<W: Write>(
         .collect();
     let approved_by = if !actionable.is_empty() {
         consume_matching_approval(
-            req.cwd,
+            (req.workspace_root)(),
             &actionable,
             &locked_law_ids,
             &observed_cmds,
@@ -1271,23 +1225,24 @@ fn evaluate_and_write<W: Write>(
                 if !seen_law_ids.insert(f.law_id.as_str()) {
                     continue;
                 }
-                let deny_count = match record_denial(req.cwd, req.session_id, &f.law_id) {
-                    Ok(count) => count,
-                    Err(err) => {
-                        return write_hook_runtime_error(
-                            HookErrorTarget {
-                                format: req.format,
-                                is_batch,
-                                calls,
-                            },
-                            "session_state_error",
-                            err,
-                            req.started,
-                            perf.finish(),
-                            stdout,
-                        );
-                    }
-                };
+                let deny_count =
+                    match record_denial((req.workspace_root)(), req.session_id, &f.law_id) {
+                        Ok(count) => count,
+                        Err(err) => {
+                            return write_hook_runtime_error(
+                                HookErrorTarget {
+                                    format: req.format,
+                                    is_batch,
+                                    calls,
+                                },
+                                "session_state_error",
+                                err,
+                                req.started,
+                                perf.finish(),
+                                stdout,
+                            );
+                        }
+                    };
                 if deny_count >= REPEAT_DENY_ESCALATION_THRESHOLD {
                     escalated_notes.push(format!(
                         "Repeated denial ({deny_count}x for `{}` in this session): stop retrying this action, ask the user for guidance, or request a scoped approval via `lawgiver approve`.",
@@ -1349,7 +1304,7 @@ fn evaluate_and_write<W: Write>(
             .unwrap_or_else(|| "unknown".into());
         let audit_entry = HookAuditEntry {
             session_id: req.session_id,
-            repo_root: req.cwd,
+            repo_root: (req.workspace_root)(),
             event: event_name,
             tool: &tool_name,
             decision,

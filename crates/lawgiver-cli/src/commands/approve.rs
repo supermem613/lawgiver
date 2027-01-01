@@ -188,9 +188,9 @@ fn save_approvals_to_path(path: &Path, records: &[ApprovalRecord]) -> Result<(),
 }
 
 /// Attempts to consume a single active approval matching all `blocking_findings` and the
-/// observed hook commands/paths. When any finding belongs to a `@locked true` user law,
+/// observed hook commands/paths. When any finding belongs to a `@locked true` hook law,
 /// only user-global approvals (`~/.lawgiver/approvals.json`) are consulted so a repository
-/// cannot weaken locked user policy with a local `.lawgiver/approvals.json`.
+/// cannot bypass that law with a local `.lawgiver/approvals.json`.
 /// Returns `Some(approval_id)` only after the updated store is persisted cleanly.
 pub fn consume_matching_approval(
     repo_root: &Path,

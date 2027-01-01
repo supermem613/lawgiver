@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use lawgiver_core::extractor::{ExtractInput, Extractor, FactSink};
 use lawgiver_core::facts::{RawValue, REL_TEXT_CODE_SPAN, REL_TEXT_FENCE};
-use lawgiver_core::finding::{LawLayer, Severity};
+use lawgiver_core::finding::Severity;
 use lawgiver_core::schema::ArtifactVersions;
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
 use lawgiver_extract::hook::extract_hook_calls_with_base;
@@ -39,7 +39,6 @@ struct DoctorOutput {
     healthy: bool,
     repo_root: String,
     cache_dir: String,
-    user_laws_dir: String,
     checks: Vec<CheckItem>,
 }
 
@@ -55,7 +54,7 @@ pub fn run<W: Write>(
     let mut checks = Vec::new();
     let mut healthy = true;
 
-    // 1. Verify workspace + user law loading.
+    // 1. Verify repository law loading.
     let load_opts = LoadOptions {
         repo_root: cwd.to_path_buf(),
         config_path: opts.config.as_deref().map(|p| {
@@ -66,21 +65,14 @@ pub fn run<W: Write>(
                 cwd.join(pb)
             }
         }),
-        user_dir: None,
-        include_user_laws: !opts.no_user_laws,
+        hook_laws_dir: None,
         filter_laws: Vec::new(),
     };
 
-    let (cache_dir, user_dir, extractors_count, active_laws_count, loaded_ws) =
+    let (cache_dir, extractors_count, active_laws_count, loaded_ws) =
         match load_workspace_laws_for_scan(&load_opts, opts.allow_repo_extractors) {
             Ok(w) => {
-                let ext_count = match build_registry(
-                    cwd,
-                    &w.user_dir,
-                    &w.config,
-                    &w.untrusted_repo_extractors,
-                    opts.allow_repo_extractors,
-                ) {
+                let ext_count = match build_registry(cwd, &w.config, opts.allow_repo_extractors) {
                     Ok((reg, skipped)) => {
                         let list = reg.list();
                         let detail = if skipped.is_empty() {
@@ -115,29 +107,14 @@ pub fn run<W: Write>(
                     w.config.cache_dir.as_deref(),
                     cwd,
                 );
-                let user_count = w
-                    .law_set
-                    .laws
-                    .iter()
-                    .filter(|l| l.layer == LawLayer::User)
-                    .count();
-                let repo_count = w
-                    .law_set
-                    .laws
-                    .iter()
-                    .filter(|l| l.layer == LawLayer::Repo)
-                    .count();
                 let active_count = w.law_set.laws.len();
                 checks.push(CheckItem {
                     name: "workspace_laws".into(),
                     ok: true,
-                    detail: format!(
-                        "{active_count} active laws ({user_count} user, {repo_count} repo)"
-                    ),
+                    detail: format!("{active_count} active repository laws"),
                 });
                 checks.push(check_laws_read_facts(&w));
-                let udir = w.user_dir.clone();
-                (cdir, udir, ext_count, active_count, Some(w))
+                (cdir, ext_count, active_count, Some(w))
             }
             Err(err) => {
                 healthy = false;
@@ -147,8 +124,7 @@ pub fn run<W: Write>(
                     detail: err.to_string(),
                 });
                 let cdir = resolve_cache_dir(opts.cache_dir.as_deref(), None, cwd);
-                let udir = lawgiver_laws::config::default_user_dir();
-                (cdir, udir, 0, 0, None)
+                (cdir, 0, 0, None)
             }
         };
 
@@ -220,7 +196,6 @@ pub fn run<W: Write>(
             healthy,
             repo_root: cwd.to_string_lossy().to_string(),
             cache_dir: cache_dir.to_string_lossy().to_string(),
-            user_laws_dir: user_dir.join("laws").to_string_lossy().to_string(),
             checks,
         },
         started,

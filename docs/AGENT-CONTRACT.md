@@ -25,15 +25,15 @@ Global switches accepted before or with commands:
 
 ## Scenario 2: Enforce laws in local runs or CI
 
-Run `lawgiver enforce` to scan files against laws in `~/.lawgiver/laws/` and `<repo>/.lawgiver/laws/` and read findings from `stdout`:
+Run `lawgiver enforce` to scan files against repository laws in `<repo>/.lawgiver/laws/` and read findings from `stdout`:
 
 ```powershell
 lawgiver enforce
 lawgiver -C C:\repos\my-app enforce -l security/no-unsafe-code
-lawgiver enforce -U -q                         # CI: skip ~/.lawgiver/laws, omit info findings
-lawgiver enforce -U -b .lawgiver/baseline.json # CI: suppress pre-existing findings by (law, file, symbol, count)
-lawgiver enforce -U -f sarif                   # CI: emit OASIS SARIF 2.1.0
-lawgiver enforce -U -f github                  # CI: emit GitHub Actions ::error/::warning annotations
+lawgiver enforce -q                         # CI: omit info findings
+lawgiver enforce -b .lawgiver/baseline.json # CI: suppress pre-existing findings by (law, file, symbol, count)
+lawgiver enforce -f sarif                   # CI: emit OASIS SARIF 2.1.0
+lawgiver enforce -f github                  # CI: emit GitHub Actions ::error/::warning annotations
 lawgiver enforce -X                            # Opt into repository-defined external extractors
 ```
 
@@ -57,15 +57,23 @@ Branch on exit code without parsing prose:
 - `1`: One or more `error`-severity findings (`data.findings` lists file, line, column, `law_id`, message, and `fix`).
 - `2`: Invalid flags, config or `.dl` parse error, or I/O failure.
 
+For an isolated single-file check, use:
+
+```powershell
+lawgiver enforce -p .\rule.dl .\target.md
+```
+
+Repeat `-p` for each exact `.dl` path. This mode reads only those law files and the target file. It uses built-in extraction and does not read config, repository or home policy, Git, or any other input file. It does not read or write a disk cache or write a shadow log. `-N` is not needed. `ancestor_has` and options that change the inputs or write to disk are not available in this mode. The exit codes stay the same.
+
 ## Scenario 3: Gate agent CLI tool calls with `hook`
 
-Place hook `.dl` laws (such as `examples/hooks.dl`) in `~/.lawgiver/laws/` or `<repo>/.lawgiver/laws/`, then connect `lawgiver hook` to your agent CLI:
+Place hook `.dl` laws (such as `examples/hooks.dl`) in one explicit plain directory. That directory directly contains `.dl` files and may contain `lawgiver.toml`; it is not discovered from the repository or home directory. Connect `lawgiver hook -p <laws-dir>` to your agent CLI:
 
-1. **Copilot CLI one-shot (`lawgiver hook`)**: Wire `lawgiver hook` into `~/.copilot/hooks/lawgiver.json` or `.github/hooks/lawgiver.json` under `preToolUse`. It reads hook JSON from `stdin` (supporting `tool_input`, `toolInput`, `toolArgs` as an object or JSON string, batched `toolCalls` arrays, and `PermissionRequest` payloads) or from `-i <file>`.
-2. **Copilot CLI persistent NDJSON stream (`lawgiver hook -S`)**: Run `lawgiver hook -S` from a long-lived host adapter such as `integrations/copilot-extension/extension.mjs` (using `copilot-lawgiver-bridge.mjs`). It loads `.dl` laws once, reuses one `ancestor_has` and regex cache across lines, evaluates one JSON event per stdin line, writes one JSON decision line to stdout, and exits `0` on stdin EOF. The bundled Copilot extension auto-closes the child after 30 seconds of inactivity so edited laws and new workspace markers reload on the next burst.
-3. **Claude Code and OpenAI Codex CLI (`lawgiver hook -f claude` / `-f codex`)**: Wire `lawgiver hook -f claude` into `~/.claude/settings.json` or `lawgiver hook -f codex` into `~/.codex/hooks.json` or `config.toml`. Both formats emit `hookSpecificOutput` JSON with exit `0` on denials (`PreToolUse` and `PermissionRequest`) and `{}` on allow so normal operator confirmation prompts are never bypassed.
+1. **Copilot CLI one-shot (`lawgiver hook -p <laws-dir>`)**: Wire the command with explicit `-p` into `~/.copilot/hooks/lawgiver.json` or `.github/hooks/lawgiver.json` under `preToolUse`. Global Copilot JSON defaults to `~/.copilot/hooks/lawgiver-laws`; repository Copilot JSON defaults to `.github/hooks/lawgiver-laws`.
+2. **Copilot CLI persistent NDJSON stream (`lawgiver hook -S -p <laws-dir>`)**: Run the persistent command from a host adapter such as `integrations/copilot-extension/extension.mjs`. The Copilot SDK resolves `laws/` beside its installed extension.
+3. **Claude Code and OpenAI Codex CLI (`lawgiver hook -p <laws-dir> -f claude` / `-f codex`)**: Claude defaults to `.claude/hooks/lawgiver/laws`; Codex defaults to `.codex/hooks/lawgiver/laws`. Existing host hook-install flags remain.
 
-In default `-f copilot` host mode, `lawgiver hook` exits `0` and writes the exact decision JSON Copilot CLI expects:
+In default `-f copilot` host mode, `lawgiver hook -p <laws-dir>` exits `0` and writes the exact decision JSON Copilot CLI expects:
 
 - Single `PreToolUse` allow: `{"permissionDecision":"allow"}` (or with `additionalContext` for `@decision warn`).
 - Single `PreToolUse` ask: `{"permissionDecision":"ask","permissionDecisionReason":"...","additionalContext":"..."}` when a law sets `@decision ask`.
@@ -73,15 +81,17 @@ In default `-f copilot` host mode, `lawgiver hook` exits `0` and writes the exac
 - Batched `toolCalls`: a JSON map of denied call IDs to reason strings (`{}` when every call passes).
 - `PermissionRequest`: `{"kind":"no-result"}` on allow, or `{"kind":"reject","feedback":"..."}` on block.
 - `Stop` (or `agentStop`): `{}` on allow, or `{"decision":"block","reason":"..."}` on block (same contract across Copilot, Claude Code, and Codex CLI).
-- Hooks store `session-state.json` and `shadow.jsonl` under `~/.lawgiver/state/<worktree-hash>/`. The hash identifies the canonical workspace root, so directory junctions and symbolic links share state. State must stay outside checkouts. A non-checkout user home can use its own global state directory, but cannot redirect state into a checkout. Workspace discovery stops at the user home unless that home has a checkout or project config marker. For `.sd` workspaces, the checkout marker is `.sd/meta.json`, not the global `~/.sd` directory. Checked-in laws and configuration stay in place. Hooks do not read, change, or delete legacy checkout logs.
+- Hooks do not read or write the scan cache. A normal tool event does not open the session store unless the selected laws need session facts or a denial needs repeat tracking. `SessionStart` resets the session. Approvals are checked only on a deny or ask. Shadow and audit logs are written only for their configured events and findings.
+- Hooks store `session-state.json` and `shadow.jsonl` under `~/.lawgiver/state/<worktree-hash>/`. The hash identifies the canonical workspace root, so directory junctions and symbolic links share state. When the stream needs a workspace for state, Git facts, or approvals, it resolves the payload directory against `.git` or `.sd/meta.json`. It does not do this lookup for each event. State must stay outside checkouts. A non-checkout user home can use its own state directory, but cannot redirect state into a checkout. Hooks do not read, change, or delete legacy checkout logs.
+- Laws can check a marker with `ancestor_has`. This checks existence, not file contents. The stream keeps results in memory for the life of the child process. Hook extraction can also inspect file-backed tool arguments. These are not scan cache reads.
 - Lifecycle tracking: `SessionStart` resets only the current session. `PostToolUse` records edited file paths (`session_edited`) and shell command outcomes (`session_test_run`). `PostToolUseFailure` records failed runs. `@severity shadow` laws log matches and never block.
 
 ```powershell
-'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook
+'{"toolName":"powershell","toolArgs":{"command":"git push --force origin main"}}' | lawgiver hook -p "C:\absolute\path\laws"
 # {"permissionDecision":"deny","permissionDecisionReason":"[hooks/no-force-push] Force push commands are blocked by hook policy. Fix: Push without --force or -f, or confirm with the operator first.","additionalContext":"Push without --force or -f, or confirm with the operator first."}
 ```
 
-Pass `-f json` in tests or wrapper scripts to receive `ok`, `data.decision` (`allow`, `ask`, `warn`, or `block`), and `data.findings` with exit code `2` on block. Laws marked `@locked true` in `~/.lawgiver/laws/` cannot be weakened or disabled by a repository. See the dedicated host guides in [docs/agents/copilot-cli.md](agents/copilot-cli.md), [docs/agents/claude-code.md](agents/claude-code.md), and [docs/agents/codex-cli.md](agents/codex-cli.md).
+Pass `-f json` in tests or wrapper scripts to receive `ok`, `data.decision` (`allow`, `ask`, `warn`, or `block`), and `data.findings` with exit code `2` on block. Repository policy cannot change any hook law. A hook law marked `@locked true` uses only global approvals. See the dedicated host guides in [docs/agents/copilot-cli.md](agents/copilot-cli.md), [docs/agents/claude-code.md](agents/claude-code.md), and [docs/agents/codex-cli.md](agents/codex-cli.md).
 
 ## Scenario 4: Roll out safely, approve exceptions, and guard CI
 
@@ -139,7 +149,7 @@ Baseline v2 is the only supported baseline format:
 
 ```powershell
 lawgiver baseline -o .lawgiver/baseline.json
-lawgiver enforce -U -b .lawgiver/baseline.json
+lawgiver enforce -b .lawgiver/baseline.json
 ```
 
 Baseline keys use exact severity. A severity change requires a reviewed baseline decision. `@severity shadow` records observations and emits reports but never promotes automatically.

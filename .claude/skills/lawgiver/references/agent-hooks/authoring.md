@@ -18,7 +18,7 @@ Matching `shell_cmd` + `shell_arg` defeats quoting (`"g""i""t"`), path prefixes 
 - **Avoid tool-name coupling:** Match `shell_cmd` or `hook_tool_kind` (`"shell"`, `"file_write"`, `"file_read"`) rather than checking `hook_tool(T), T = "Bash"`, so one law works identically across Copilot CLI, Claude Code, and Codex CLI.
 - **Marker-gated rules:** Use `hook_target_dir(Dir), ancestor_has(Dir, ".vcs-marker")` so VCS or framework rules fire only inside repositories containing that marker directory.
 - **Decisions and retry guidance:** Set `@decision deny`, `@decision ask`, or `@decision warn`, and add `@context "..."` telling the agent the exact safe command or next step so it self-corrects on the next turn.
-- **Personal guardrails:** Mark user-owned global laws with `@locked true` so project configs can tighten severity or decision but can never weaken or disable them.
+- **Explicit locked laws:** Mark a law in the selected hook directory with `@locked true` if it must not be weakened or disabled by a repository. Locked laws use global approvals; a repository cannot override the explicit directory.
 
 ## Stateful Session and `Stop` Gates
 

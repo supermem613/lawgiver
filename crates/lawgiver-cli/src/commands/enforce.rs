@@ -3,7 +3,9 @@ use std::path::Path;
 use std::time::Instant;
 
 pub(crate) use lawgiver::engine::build_law_demands;
-use lawgiver::engine::{resolve_path, scan, ScanError, ScanOptions, ScanReport};
+use lawgiver::engine::{
+    resolve_path, scan, scan_explicit_file, ScanError, ScanOptions, ScanReport,
+};
 use lawgiver_core::finding::{Finding, Severity};
 use lawgiver_laws::dedup::{deduplicate_findings, DedupReport};
 use serde::Serialize;
@@ -205,26 +207,35 @@ pub fn run<W: Write>(
     stdout: &mut W,
 ) -> RunOutcome {
     let mut perf = PerfCollector::new(global.perf, started);
-    let options = ScanOptions {
-        paths: std::mem::take(&mut opts.paths),
-        laws: std::mem::take(&mut opts.laws),
-        config: opts.config.take(),
-        cache_dir: opts.cache_dir.take(),
-        base_ref: opts.base_ref.take(),
-        changed_files: std::mem::take(&mut opts.changed_files),
-        use_cache: !opts.no_cache,
-        include_user_laws: !opts.no_user_laws,
-        allow_repo_extractors: opts.allow_repo_extractors,
-        excludes: std::mem::take(&mut opts.excludes),
+    let explicit = !opts.policy_files.is_empty();
+    let report = if explicit {
+        scan_explicit_file(cwd, &opts.paths[0], &opts.policy_files, &mut perf)
+    } else {
+        let options = ScanOptions {
+            paths: std::mem::take(&mut opts.paths),
+            laws: std::mem::take(&mut opts.laws),
+            config: opts.config.take(),
+            cache_dir: opts.cache_dir.take(),
+            base_ref: opts.base_ref.take(),
+            changed_files: std::mem::take(&mut opts.changed_files),
+            use_cache: !opts.no_cache,
+            allow_repo_extractors: opts.allow_repo_extractors,
+            excludes: std::mem::take(&mut opts.excludes),
+        };
+        scan(cwd, &options, &mut perf)
     };
-    match scan(cwd, &options, &mut perf) {
+    match report {
         Ok(report) => finish_enforce(&opts, cwd, started, perf, report, stdout),
         Err(err) => {
             let (code, message, hint) = match err {
                 ScanError::Load(msg) => (
                     "law_load_error",
                     msg,
-                    "Check lawgiver.toml and .dl law syntax, or run `lawgiver doctor`.",
+                    if explicit {
+                        "Check the selected .dl files."
+                    } else {
+                        "Check lawgiver.toml and .dl law syntax, or run `lawgiver doctor`."
+                    },
                 ),
                 ScanError::Registry(msg) => (
                     "extractor_error",
@@ -234,7 +245,11 @@ pub fn run<W: Write>(
                 ScanError::Extract(msg) => (
                     "extract_error",
                     msg,
-                    "Inspect exclude globs or external extractor stderr.",
+                    if explicit {
+                        "Provide one readable UTF-8 file supported by a built-in extractor."
+                    } else {
+                        "Inspect exclude globs or external extractor stderr."
+                    },
                 ),
             };
             write_err(

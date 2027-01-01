@@ -35,7 +35,7 @@ Bumping `version` invalidates cached facts for that extractor without running `l
 
 Declare custom relation names in `emits`, for example `emits = ["file", "call", "decorator"]`. The loader checks built-in argument counts against the catalog. For a custom relation, `emits` declares only the name, so the loader checks that each use in a law has the same argument count. Reading a declaration does not run the command.
 
-Repository-defined `[extractors.*]` commands are skipped by default for safety when inspecting untrusted repositories. Pass `-X` to `lawgiver enforce` or `lawgiver doctor` to trust repository extractors, or declare the matching extractor in `~/.lawgiver/lawgiver.toml`.
+Repository-defined `[extractors.*]` commands are skipped by default for safety when inspecting untrusted repositories. Pass `-X` to `lawgiver enforce` or `lawgiver doctor` to trust repository extractors.
 
 Canonical Datalog laws (`core/no-import-cycles`, `core/no-lint-suppression`, and custom `.dl` laws querying `call`, `def`, `import`, `suppression`, or `ignored_test`) apply to the new language without changes. External extractors also work inside `lawgiver test`, and laws tagged with `@lang <language>` infer a default virtual filename from the extractor's first declared extension when a test case omits `file`.
 

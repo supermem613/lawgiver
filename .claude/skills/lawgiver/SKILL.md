@@ -8,6 +8,10 @@ compatibility: Requires Lawgiver CLI on PATH.
 
 Lawgiver compiles `.dl` laws over code, text, data, git-diff, shell-AST, and agent-hook facts. Native extractors and Datalog guards remain the authority.
 
+Normal builds, tests, and enforcement use repository laws only. Agent hooks require an explicit plain laws directory: `lawgiver hook -p <laws-dir>`. The directory directly contains `.dl` laws and an optional `lawgiver.toml`; do not infer implicit repository or home policy. Put `.dl` files in the selected directory before using the hook.
+
+To check one file in isolation, run `lawgiver enforce -p .\rule.dl .\target.md`. Repeat `-p` to select more exact law files. This reads only the named law files and target. It does not load configuration or read or write a disk cache.
+
 ## Lint vs. Law
 
 Lint checks how code uses a language or framework. Law checks whether the repository keeps a contract about how it is built, changed, or operated.
@@ -56,7 +60,7 @@ Core rollout contract:
 2. Load only the matching reference.
 3. Author `.dl` laws and sibling `.test.toml` cases together.
 4. Add exact positive lines and at least 15 diverse hard-negative corpus cases for heuristic rules.
-5. Run `lawgiver test <path-or-dir>`, audit reproArgs and mutation mismatches, then run `lawgiver enforce -U -z`.
+5. Run `lawgiver test <path-or-dir>`, audit reproArgs and mutation mismatches, then run `lawgiver enforce -z`.
 6. Capture shadow findings, review them, and decide promotion manually.
 7. For checked-in debt, write baseline v2, run exact-severity enforcement, and gate CI with `lawgiver diff -r origin/main`.
 

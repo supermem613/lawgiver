@@ -23,4 +23,4 @@ Query `lawgiver schema -r` for exact arities. The primary guidance-linting relat
 
 ## Guidance-vs-Hook Contradiction Check (`W110`)
 
-Run `lawgiver doctor` after editing guidance files or hook laws. `doctor` scans `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, and `.github/copilot-instructions.md` for backticked commands that an active hook law would `deny` and emits warning `W110` with file, line, command, and blocking law ID. Resolve every `W110` by updating the stale instruction or scoping the hook law's carve-out.
+Run `lawgiver doctor` after editing repository guidance files or rules. It checks backticked commands in `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, and `.github/copilot-instructions.md` against hook laws in repository policy and emits warning `W110` for contradictions. Test host hook laws separately with their explicit `-p` directory.

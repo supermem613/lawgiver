@@ -30,7 +30,7 @@ Supported directives:
 - `@context "<text>"`: Optional extra guidance emitted as `additionalContext` when a `PreToolUse` hook denies or warns on a call. When omitted, `additionalContext` falls back to `@fix`. Does not affect the law's semantic AST hash.
 - `@lang <tag>`: Set one language tag for the reported file. Omit it or use `@lang any` for no language restriction. The full CLI supports `rust`, `ts`, `c`, `cpp`, `csharp`, `scala`, `text`, `json`, `yaml`, `toml`, and `hook`. Shared `.h` headers match both `c` and `cpp`.
 - `@file "<glob>" [nocase]`: Select the reported file by name or repository-relative path. Repeat the directive to allow any of the patterns.
-- `@locked true|false`: Prevents repository laws or `lawgiver.toml` overrides from disabling, weakening, or replacing a personal-layer law.
+- `@locked true|false`: Limits a hook law to global approvals. Repository policy cannot change any hook law, locked or unlocked.
 
 ### Select files without a regular expression
 
@@ -79,13 +79,13 @@ Lawgiver can use a path check in a rule body before it reads file contents. Repl
 3. Run these commands from the root of A. Repeat from the root of B with `b` instead of `a` in the cache and report names. Start with empty cache directories. Keep caches and reports outside both copies. Use a new report name for each run.
 
    ```powershell
-   lawgiver test -U .lawgiver
-   lawgiver enforce -U -N -z > ..\a-uncached.json
-   lawgiver enforce -U -z -d ..\cache-a > ..\a-first.json
-   lawgiver enforce -U -z -d ..\cache-a > ..\a-repeat.json
+   lawgiver test .lawgiver
+   lawgiver enforce -N -z > ..\a-uncached.json
+   lawgiver enforce -z -d ..\cache-a > ..\a-first.json
+   lawgiver enforce -z -d ..\cache-a > ..\a-repeat.json
    ```
 
-   `-U` excludes personal laws. `-z` adds timings and counts to the JSON output. `-N` bypasses Lawgiver's cache for one run. `-d` selects a cache directory. An `enforce` exit code of 1 means the report contains error findings. If `enforce` exits with code 2, exclude the run from the comparison even if it produced findings.
+   `-z` adds timings and counts to the JSON output. `-N` bypasses Lawgiver's cache for one run. `-d` selects a cache directory. An `enforce` exit code of 1 means the report contains error findings. If `enforce` exits with code 2, exclude the run from the comparison even if it produced findings.
 
 4. Check `perf.phases` on each repeat. A `findings_cache` entry whose `detail` starts with `hit` means Lawgiver reused the results and skipped `evaluate_laws`. Zero `cacheMisses` alone does not prove this. Lawgiver does not save findings if an input changed in the second the scan started or the previous second. After recent edits, rerun the last command without further edits and check the phase again.
 5. Make the same one-file edit in both copies and run the last command again with each copy's cache. Restore the file and run the command again before the next trial.
@@ -196,14 +196,13 @@ The engine collects findings from the `violation` predicate:
 
 ## Layering, Locks, and Deduplication
 
-No laws are active by default. Lawgiver loads `.dl` files in two layers from lowest to highest precedence:
+No laws are active by default. Normal builds, tests, scans, and `lawgiver enforce` use repository laws from `.lawgiver/laws/*.dl` and repository `lawgiver.toml` or `.lawgiver/lawgiver.toml`.
 
-1. **Personal laws** (`~/.lawgiver/laws/*.dl` and `~/.lawgiver/lawgiver.toml`). Pass `-U` in CI to skip personal laws.
-2. **Per-repository laws** (`.lawgiver/laws/*.dl` and `lawgiver.toml` or `.lawgiver/lawgiver.toml`).
+Hook evaluation is separate: `lawgiver hook -p <laws-dir>` loads `.dl` files directly from the selected directory and reads its optional `lawgiver.toml`. The directory is not discovered implicitly. It does not merge repository laws or home laws.
 
 Lawgiver deduplicates laws and findings at three levels:
 
-1. **Law ID (Level 1)**: Higher layers replace lower layers with the same `@law` ID, unless the lower law is `@locked true` (or `locked = true` in personal `lawgiver.toml`).
+1. **Law ID (Level 1)**: Within the selected repository or hook law directory, laws use directory-local precedence. A repository cannot replace or override the explicit hook directory.
 2. **Semantic AST hash (Level 2)**: Every law is alpha-renamed into canonical variable order (`_v0`, `_v1`, ...) and hashed with BLAKE3. Distinct law IDs with identical Datalog logic collapse so the engine evaluates the query once.
 3. **Finding site (Level 3)**: Duplicate findings at the same `(file, line, column, symbol)` site from the same law or with the same message collapse before output, keeping the highest severity.
 
@@ -229,7 +228,7 @@ Baseline v2 is the only supported format:
 
 ```powershell
 lawgiver baseline -o .lawgiver/baseline.json
-lawgiver enforce -U -b .lawgiver/baseline.json
+lawgiver enforce -b .lawgiver/baseline.json
 ```
 
 Keys include exact severity. A severity change is a distinct policy decision and must be reviewed before baselining. Shadow findings are reported separately and never auto-promote.

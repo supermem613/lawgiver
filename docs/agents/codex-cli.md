@@ -1,6 +1,6 @@
 # OpenAI Codex CLI Guide
 
-Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawgiver hook -f codex`. Codex CLI runs command hooks on `PreToolUse` and `PermissionRequest` with JSON on `stdin` and reads `hookSpecificOutput` JSON from `stdout`.
+Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawgiver hook -p <laws-dir> -f codex`. Codex CLI runs command hooks on `PreToolUse` and `PermissionRequest` with JSON on `stdin` and reads `hookSpecificOutput` JSON from `stdout`. The selected directory directly contains `.dl` laws and an optional `lawgiver.toml`.
 
 ## Setup
 
@@ -8,12 +8,12 @@ Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawg
    ```powershell
    cargo install --path crates/lawgiver-cli --locked --bin lawgiver --force
    ```
-2. Copy starter hook laws into your personal `~/.lawgiver/laws/` directory (or `<repo>/.lawgiver/laws/` for repository-local rules):
+2. Copy starter hook laws into `.codex/hooks/lawgiver/laws`, the Codex hook default:
    ```powershell
-   New-Item -ItemType Directory -Force $HOME\.lawgiver\laws | Out-Null
-   Copy-Item examples\hooks.dl $HOME\.lawgiver\laws\
+   New-Item -ItemType Directory -Force "$PWD\.codex\hooks\lawgiver\laws" | Out-Null
+   Copy-Item examples\hooks.dl "$PWD\.codex\hooks\lawgiver\laws\"
    ```
-3. Run `lawgiver hook-install -a codex` to generate `.codex/hooks.json` automatically (wiring `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, and `Stop`), or configure hooks manually in `hooks.json` or `config.toml`.
+3. Run `lawgiver hook-install -a codex` to create or update `.codex/hooks.json` (wiring `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, and `Stop`). Installer-generated commands include `-p`. Or configure hooks manually with absolute laws paths.
 
 ### Option A: `~/.codex/hooks.json` or `<repo>/.codex/hooks.json`
 
@@ -26,7 +26,7 @@ Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawg
         "hooks": [
           {
             "type": "command",
-            "command": "lawgiver hook -f codex",
+            "command": "lawgiver hook -p \"C:\\absolute\\path\\laws\" -f codex",
             "timeout": 10,
             "statusMessage": "Checking Lawgiver policy"
           }
@@ -39,7 +39,7 @@ Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawg
         "hooks": [
           {
             "type": "command",
-            "command": "lawgiver hook -f codex",
+            "command": "lawgiver hook -p \"C:\\absolute\\path\\laws\" -f codex",
             "timeout": 10
           }
         ]
@@ -57,8 +57,8 @@ matcher = "^(Bash|apply_patch)$"
 
 [[hooks.PreToolUse.hooks]]
 type = "command"
-command = "lawgiver hook -f codex"
-command_windows = "lawgiver hook -f codex"
+command = "lawgiver hook -p '/absolute/path/laws' -f codex"
+command_windows = "lawgiver hook -p 'C:\\absolute\\path\\laws' -f codex"
 timeout = 10
 statusMessage = "Checking Lawgiver policy"
 
@@ -67,14 +67,14 @@ matcher = "^Bash$"
 
 [[hooks.PermissionRequest.hooks]]
 type = "command"
-command = "lawgiver hook -f codex"
-command_windows = "lawgiver hook -f codex"
+command = "lawgiver hook -p '/absolute/path/laws' -f codex"
+command_windows = "lawgiver hook -p 'C:\\absolute\\path\\laws' -f codex"
 timeout = 10
 ```
 
 ## Supported Capabilities and Host Protocol
 
-`-f codex` emits the `hookSpecificOutput` JSON contract supported by Codex CLI and exits `0`:
+`lawgiver hook -p <laws-dir> -f codex` emits the `hookSpecificOutput` JSON contract supported by Codex CLI and exits `0`:
 
 - **`PreToolUse` allow**: `{}` (empty JSON object so Lawgiver never bypasses Codex approval prompts or emits unsupported top-level fields such as `continue` or `stopReason`).
 - **`PreToolUse` deny**:
@@ -107,7 +107,7 @@ timeout = 10
 
 ## Writing Portable Laws Across Codex, Claude, and Copilot
 
-Write hook laws against the neutral hook, shell lexer, and session relations so one `~/.lawgiver/laws/*.dl` set guards every agent CLI you use:
+Write hook laws against the neutral hook, shell lexer, and session relations so one explicitly selected `.dl` directory can serve every agent CLI you use:
 
 - `shell_cmd`, `shell_arg`, `shell_io`, `shell_opaque`: Bypass-resistant shell command analysis that defeats quote/backslash evasion, wrappers (`sudo`, `env`), nested `bash -c`/`pwsh -c`, pipe-to-shell, and opaque `eval`.
 - `hook_command(ToolName, Command)`: Raw shell command text (works for Codex `Bash`, Claude `Bash`, and Copilot `powershell` or `bash`).
@@ -115,7 +115,7 @@ Write hook laws against the neutral hook, shell lexer, and session relations so 
 - `hook_arg(ToolName, Key, Value)`: Flattened tool arguments for MCP tools and custom wrappers.
 - `hook_target_dir(ToolName, Dir)` + `ancestor_has(Dir, RelMarker)`: Workspace-aware rules that follow `cwd`, `cd`, and `-C <dir>` without hardcoded repo paths.
 - `@context "..."`: Emits `additionalContext` on `PreToolUse` denials so the model knows how to retry cleanly.
-- `@locked true`: Prevents any repository config from disabling a personal guardrail.
+- `@locked true`: Prevents a repository from disabling or weakening a law in the explicit hook directory. Locked laws use global approvals.
 
 ### Example: block `Co-authored-by` trailers in commit commands
 
@@ -138,8 +138,8 @@ violation("<hook>", 1, 1, Cmd) :-
 Test Codex CLI payloads directly from your terminal:
 
 ```powershell
-'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}' | lawgiver hook -f codex
-'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status"}}' | lawgiver hook -f codex
+'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}' | lawgiver hook -p "C:\absolute\path\laws" -f codex
+'{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status"}}' | lawgiver hook -p "C:\absolute\path\laws" -f codex
 lawgiver test examples/hooks.test.toml
 ```
 

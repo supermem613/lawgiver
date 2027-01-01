@@ -36,13 +36,13 @@ pub enum OutputFormat {
 pub struct EnforceOpts {
     pub paths: Vec<String>,
     pub laws: Vec<String>,
+    pub policy_files: Vec<String>,
     pub config: Option<String>,
     pub cache_dir: Option<String>,
     pub baseline: Option<String>,
     pub base_ref: Option<String>,
     pub changed_files: Vec<String>,
     pub no_cache: bool,
-    pub no_user_laws: bool,
     pub allow_repo_extractors: bool,
     pub excludes: Vec<String>,
     pub format: OutputFormat,
@@ -77,7 +77,6 @@ pub struct BaselineOpts {
     pub cache_dir: Option<String>,
     pub output: Option<String>,
     pub no_cache: bool,
-    pub no_user_laws: bool,
     pub allow_repo_extractors: bool,
     pub excludes: Vec<String>,
 }
@@ -135,8 +134,7 @@ pub enum HookFormat {
 pub struct HookOpts {
     pub input: Option<String>,
     pub laws: Vec<String>,
-    pub config: Option<String>,
-    pub no_user_laws: bool,
+    pub policy_dir: String,
     pub format: HookFormat,
     pub stream: bool,
 }
@@ -144,7 +142,6 @@ pub struct HookOpts {
 #[derive(Debug, Clone)]
 pub struct LawsOpts {
     pub config: Option<String>,
-    pub no_user_laws: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -165,7 +162,6 @@ pub struct CleanOpts {
 pub struct DoctorOpts {
     pub config: Option<String>,
     pub cache_dir: Option<String>,
-    pub no_user_laws: bool,
     pub allow_repo_extractors: bool,
 }
 
@@ -174,7 +170,6 @@ pub struct TestOpts {
     pub paths: Vec<String>,
     pub laws: Vec<String>,
     pub config: Option<String>,
-    pub no_user_laws: bool,
     pub allow_repo_extractors: bool,
     pub exact_case: Option<String>,
     pub mute_mutant: bool,
@@ -450,13 +445,13 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
     let mut opts = EnforceOpts {
         paths: Vec::new(),
         laws: Vec::new(),
+        policy_files: Vec::new(),
         config: None,
         cache_dir: None,
         baseline: None,
         base_ref: None,
         changed_files: Vec::new(),
         no_cache: false,
-        no_user_laws: false,
         allow_repo_extractors: false,
         excludes: Vec::new(),
         format: OutputFormat::Json,
@@ -486,6 +481,9 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
                 let v = take_value(args, &mut i, "-l", Some("enforce"))?;
                 push_csv(&mut opts.laws, &v);
             }
+            "-p" => opts
+                .policy_files
+                .push(take_value(args, &mut i, "-p", Some("enforce"))?),
             "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("enforce"))?),
             "-d" => opts.cache_dir = Some(take_value(args, &mut i, "-d", Some("enforce"))?),
             "-b" => opts.baseline = Some(take_value(args, &mut i, "-b", Some("enforce"))?),
@@ -495,7 +493,6 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
                 push_csv(&mut opts.changed_files, &v);
             }
             "-N" => opts.no_cache = true,
-            "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,
             "-q" => opts.quiet = true,
             "-S" => opts.shadow = true,
@@ -532,6 +529,37 @@ fn parse_enforce(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec
         i += 1;
     }
 
+    if !opts.policy_files.is_empty() {
+        let error = |message: String| MatrixError {
+            code: "invalid_args".into(),
+            command: Some("enforce".into()),
+            message,
+            hint: Some("Use `lawgiver enforce -p <law.dl> [-p <law.dl>] <file>`.".into()),
+            schema: Some("lawgiver schema enforce".into()),
+        };
+        if opts.paths.len() != 1 || opts.paths[0].is_empty() {
+            return Err(error(
+                "`enforce -p` requires exactly one target file.".into(),
+            ));
+        }
+        for (present, flag) in [
+            (!opts.laws.is_empty(), "-l"),
+            (opts.config.is_some(), "-c"),
+            (opts.cache_dir.is_some(), "-d"),
+            (opts.baseline.is_some(), "-b"),
+            (opts.base_ref.is_some(), "-r"),
+            (!opts.changed_files.is_empty(), "-G"),
+            (opts.allow_repo_extractors, "-X"),
+            (!opts.excludes.is_empty(), "-e"),
+            (opts.shadow, "-S"),
+        ] {
+            if present {
+                return Err(error(format!(
+                    "`enforce -p` cannot be combined with `{flag}`."
+                )));
+            }
+        }
+    }
     Ok(CommandSpec::Enforce(opts))
 }
 
@@ -539,8 +567,7 @@ fn parse_hook(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
     let mut opts = HookOpts {
         input: None,
         laws: Vec::new(),
-        config: None,
-        no_user_laws: false,
+        policy_dir: String::new(),
         format: HookFormat::Copilot,
         stream: false,
     };
@@ -557,8 +584,19 @@ fn parse_hook(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
                 let v = take_value(args, &mut i, "-l", Some("hook"))?;
                 push_csv(&mut opts.laws, &v);
             }
-            "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("hook"))?),
-            "-U" => opts.no_user_laws = true,
+            "-p" => {
+                let dir = take_value(args, &mut i, "-p", Some("hook"))?;
+                if !opts.policy_dir.is_empty() || dir.trim().is_empty() {
+                    return Err(MatrixError {
+                        code: "invalid_args".into(),
+                        command: Some("hook".into()),
+                        message: "Pass exactly one nonempty `-p <laws-dir>`.".into(),
+                        hint: None,
+                        schema: Some("lawgiver schema hook".into()),
+                    });
+                }
+                opts.policy_dir = dir;
+            }
             "-S" => opts.stream = true,
             "-f" => {
                 let v = take_value(args, &mut i, "-f", Some("hook"))?;
@@ -601,6 +639,16 @@ fn parse_hook(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
             command: Some("hook".into()),
             message: "Cannot combine `-S` (stdin stream mode) with `-i <file>`.".into(),
             hint: Some("Pipe NDJSON lines to stdin with `-S`, or omit `-S` to read one payload from `-i <file>`.".into()),
+            schema: Some("lawgiver schema hook".into()),
+        });
+    }
+
+    if opts.policy_dir.is_empty() {
+        return Err(MatrixError {
+            code: "invalid_args".into(),
+            command: Some("hook".into()),
+            message: "Hook requires `-p <laws-dir>`.".into(),
+            hint: Some("Pass a directory containing .dl laws and optional lawgiver.toml.".into()),
             schema: Some("lawgiver schema hook".into()),
         });
     }
@@ -669,10 +717,7 @@ fn parse_shadow(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec,
 }
 
 fn parse_laws_cmd(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, MatrixError> {
-    let mut opts = LawsOpts {
-        config: None,
-        no_user_laws: false,
-    };
+    let mut opts = LawsOpts { config: None };
 
     let mut i = 0usize;
     while i < args.len() {
@@ -682,7 +727,6 @@ fn parse_laws_cmd(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpe
             "-Z" => global.perf = PerfMode::Verbose,
             "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("laws"))?),
             "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("laws"))?),
-            "-U" => opts.no_user_laws = true,
             other => {
                 return Err(MatrixError {
                     code: "invalid_args".into(),
@@ -778,7 +822,6 @@ fn parse_doctor(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec,
     let mut opts = DoctorOpts {
         config: None,
         cache_dir: None,
-        no_user_laws: false,
         allow_repo_extractors: false,
     };
 
@@ -791,7 +834,6 @@ fn parse_doctor(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec,
             "-C" => global.cwd = Some(take_value(args, &mut i, "-C", Some("doctor"))?),
             "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("doctor"))?),
             "-d" => opts.cache_dir = Some(take_value(args, &mut i, "-d", Some("doctor"))?),
-            "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,
             other => {
                 return Err(MatrixError {
@@ -814,7 +856,6 @@ fn parse_test(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
         paths: Vec::new(),
         laws: Vec::new(),
         config: None,
-        no_user_laws: false,
         allow_repo_extractors: false,
         exact_case: None,
         mute_mutant: false,
@@ -843,7 +884,6 @@ fn parse_test(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
                 push_csv(&mut opts.laws, &v);
             }
             "-c" => opts.config = Some(take_value(args, &mut i, "-c", Some("test"))?),
-            "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,
             "-n" => {
                 if opts.exact_case.is_some() {
@@ -1031,7 +1071,6 @@ fn parse_baseline(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpe
         cache_dir: None,
         output: None,
         no_cache: false,
-        no_user_laws: false,
         allow_repo_extractors: false,
         excludes: Vec::new(),
     };
@@ -1062,7 +1101,6 @@ fn parse_baseline(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpe
             "-d" => opts.cache_dir = Some(take_value(args, &mut i, "-d", Some("baseline"))?),
             "-o" => opts.output = Some(take_value(args, &mut i, "-o", Some("baseline"))?),
             "-N" => opts.no_cache = true,
-            "-U" => opts.no_user_laws = true,
             "-X" => opts.allow_repo_extractors = true,
             "-e" => opts
                 .excludes

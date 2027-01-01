@@ -49,8 +49,8 @@ Apply these four patterns when replacing custom ESLint/Oxlint plugins, Fallow bo
 ## Step 5: Prove Parity Before Retiring Legacy Checks
 
 1. Harvest real failing examples and known carve-outs from the legacy script or test directly into `<stem>.test.toml`.
-2. Run `lawgiver enforce -U -l <new-law> -z` across the full repository and compare findings 1-to-1 against the legacy checker. Check `slowestLaws` in `-z` output to verify latency stays low on large repos.
+2. Run `lawgiver enforce -l <new-law> -z` across the full repository and compare findings 1-to-1 against the legacy checker. Check `slowestLaws` in `-z` output to verify latency stays low on large repos.
 3. Account for every discrepancy: fix missing carve-outs in the `.dl` rule or fix blind spots the legacy script missed.
-4. Wire package scripts with repeatable `-l <law-id>` flags (`lawgiver enforce -U -l <id1> -l <id2> -z`). Note that `lawgiver enforce` does not accept a `-L <file>` flag.
+4. Wire package scripts with repeatable `-l <law-id>` flags (`lawgiver enforce -l <id1> -l <id2> -z`). Note that `lawgiver enforce` does not accept a `-L <file>` flag.
 5. Run `lawgiver doctor` to catch `W110` contradictions between repo docs and newly added hooks.
 6. Delete the superseded plugin, script, and its legacy test file only after the Lawgiver law matches or exceeds its coverage in CI, and update `golden_paths.json` and repo docs (`AGENTS.md`).
