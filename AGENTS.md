@@ -21,10 +21,14 @@ On Windows, rebuild and install the release `lawgiver.exe` onto `PATH` via `carg
 ## Repository Map
 
 - `crates/lawgiver-core/` - Fact schema (`FactStore`), violation model, config, and error types.
+- `crates/lawgiver/` - Shared scan engine and Rust integration test API.
 - `crates/lawgiver-datalog/` - Stratified bottom-up Datalog parser, validator, and solver.
 - `crates/lawgiver-extract/` - Neutral fact extractors (native Rust `syn`, TS/JS/JSX `oxc_parser`, Tree-sitter for C/C++/C#/Scala, Markdown, JSON, YAML, TOML, shell AST, git diff, and agent hook payloads).
 - `crates/lawgiver-laws/` - Repository and explicit hook policy loaders, and `*.test.toml` runner with TP/FP/FN precision and recall scoring.
-- `crates/lawgiver-cli/` - CLI subcommands (Matrix v5 single-letter flags), `init`/`baseline`/`diff`/`approve`/`hook-install`/`doctor`/`update`, and persistent stdio hook server (`lawgiver hook -S -p <laws-dir>`).
+- `crates/lawgiver-cli/` - CLI commands and the shared hook evaluator. `lawgiver hook -S -p <laws-dir>` is the compatibility stream with policy reloads.
+- `crates/lawgiver-hook/` - Optional resident hook executable, distributed separately from the CLI. It retains explicit hook policy in memory and owns the local relay transport.
+- `crates/lawgiver-mcp/` - Optional stdio MCP server for inline Markdown checks.
+- `crates/lawgiver-policy-watch/` - Shared on-demand loader and change listener for both resident executables.
 - `.lawgiver/laws/` - Self-enforced repository laws (checked by `lawgiver enforce`).
 - `examples/` - Ready-to-use `.dl` packs and sibling `*.test.toml` suites.
 - `docs/` - Authoritative references (`LAW-AUTHORING.md`, `FACT-SCHEMA.md`, `AGENT-CONTRACT.md`, `ARCHITECTURE.md`, and `docs/agents/`).

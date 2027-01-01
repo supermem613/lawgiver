@@ -8,9 +8,11 @@ compatibility: Requires Lawgiver CLI on PATH.
 
 Lawgiver compiles `.dl` laws over code, text, data, git-diff, shell-AST, and agent-hook facts. Native extractors and Datalog guards remain the authority.
 
-Normal builds, tests, and enforcement use repository laws only. Agent hooks require an explicit plain laws directory: `lawgiver hook -p <laws-dir>`. The directory directly contains `.dl` laws and an optional `lawgiver.toml`; do not infer implicit repository or home policy. Put `.dl` files in the selected directory before using the hook.
+Normal builds, tests, and enforcement use repository laws only. For one-shot hooks use `lawgiver hook -p <laws-dir>`. For resident hooks install `lawgiver-hook` separately from the CLI. Both require an explicit directory that directly contains `.dl` laws and an optional `lawgiver.toml`. Neither adds repository or home laws. See the hook wiring reference before choosing a mode.
 
 To check one file in isolation, run `lawgiver enforce -p .\rule.dl .\target.md`. Repeat `-p` to select more exact law files. This reads only the named law files and target. It does not load configuration or read or write a disk cache.
+
+To check inline Markdown repeatedly, use `lawgiver-mcp -p <laws-dir>`. It watches the direct `.dl` files in the selected directory and reloads changed files on demand. The `check_prose` tool accepts the draft text, not a file path.
 
 ## Lint vs. Law
 

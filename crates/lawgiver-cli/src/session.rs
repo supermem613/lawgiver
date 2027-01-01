@@ -328,11 +328,20 @@ pub fn reset_session(repo_root: &Path, session_id: &str) -> Result<(), String> {
     })
 }
 
-pub fn record_denial(repo_root: &Path, session_id: &str, law_id: &str) -> Result<u32, String> {
+pub(crate) fn record_denials(
+    repo_root: &Path,
+    session_id: &str,
+    law_ids: &[&str],
+) -> Result<Vec<u32>, String> {
     update_session(repo_root, session_id, |entry| {
-        let count = entry.deny_counts.entry(law_id.to_owned()).or_default();
-        *count += 1;
-        *count
+        law_ids
+            .iter()
+            .map(|&law_id| {
+                let count = entry.deny_counts.entry(law_id.to_owned()).or_default();
+                *count += 1;
+                *count
+            })
+            .collect()
     })
 }
 

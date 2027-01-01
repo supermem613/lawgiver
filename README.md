@@ -1,8 +1,8 @@
 # Lawgiver
 
-Lawgiver evaluates Datalog (`.dl`) laws against source code, documentation, JSON registries, and Copilot CLI hook payloads. Run it as a standalone CLI or in a Rust integration test.
+Lawgiver evaluates Datalog (`.dl`) laws against source code, documentation, JSON registries, and hook payloads from Copilot CLI, Claude Code, and Codex CLI. Run it as a standalone CLI or in a Rust integration test.
 
-Lawgiver requires no database engine and no background daemon. It extracts facts in parallel across CPU cores, caches per-file facts as flat BLAKE3-addressed binary files in `~/.lawgiver/cache`, and evaluates laws with a stratified semi-naive Datalog engine.
+Repository checks require no database engine or background process. Lawgiver extracts facts in parallel, reuses facts and findings from `~/.lawgiver/cache`, and evaluates laws with a stratified semi-naive Datalog engine. The optional `lawgiver-hook` and `lawgiver-mcp` executables serve agent hooks and inline prose checks.
 
 ## Lint vs. Law
 
@@ -18,12 +18,14 @@ If a native lint rule covers the full requirement, keep it in lint; otherwise, u
 
 ## Run repository laws with Cargo
 
-After the 1.0.0 release on crates.io, add this to a workspace member's `Cargo.toml`:
+To use the library from this checkout, add a path dependency to a workspace member's `Cargo.toml`. Set the path relative to that manifest:
 
 ```toml
 [dev-dependencies]
-lawgiver = "1.0.0"
+lawgiver = { path = "../lawgiver/crates/lawgiver" }
 ```
+
+For registry installs, use a published version from [crates.io](https://crates.io/crates/lawgiver). GitHub binary releases and crates.io library releases are separate.
 
 Put rules in `.lawgiver/laws/` at the workspace root. In the member's `tests/laws.rs`:
 
@@ -46,8 +48,8 @@ Both functions use repository laws only and skip the disk cache.
 Warnings alone return `Ok(Vec<Finding>)`. Error findings return `Error::Violations` with
 the findings. Invalid rules and scan failures return `Error::Execution`.
 
-Only Rust extraction is enabled by default. For Rust and C#, use
-`lawgiver = { version = "1.0.0", features = ["csharp"] }`. Enable the languages your laws
+Only Rust extraction is enabled by default. For Rust and C#, add
+`features = ["csharp"]` to the dependency. Enable the languages your laws
 use. Other features are `typescript` (including JS and JSX), `c`, `cpp`, `scala`, `text`,
 `json`, `yaml`, and `toml`. Use `full` for the same built-in extractors as the CLI.
 
@@ -61,7 +63,7 @@ Lawgiver ships with no built-in laws enabled. Normal builds, tests, and enforcem
 
 ### 1. Install or build
 
-Install the latest prebuilt release binary (defaults to `latest`; set `LAWGIVER_VERSION=vX.Y.Z` to pin):
+Install the latest prebuilt `lawgiver` release (set `LAWGIVER_VERSION=vX.Y.Z` to pin). The standard installers do not install the optional workers or activate host hooks:
 
 ```bash
 # macOS / Linux
@@ -88,6 +90,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+Starting with `v1.2.0`, [GitHub Releases](https://github.com/supermem613/lawgiver/releases) use three separate downloads per platform: `lawgiver-*` for the CLI, `lawgiver-hook-*` for hooks, and `lawgiver-mcp-*` for prose checks. The standard installers install only the CLI. Check each download's SHA-256 against `checksums.txt` before using it. Use the same release for the CLI and hook worker. See the [hook setup guides](#agent-cli-guides) or the [prose MCP guide](docs/agents/mcp.md).
+
 ### 2. Onboard a repository with `lawgiver init`
 
 Scaffold `lawgiver.toml`, starter `.lawgiver/laws/*.dl` + `*.test.toml` suites, a GitHub Actions workflow (`-g`), a zero-install bootstrap wrapper (`-w`), and agent hook configs (`-a`) in one command:
@@ -112,11 +116,12 @@ For contributors without `lawgiver` installed locally, commit `scripts/lawgiver.
 Choose one explicit plain directory for hook laws. It directly contains `.dl` files and may contain an optional `lawgiver.toml`. No implicit repository or home policy is looked up. Put the starter laws in the selected directory before wiring a hook:
 
 ```powershell
-New-Item -ItemType Directory -Force "$PWD\.claude\hooks\lawgiver\laws" | Out-Null
-Copy-Item examples\hooks.dl "$PWD\.claude\hooks\lawgiver\laws\"
+$laws = "$PWD\.github\hooks\lawgiver-laws"
+New-Item -ItemType Directory -Force $laws | Out-Null
+Copy-Item .\examples\hooks.dl $laws
 ```
 
-Save this file to `~/.copilot/hooks/lawgiver.json` for the global Copilot JSON default of `~/.copilot/hooks/lawgiver-laws`, or to `.github/hooks/lawgiver.json` for the repository default of `.github/hooks/lawgiver-laws`. Installer-generated JSON commands always include explicit `-p`. Manual JSON must use an absolute laws path and correct host quoting:
+Save this file to `.github/hooks/lawgiver.json`. Replace the example paths with the absolute path to the laws directory you created. For a personal hook that runs across repositories, save the JSON under `~/.copilot/hooks/` and point both commands at a personal laws directory outside the repositories. Installer-generated commands also use explicit `-p`:
 
 ```json
 {
@@ -125,8 +130,8 @@ Save this file to `~/.copilot/hooks/lawgiver.json` for the global Copilot JSON d
     "preToolUse": [
       {
         "type": "command",
-        "bash": "lawgiver hook -p \"/absolute/path/laws\"",
-        "powershell": "lawgiver hook -p \"C:\\absolute\\path\\laws\"",
+        "bash": "lawgiver hook -p '/absolute/path/repo/.github/hooks/lawgiver-laws'",
+        "powershell": "lawgiver hook -p 'C:\\absolute\\path\\repo\\.github\\hooks\\lawgiver-laws'",
         "matcher": "bash|powershell|edit|create"
       }
     ]
@@ -144,13 +149,9 @@ Test a blocked call and an allowed call in Copilot host mode (the default `-f co
 # {"permissionDecision":"allow"}
 ```
 
-For persistent `PermissionRequest` support inside Copilot CLI without per-call process spawn overhead, install the thin Copilot CLI SDK extension from `integrations/copilot-extension/`:
+For persistent `PermissionRequest` support in Copilot CLI, follow the [SDK extension setup](docs/agents/copilot-cli.md#mode-1-persistent-sdk-extension-recommended). It uses the optional `lawgiver-hook` worker and selects the laws beside the extension.
 
-```powershell
-.\integrations\copilot-extension\install.cmd
-```
-
-The extension keeps `lawgiver hook -S -p <laws-dir>` warm across tool bursts, auto-closes the child after inactivity, forwards `PreToolUse` and `PermissionRequest` events, and fails closed if the stream stops. The Copilot SDK resolves `laws/` beside its installed extension. Global Copilot JSON defaults to `~/.copilot/hooks/lawgiver-laws`, and repository Copilot JSON defaults to `.github/hooks/lawgiver-laws`. Claude defaults to `.claude/hooks/lawgiver/laws`; Codex defaults to `.codex/hooks/lawgiver/laws`. This documentation does not enable or modify the current Copilot user profile.
+The extension starts `lawgiver-hook stream` with the explicit `laws/` directory beside the installed extension. The worker loads policy on demand, retains it in memory, and applies detected file changes on the next request. Claude and Codex can use the same worker through a [private local endpoint](docs/AGENT-CONTRACT.md#optional-resident-worker-for-command-hooks). Normal `lawgiver` use and the existing one-shot hooks do not need the worker.
 
 Pass `-f json` with `-p <laws-dir>` when a script wants full finding details and exit code `2` on block, or use `-i <file>` to test a saved payload:
 
@@ -259,7 +260,7 @@ Every public switch uses one hyphen and one letter (long flags like `--law` fail
 
 ```powershell
 lawgiver init -p core   # Scaffold lawgiver.toml, starter laws/tests, CI (-g), wrapper (-w), hooks (-a)
-lawgiver laws           # List active personal and repo laws, lock status, AST hashes, and dedup events
+lawgiver laws           # List active repository laws, lock status, AST hashes, and dedup events
 lawgiver test           # Run optional *.test.toml unit tests and precision/recall suites
 lawgiver approve -L     # List, grant (-l/-c/-p/-t/-u), or revoke (-x) time-boxed hook approvals
 lawgiver baseline -o f  # Snapshot current findings into a line-independent baseline file
@@ -286,11 +287,11 @@ the libraries by default. Clear `publish_crates` for a binary-only release.
    these crates, including new crates for the first release.
 2. Update the workspace version and exact internal dependency versions together.
    Run `cargo update --workspace` and include `Cargo.lock`. Verify with
-   `cargo package --locked --workspace --exclude lawgiver-cli` on a clean checkout.
+   `cargo package --locked --workspace --exclude lawgiver-cli --exclude lawgiver-hook --exclude lawgiver-mcp --exclude lawgiver-policy-watch` on a clean checkout.
 3. Use the approved commit SHA, asset checksums, and matching `v<version>` tag.
    After the binary release succeeds, the optional job packages that commit and
    publishes `lawgiver-core`, `lawgiver-datalog`, `lawgiver-extract`, `lawgiver-laws`,
-   then `lawgiver`. The CLI is not part of this dependency chain.
+   then `lawgiver`. The CLI and hook executables are not published to crates.io.
 4. If publication stops, check crates.io for versions already accepted. From the same
    approved commit, run `cargo publish --locked --registry crates-io -p <name>` only for
    missing packages in the order above. A published version cannot be overwritten.
@@ -336,9 +337,9 @@ Each starter pack in [examples/](examples/) pairs a `.dl` file with a sibling `*
 
 | Agent CLI | Guide | Integration | Supported Events & Features |
 |---|---|---|---|
-| GitHub Copilot CLI | [docs/agents/copilot-cli.md](docs/agents/copilot-cli.md) | `lawgiver hook -p <laws-dir>`, `lawgiver hook-install -a copilot`, or [`integrations/copilot-extension/`](integrations/copilot-extension/) (`lawgiver hook -S -p <laws-dir>`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `@decision ask/warn/deny`, `@severity shadow`, `shell_*`, `approve` |
-| Claude Code | [docs/agents/claude-code.md](docs/agents/claude-code.md) | `lawgiver hook -p <laws-dir> -f claude` (`lawgiver hook-install -a claude`) | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, non-bypassing `{}` allow, `@decision`, `@severity shadow` |
-| OpenAI Codex CLI | [docs/agents/codex-cli.md](docs/agents/codex-cli.md) | `lawgiver hook -p <laws-dir> -f codex` (`lawgiver hook-install -a codex`) | `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SessionStart`, `Stop`, `hookSpecificOutput`, `command_windows`, `@decision`, `@severity shadow`, explicit plain law directory |
+| GitHub Copilot CLI | [docs/agents/copilot-cli.md](docs/agents/copilot-cli.md) | `lawgiver hook-install -a copilot` for one-shot JSON, or the SDK extension with `lawgiver-hook stream` | The JSON installer wires pre-tool, post-tool, session start, and stop. The SDK extension handles permission requests instead of stop. |
+| Claude Code | [docs/agents/claude-code.md](docs/agents/claude-code.md) | `lawgiver hook-install -a claude` for one-shot commands, or a manual `lawgiver-hook request` relay | The installer wires pre-tool, post-tool, post-tool failure, permission request, session start, and stop. |
+| OpenAI Codex CLI | [docs/agents/codex-cli.md](docs/agents/codex-cli.md) | `lawgiver hook-install -a codex` for one-shot commands, or a manual `lawgiver-hook request` relay | The guide shows how to review hooks and wire permission requests. |
 
 ## Agentic Skills and Sub-Agents
 

@@ -90,6 +90,7 @@ pub struct EvalCache {
     regex_cache: HashMap<String, CompiledRegex>,
     ancestor_cache: HashMap<(String, String), bool>,
     ancestor_root: Option<PathBuf>,
+    ancestor_base: Option<PathBuf>,
     #[cfg(test)]
     join_plans: Vec<JoinStrategy>,
     #[cfg(test)]
@@ -108,6 +109,13 @@ impl EvalCache {
         Self {
             ancestor_root: Some(root),
             ..Self::default()
+        }
+    }
+
+    /// Resolve relative marker probes from the request directory, not the worker's directory.
+    pub fn set_ancestor_base(&mut self, base: Option<&Path>) {
+        if self.ancestor_base.as_deref() != base {
+            self.ancestor_base = base.map(Path::to_path_buf);
         }
     }
 }
@@ -2649,6 +2657,7 @@ impl InlineFilterStep {
                             haystack,
                             interner.resolve(*needle_id),
                             cache.ancestor_root.as_deref(),
+                            cache.ancestor_base.as_deref(),
                             &mut cache.ancestor_cache,
                         ),
                     }
@@ -3417,6 +3426,7 @@ fn eval_simple_filter(
                     haystack,
                     needle,
                     cache.ancestor_root.as_deref(),
+                    cache.ancestor_base.as_deref(),
                     &mut cache.ancestor_cache,
                 ),
             };
@@ -3576,6 +3586,7 @@ fn check_ancestor_has(
     start_path: &str,
     rel_marker: &str,
     ancestor_root: Option<&Path>,
+    ancestor_base: Option<&Path>,
     cache: &mut HashMap<(String, String), bool>,
 ) -> bool {
     if start_path.is_empty() || rel_marker.is_empty() {
@@ -3593,21 +3604,31 @@ fn check_ancestor_has(
         return false;
     }
 
-    let key = (start_path.to_owned(), rel_marker.to_owned());
+    let path = Path::new(start_path);
+    let absolute = ancestor_base
+        .filter(|_| path.is_relative())
+        .map(|base| base.join(path));
+    let key = (
+        absolute
+            .as_deref()
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned(),
+        rel_marker.to_owned(),
+    );
     if let Some(&cached) = cache.get(&key) {
         return cached;
     }
 
-    let candidate: PathBuf = {
-        let p = Path::new(start_path);
-        if p.is_absolute() {
-            p.to_path_buf()
+    let candidate = absolute.unwrap_or_else(|| {
+        if path.is_absolute() {
+            path.to_path_buf()
         } else {
             std::env::current_dir()
-                .map(|cwd| cwd.join(p))
-                .unwrap_or_else(|_| p.to_path_buf())
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
         }
-    };
+    });
 
     let mut found = false;
     let mut current: &Path = candidate.as_path();

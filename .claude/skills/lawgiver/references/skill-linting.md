@@ -16,11 +16,11 @@ Query `lawgiver schema -r` for exact arities. The primary guidance-linting relat
 ## High-Value Guidance Laws to Adopt
 
 1. **Frontmatter validity and naming:** Require valid YAML (`text_frontmatter_error`), required `name` and `description` on `**/SKILL.md`, and kebab-case `name` matching the parent directory (`skills/<name>/SKILL.md`).
-2. **Zero dead references:** Check every relative `text_link` target and backticked repo path (`src/...`, `crates/...`, `docs/...`, `scripts/...`) against `repo_file`. Verify every `globs`/`paths`/`applyTo` frontmatter pattern matches at least one `repo_file` via `glob_match`.
+2. **Zero dead references:** Check every relative `text_link` target and backticked repo path against `repo_file`. Verify every `globs`/`paths`/`applyTo` frontmatter pattern matches at least one `repo_file` via `glob_match`.
 3. **Zero stale package scripts or lockfile contradictions:** Join backticked `npm run <script>` / `pnpm run <script>` commands against `data_value("package.json", "scripts.<script>", _)` and check package-manager mentions against actual lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`).
 4. **Zero duplicate guidance paragraphs:** Join `text_paragraph(FileA, LineA, Hash, Text)` and `text_paragraph(FileB, LineB, Hash, _)` where `FileA != FileB` and `matches(Text, ".{40}")` to force single-source-of-truth linking.
 5. **Enforceable claims backed by laws:** Flag strong normative wording (`must`, `never`, `always`, `do not`) outside advisory headings (`Advice`, `Notes`, `Preferences`, `Style`, `Guidelines`) so checkable rules migrate into `.dl` laws.
 
 ## Guidance-vs-Hook Contradiction Check (`W110`)
 
-Run `lawgiver doctor` after editing repository guidance files or rules. It checks backticked commands in `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, and `.github/copilot-instructions.md` against hook laws in repository policy and emits warning `W110` for contradictions. Test host hook laws separately with their explicit `-p` directory.
+Run `lawgiver doctor` after editing repository guidance files or rules. It checks backticked commands in `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, and repository Copilot instructions against hook laws in repository policy and emits warning `W110` for contradictions. Test host hook laws separately with their explicit `-p` directory.

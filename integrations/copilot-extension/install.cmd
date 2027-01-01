@@ -17,5 +17,5 @@ copy /Y "%SRC%copilot-lawgiver-bridge.mjs" "%DEST%\copilot-lawgiver-bridge.mjs" 
 copy /Y "%SRC%package.json" "%DEST%\package.json" >nul || exit /b 1
 
 echo Installed Copilot CLI Lawgiver extension to "%DEST%".
-echo Ensure `lawgiver` is on PATH and your hook laws live in "%USERPROFILE%\.lawgiver\laws\" or "<repo>\.lawgiver\laws\".
+echo Ensure lawgiver-hook is on PATH and put explicit hook laws in "%DEST%\laws".
 exit /b 0

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createLawgiverBridge } from "../copilot-lawgiver-bridge.mjs";
 
@@ -10,16 +11,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..", "..");
 
 function resolveLawgiverBinary() {
+  const binary = process.platform === "win32" ? "lawgiver-hook.exe" : "lawgiver-hook";
   const candidates = [
-    path.join(repoRoot, "target", "debug", process.platform === "win32" ? "lawgiver.exe" : "lawgiver"),
-    path.join(repoRoot, "target", "release", process.platform === "win32" ? "lawgiver.exe" : "lawgiver"),
+    path.join(repoRoot, "target", "debug", binary),
+    path.join(repoRoot, "target", "release", binary),
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
       return candidate;
     }
   }
-  return "lawgiver";
+  return binary;
 }
 
 function createFixtureWorkspace() {
@@ -259,7 +261,7 @@ test("closes child after idle timeout and reloads updated laws on next call", as
   }
 });
 
-test("preserves warn additionalContext and hot-reloads laws while stream stays warm", async () => {
+test("preserves warn additionalContext and reloads policy while warm", async () => {
   const binary = resolveLawgiverBinary();
   const { root, plainDir } = createFixtureWorkspace();
   const bridge = createLawgiverBridge({
@@ -294,26 +296,32 @@ test("preserves warn additionalContext and hot-reloads laws while stream stays w
     assert.match(warned?.additionalContext ?? "", /Use structured output instead/);
     assert.equal(bridge.isRunning(), true);
 
-    // Hot-reload while stream is still warm: add a new deny law without closing the child.
     fs.writeFileSync(
       path.join(root, ".lawgiver", "laws", "hot.dl"),
       [
         "@law hooks/hot-deny",
         "@severity error",
-        '@message "hot-reload works live."',
+        '@message "The updated policy denies this command."',
         "@lang hook",
         'violation("<hook>", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, "hot-trigger").',
         "",
       ].join("\n"),
     );
 
-    const denied = await bridge.preToolUse({
+    const payload = {
       toolName: "powershell",
       workingDirectory: plainDir,
       toolArgs: { command: "echo hot-trigger" },
-    });
-    assert.equal(denied?.permissionDecision, "deny");
-    assert.match(denied?.permissionDecisionReason ?? "", /hooks\/hot-deny/);
+    };
+    const deadline = Date.now() + 5_000;
+    let updated = await bridge.preToolUse(payload);
+    while (updated === undefined && Date.now() < deadline) {
+      await delay(20);
+      updated = await bridge.preToolUse(payload);
+    }
+    assert.equal(updated?.permissionDecision, "deny");
+    assert.match(updated?.permissionDecisionReason ?? "", /hooks\/hot-deny/);
+    assert.equal(bridge.isRunning(), true);
 
     const post = await bridge.postToolUse({
       toolName: "powershell",

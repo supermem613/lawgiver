@@ -13,15 +13,25 @@ lawgiver hook-install -a codex     # writes .codex/hooks.json
 lawgiver hook-install -a all       # installs hook configs for all three hosts at once
 ```
 
-Pass `-n` (`lawgiver hook-install -a all -n`) for a dry run that reports target files without writing. Put `.dl` files in the selected directory before using the hook. Installer-generated commands include explicit `-p`. Copilot SDK `laws/` is beside the installed extension; global Copilot JSON defaults to `~/.copilot/hooks/lawgiver-laws`, repository Copilot JSON to `.github/hooks/lawgiver-laws`, Claude to `.claude/hooks/lawgiver/laws`, and Codex to `.codex/hooks/lawgiver/laws`. Existing hook-install flags remain.
+Pass `-n` for a dry run that reports target files without writing. Put `.dl` files in the selected directory before using the hook. Installer-generated commands include explicit `-p`. To apply personal policy across repositories, use a user-level hook and name an absolute laws directory outside the repositories. The generated repository commands deliberately point to the following directories:
+
+```text
+Copilot JSON: .github/hooks/lawgiver-laws
+Claude Code:  .claude/hooks/lawgiver/laws
+Codex CLI:    .codex/hooks/lawgiver/laws
+```
 
 ## Host-Specific Notes
 
-| Host | Invocation Flag | Config Location | Key Behavior |
-|------|-----------------|-----------------|--------------|
-| **Copilot CLI** | `lawgiver hook -p <laws-dir> -f copilot` (or persistent `lawgiver hook -S -p <laws-dir>` via SDK extension) | `.github/hooks/lawgiver.json` or `.github/extensions/lawgiver/extension.mjs` | JSON installer uses an explicit `-p`; Copilot SDK uses `laws/` beside the extension |
-| **Claude Code** | `lawgiver hook -p <laws-dir> -f claude` | `.claude/settings.json` (repo) or absolute manual `-p` path | Supports `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, and `Stop` |
-| **Codex CLI** | `lawgiver hook -p <laws-dir> -f codex` | `.codex/hooks.json` (plus `codex_hooks = true` in `~/.codex/config.toml`) | Uses the explicit Codex directory and absolute manual paths |
+| Host | One-shot mode | Resident mode |
+|------|---------------|---------------|
+| **Copilot CLI** | `lawgiver hook -p <laws-dir> -f copilot` | `lawgiver hook-install -a copilot -g` installs the SDK extension. Run Copilot in experimental mode and approve the extension launch. It starts `lawgiver-hook stream` with `laws/` beside the extension. Use `-g -j` for personal one-shot JSON instead. |
+| **Claude Code** | `lawgiver hook -p <laws-dir> -f claude` | Set the command hook to `lawgiver-hook request <endpoint>`. |
+| **Codex CLI** | `lawgiver hook -p <laws-dir> -f codex`; review the definition in `/hooks`. | Set the command hook to `lawgiver-hook request <endpoint>` and review it again. |
+
+Install the worker from the separate `lawgiver-hook-*` archive (`v1.2.0` or later) or run `cargo install --path crates/lawgiver-hook --locked` from the Lawgiver checkout. The standard CLI installers do not install it. For a command relay, start `lawgiver-hook serve <endpoint> -p <laws-dir>` first. Use a local pipe name on Windows or an absolute Unix socket path in a private directory. Wait for `ready` before testing the relay.
+
+The resident worker keeps the selected policy in memory. It applies detected additions, edits, and removals on the next event. The older `lawgiver hook -S -p <laws-dir>` stream remains available. Do not register both the one-shot and resident modes for the same event.
 
 ## Live Verification Protocol
 

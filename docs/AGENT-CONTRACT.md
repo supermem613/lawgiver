@@ -67,10 +67,10 @@ Repeat `-p` for each exact `.dl` path. This mode reads only those law files and 
 
 ## Scenario 3: Gate agent CLI tool calls with `hook`
 
-Place hook `.dl` laws (such as `examples/hooks.dl`) in one explicit plain directory. That directory directly contains `.dl` files and may contain `lawgiver.toml`; it is not discovered from the repository or home directory. Connect `lawgiver hook -p <laws-dir>` to your agent CLI:
+Place hook `.dl` laws (such as `examples/hooks.dl`) in one explicit plain directory. That directory directly contains `.dl` files and may contain `lawgiver.toml`. Neither hook executable discovers it from the repository or home directory.
 
 1. **Copilot CLI one-shot (`lawgiver hook -p <laws-dir>`)**: Wire the command with explicit `-p` into `~/.copilot/hooks/lawgiver.json` or `.github/hooks/lawgiver.json` under `preToolUse`. Global Copilot JSON defaults to `~/.copilot/hooks/lawgiver-laws`; repository Copilot JSON defaults to `.github/hooks/lawgiver-laws`.
-2. **Copilot CLI persistent NDJSON stream (`lawgiver hook -S -p <laws-dir>`)**: Run the persistent command from a host adapter such as `integrations/copilot-extension/extension.mjs`. The Copilot SDK resolves `laws/` beside its installed extension.
+2. **Copilot CLI persistent NDJSON stream (`lawgiver-hook stream -p <laws-dir>`)**: Use the optional worker with `integrations/copilot-extension/extension.mjs`. The extension resolves `laws/` beside its installed copy. The older `lawgiver hook -S` command still supports policy reload during a stream.
 3. **Claude Code and OpenAI Codex CLI (`lawgiver hook -p <laws-dir> -f claude` / `-f codex`)**: Claude defaults to `.claude/hooks/lawgiver/laws`; Codex defaults to `.codex/hooks/lawgiver/laws`. Existing host hook-install flags remain.
 
 In default `-f copilot` host mode, `lawgiver hook -p <laws-dir>` exits `0` and writes the exact decision JSON Copilot CLI expects:
@@ -81,7 +81,7 @@ In default `-f copilot` host mode, `lawgiver hook -p <laws-dir>` exits `0` and w
 - Batched `toolCalls`: a JSON map of denied call IDs to reason strings (`{}` when every call passes).
 - `PermissionRequest`: `{"kind":"no-result"}` on allow, or `{"kind":"reject","feedback":"..."}` on block.
 - `Stop` (or `agentStop`): `{}` on allow, or `{"decision":"block","reason":"..."}` on block (same contract across Copilot, Claude Code, and Codex CLI).
-- Hooks do not read or write the scan cache. A normal tool event does not open the session store unless the selected laws need session facts or a denial needs repeat tracking. `SessionStart` resets the session. Approvals are checked only on a deny or ask. Shadow and audit logs are written only for their configured events and findings.
+- Hooks do not read or write the scan cache. Clean stateless tool events do not write state or logs. When an event denies several laws, the hook saves their denial counters together. `SessionStart` resets the session. Approvals are checked only on a deny or ask. Shadow and audit logs are written only for their configured events and findings.
 - Hooks store `session-state.json` and `shadow.jsonl` under `~/.lawgiver/state/<worktree-hash>/`. The hash identifies the canonical workspace root, so directory junctions and symbolic links share state. When the stream needs a workspace for state, Git facts, or approvals, it resolves the payload directory against `.git` or `.sd/meta.json`. It does not do this lookup for each event. State must stay outside checkouts. A non-checkout user home can use its own state directory, but cannot redirect state into a checkout. Hooks do not read, change, or delete legacy checkout logs.
 - Laws can check a marker with `ancestor_has`. This checks existence, not file contents. The stream keeps results in memory for the life of the child process. Hook extraction can also inspect file-backed tool arguments. These are not scan cache reads.
 - Lifecycle tracking: `SessionStart` resets only the current session. `PostToolUse` records edited file paths (`session_edited`) and shell command outcomes (`session_test_run`). `PostToolUseFailure` records failed runs. `@severity shadow` laws log matches and never block.
@@ -92,6 +92,22 @@ In default `-f copilot` host mode, `lawgiver hook -p <laws-dir>` exits `0` and w
 ```
 
 Pass `-f json` in tests or wrapper scripts to receive `ok`, `data.decision` (`allow`, `ask`, `warn`, or `block`), and `data.findings` with exit code `2` on block. Repository policy cannot change any hook law. A hook law marked `@locked true` uses only global approvals. See the dedicated host guides in [docs/agents/copilot-cli.md](agents/copilot-cli.md), [docs/agents/claude-code.md](agents/claude-code.md), and [docs/agents/codex-cli.md](agents/codex-cli.md).
+
+### Optional resident worker for command hooks
+
+Install `lawgiver-hook` from the separate worker archive in [GitHub Releases](https://github.com/supermem613/lawgiver/releases) (`v1.2.0` or later), or build it from this checkout. The standard installers still install only `lawgiver`. Installing the worker does not replace the CLI, register a hook, or start a background process.
+
+```powershell
+cargo install --path crates\lawgiver-hook --locked
+lawgiver-hook -V
+lawgiver-hook serve personal -p "C:\absolute\path\laws"
+```
+
+On Windows, `personal` is a local pipe name for your user account. On Unix, replace it with an absolute socket path in a directory that you own and that only you can access. Use a short path such as `/run/user/<uid>/lawgiver/hook.sock`. Create the directory with mode `0700` before starting the worker.
+
+After the worker prints `ready`, set the Claude Code or Codex command hook to `lawgiver-hook request personal` (use the same socket path on Unix). The relay reads one event from stdin and returns the normal host response. It uses the invocation directory for relative paths and session state. If it cannot get a valid response, it exits `2` without retrying evaluation. Hosts treat this as a block for `PreToolUse`, not for events whose actions already ran. The launcher must be installed and on `PATH` before you configure it.
+
+The worker watches the explicit directory. It applies detected additions, edits, and removals on the next event. Use Ctrl+C to stop the worker. Restart it if you change the policy directory or the watcher reports a failure. Windows removes the pipe when the worker exits. On Unix, Ctrl+C removes the socket. If a forced termination leaves a socket, confirm the worker stopped before you remove it. Do not register the relay and the one-shot Lawgiver command for the same hook event.
 
 ## Scenario 4: Roll out safely, approve exceptions, and guard CI
 
@@ -159,7 +175,7 @@ Baseline keys use exact severity. A severity change requires a reviewed baseline
 ## Scenario 7: Inspect active laws, conflicts, and cache
 
 ```powershell
-lawgiver laws           # Active personal and repo laws, lock status, AST hashes, and dedup events
+lawgiver laws           # Active repository laws, lock status, AST hashes, and dedup events
 lawgiver doctor -X      # Verify extractors, guidance-vs-hook conflicts (W110), laws, config, and cache
 lawgiver update -n      # Preview self-update mode (local checkout pull+install vs GitHub Release)
 lawgiver cache          # Inspect repo cache buckets and backlink status under ~/.lawgiver/cache

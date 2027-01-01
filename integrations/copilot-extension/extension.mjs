@@ -2,7 +2,6 @@ import { joinSession } from "@github/copilot-sdk/extension";
 import { createLawgiverBridge } from "./copilot-lawgiver-bridge.mjs";
 
 const bridge = createLawgiverBridge({
-  binary: "lawgiver",
   cwd: process.cwd(),
 });
 
@@ -23,4 +22,4 @@ const session = await joinSession({
   },
 });
 
-await session.log("Lawgiver hook stream active (`lawgiver hook -S -p <laws-dir>`)", { ephemeral: true });
+await session.log("Lawgiver hook stream configured (`lawgiver-hook stream -p <laws-dir>`)", { ephemeral: true });

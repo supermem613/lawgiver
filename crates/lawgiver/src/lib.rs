@@ -19,6 +19,8 @@ use perf::{PerfCollector, PerfMode};
 pub mod engine;
 #[doc(hidden)]
 pub mod perf;
+#[doc(hidden)]
+pub mod prose;
 
 /// A policy failure retains all findings, including any warnings.
 pub enum Error {

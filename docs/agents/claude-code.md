@@ -2,6 +2,8 @@
 
 Lawgiver integrates directly with Claude Code command hooks through `lawgiver hook -p <laws-dir> -f claude`. No Node wrapper or plugin is required because Claude Code invokes command hooks directly with JSON on `stdin` and reads `hookSpecificOutput` JSON from `stdout`. The selected directory directly contains `.dl` laws and an optional `lawgiver.toml`.
 
+To reuse loaded policy across calls, use the [optional resident worker](../AGENT-CONTRACT.md#optional-resident-worker-for-command-hooks).
+
 ## Setup
 
 1. Build and install `lawgiver` onto `PATH`:

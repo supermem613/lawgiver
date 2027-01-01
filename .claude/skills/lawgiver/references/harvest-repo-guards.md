@@ -10,7 +10,7 @@ Scan the target repo across six sources before writing any law:
 2. **Custom check scripts:** `scripts/lint*`, `scripts/check*`, `tools/`, `Makefile`, `justfile`, `package.json` scripts.
 3. **CI workflows:** `.github/workflows/*.yml`, `azure-pipelines.yml` (grep for `grep`, `rg`, `awk`, `python`, or `node` one-liners acting as makeshift guards).
 4. **Architecture and guard tests:** tests that read source files off disk (`fs.readFileSync`, `include_str!`, `glob`, `walkdir`) to assert import boundaries, forbidden APIs, golden path invariants, or naming rules.
-5. **Agent guidance and docs:** `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, `.github/copilot-instructions.md`, and PR review checklists. Extract every enforceable claim ("must use X", "route through Y", "avoid Z").
+5. **Agent guidance and docs:** `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, repository Copilot instructions, and PR review checklists. Extract every enforceable claim ("must use X", "route through Y", "avoid Z").
 6. **Bug history and incident postmortems:** recent regressions where a deterministic structural check would have blocked the bug before review.
 
 ## Step 2: Classify Each Candidate
@@ -43,7 +43,7 @@ Apply these four patterns when replacing custom ESLint/Oxlint plugins, Fallow bo
 
 1. **Copy legacy ignore scope first:** Before parity checking, mirror the legacy tool's exact `ignorePatterns` (such as `scripts/`, `tests/`, `e2e/`, `*.test.*`, `*.stories.*`, and `test-helpers/`) into `.dl` carve-outs so single-owner production laws match real enforcement scope.
 2. **Pair config laws with fail-closed parse and anti-downgrade laws:** Whenever a law checks `data_value` on a critical config (`.oxlintrc.json`, `package.json`, `quality-checks.json`), add a companion `data_parse_error/3` law so syntax errors cannot cause rules to pass vacuously. Add a `git_base_data_value/3` law for ratchet/anti-downgrade checks (see `examples/ci-guard.dl`).
-3. **Move JS runner arrays into a JSON manifest:** If a guard script inspects a JS runner file (such as `scripts/quality-check.mjs`) to verify which checks run in CI, move the declarative check list into a JSON manifest (`scripts/quality-checks.json`). Check the manifest with `data_value` and add one thin law verifying the runner reads that manifest, instead of regex-parsing JS code.
+3. **Move JS runner arrays into a JSON manifest:** If a guard script inspects a JS runner to verify which checks run in CI, move the check list into a JSON manifest. Check it with `data_value` and add one law that verifies the runner reads it.
 4. **Account for `.lawgiver/` exclusion from `repo_file/1`:** Workspace scans omit `.lawgiver/` by design so laws are not linted as source files. In registry file-existence laws (such as checking `golden_paths.json`), exclude `!starts_with(RefPath, ".lawgiver/")` and rely on `lawgiver test` and `lawgiver doctor` to verify `.lawgiver/laws/*.dl`.
 
 ## Step 5: Prove Parity Before Retiring Legacy Checks

@@ -27,14 +27,14 @@ function failClosedResponse(eventName, reason) {
 }
 
 /**
- * Creates a persistent NDJSON stream bridge backed by `lawgiver hook -S -p <laws-dir>`.
+ * Creates a persistent NDJSON stream bridge backed by `lawgiver-hook stream -p <laws-dir>`.
  *
  * The child process starts lazily on the first request, retains parsed `.dl`
  * laws and `ancestor_has` filesystem probe caches across the session, and
  * exits cleanly when `close()` closes stdin.
  */
 export function createLawgiverBridge(options = {}) {
-  const binary = options.binary ?? "lawgiver";
+  const binary = options.binary ?? "lawgiver-hook";
   const cwd = options.cwd ?? process.cwd();
   const lawsDir = options.lawsDir ?? fileURLToPath(new URL("./laws", import.meta.url));
   const extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
@@ -101,7 +101,7 @@ export function createLawgiverBridge(options = {}) {
     }
 
     stderrTail = "";
-    const args = spawnArgs ?? ["-C", cwd, "hook", "-S", ...extraArgs, "-p", lawsDir];
+    const args = spawnArgs ?? ["stream", ...extraArgs, "-p", lawsDir];
     let proc;
     try {
       proc = spawn(binary, args, {

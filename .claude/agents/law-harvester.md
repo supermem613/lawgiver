@@ -16,7 +16,7 @@ Inspect a target repository (read-only) and return a structured, prioritized pla
    - Custom check scripts (`scripts/`, `tools/`, `Makefile`, `justfile`, `package.json` scripts)
    - CI checks (`.github/workflows/`, `azure-pipelines.yml`)
    - Source-scanning guard or architecture tests (`fs.readFileSync`, `include_str!`, `walkdir`, `glob`)
-   - Agent guidance (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`, `.github/copilot-instructions.md`)
+   - Agent guidance (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`, and repository Copilot instructions)
 3. **Classify each candidate using the Lint vs. Law rule:**
    *Lint checks how code uses a language or framework. Law checks whether the repository keeps a contract about how it is built, changed, or operated. If a native lint rule covers the full requirement, keep it in lint.*
    - **Deterministic `.dl` law** (unit-tested at `1.0` precision/recall): Built/Changed/Operated contracts across files, module boundaries/cycles and directory budgets (`import_resolved`, `import_cycle`, `dir_entry_count`), single-owner API/file writes and platform `#[cfg]` guards (`def`, `call`, `call_arg`, `path_ref`), fail-closed configs and anti-downgrade ratchets (`data_parse_error`, `data_value`, `git_base_data_value`), docs/skills, git diffs, and pre-tool agent hooks (including guarding required native CI checks and banning inline suppressions).

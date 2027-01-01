@@ -2,6 +2,8 @@
 
 Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawgiver hook -p <laws-dir> -f codex`. Codex CLI runs command hooks on `PreToolUse` and `PermissionRequest` with JSON on `stdin` and reads `hookSpecificOutput` JSON from `stdout`. The selected directory directly contains `.dl` laws and an optional `lawgiver.toml`.
 
+To reuse loaded policy across calls, use the [optional resident worker](../AGENT-CONTRACT.md#optional-resident-worker-for-command-hooks).
+
 ## Setup
 
 1. Build and install `lawgiver` onto `PATH`:
@@ -13,7 +15,8 @@ Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawg
    New-Item -ItemType Directory -Force "$PWD\.codex\hooks\lawgiver\laws" | Out-Null
    Copy-Item examples\hooks.dl "$PWD\.codex\hooks\lawgiver\laws\"
    ```
-3. Run `lawgiver hook-install -a codex` to create or update `.codex/hooks.json` (wiring `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, and `Stop`). Installer-generated commands include `-p`. Or configure hooks manually with absolute laws paths.
+3. Configure hooks with absolute laws paths. `lawgiver hook-install -a codex` generates `.codex/hooks.json` with explicit `-p`. It includes a `PostToolUseFailure` entry, which the [Codex hook reference](https://learn.chatgpt.com/docs/hooks) does not list. Omit that entry on hosts that do not support it. Codex sends shell commands that exit nonzero to `PostToolUse`.
+4. Review and trust the definitions in Codex with `/hooks`. Use one config format per layer to avoid duplicate calls.
 
 ### Option A: `~/.codex/hooks.json` or `<repo>/.codex/hooks.json`
 
@@ -26,7 +29,8 @@ Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawg
         "hooks": [
           {
             "type": "command",
-            "command": "lawgiver hook -p \"C:\\absolute\\path\\laws\" -f codex",
+            "command": "lawgiver hook -p '/absolute/path/laws' -f codex",
+            "commandWindows": "lawgiver hook -p 'C:\\absolute\\path\\laws' -f codex",
             "timeout": 10,
             "statusMessage": "Checking Lawgiver policy"
           }
@@ -39,7 +43,8 @@ Lawgiver integrates directly with OpenAI Codex CLI lifecycle hooks through `lawg
         "hooks": [
           {
             "type": "command",
-            "command": "lawgiver hook -p \"C:\\absolute\\path\\laws\" -f codex",
+            "command": "lawgiver hook -p '/absolute/path/laws' -f codex",
+            "commandWindows": "lawgiver hook -p 'C:\\absolute\\path\\laws' -f codex",
             "timeout": 10
           }
         ]

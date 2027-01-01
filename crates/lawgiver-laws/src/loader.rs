@@ -200,13 +200,7 @@ pub fn load_workspace_laws_for_scan(
     options: &LoadOptions,
     allow_repo_extractors: bool,
 ) -> Result<LoadedWorkspaceLaws, LawsError> {
-    let PolicyConfig {
-        config,
-        untrusted_repo_extractors,
-        config_path,
-        repo_policy_dir,
-    } = load_policy_config(options)?;
-
+    let policy = load_policy_config(options)?;
     let mut candidates = Vec::new();
 
     let layer = if let Some(laws_dir) = &options.hook_laws_dir {
@@ -218,20 +212,11 @@ pub fn load_workspace_laws_for_scan(
             });
         }
         for (path, program) in laws {
-            let hash = semantic_hash(&program);
-            let locked = program.locked;
-            candidates.push(LoadedLaw {
-                program,
-                layer: LawLayer::Hook,
-                source_path: path.to_string_lossy().to_string(),
-                semantic_hash: hash,
-                enabled: true,
-                locked,
-            });
+            candidates.push(hook_candidate(&path, program));
         }
         LawLayer::Hook
     } else {
-        if let Some(dir) = repo_policy_dir {
+        if let Some(dir) = &policy.repo_policy_dir {
             for (path, program) in load_dl_dir(&dir.join("laws"), false)? {
                 let hash = semantic_hash(&program);
                 candidates.push(LoadedLaw {
@@ -246,11 +231,79 @@ pub fn load_workspace_laws_for_scan(
         }
         LawLayer::Repo
     };
+    assemble_policy(
+        policy,
+        candidates,
+        layer,
+        &options.filter_laws,
+        allow_repo_extractors,
+    )
+}
+
+/// Parse a hook law file before applying directory-level configuration.
+pub fn read_hook_law_file(path: &Path) -> Result<Vec<LoadedLaw>, LawsError> {
+    Ok(read_dl_file(path)?
+        .into_iter()
+        .map(|program| hook_candidate(path, program))
+        .collect())
+}
+
+fn hook_candidate(path: &Path, program: LawProgram) -> LoadedLaw {
+    LoadedLaw {
+        semantic_hash: semantic_hash(&program),
+        locked: program.locked,
+        program,
+        layer: LawLayer::Hook,
+        source_path: path.to_string_lossy().into_owned(),
+        enabled: true,
+    }
+}
+
+/// Assemble hook policy from cached, unmodified inputs.
+pub fn assemble_hook_policy(
+    laws_dir: &Path,
+    config: LawgiverConfig,
+    candidates: Vec<LoadedLaw>,
+    filter_laws: &[String],
+) -> Result<LoadedWorkspaceLaws, LawsError> {
+    if candidates.is_empty() {
+        return Err(LawsError::Config {
+            path: laws_dir.display().to_string(),
+            message: "Hook policy must contain at least one .dl law.".into(),
+        });
+    }
+    assemble_policy(
+        PolicyConfig {
+            config,
+            config_path: None,
+            repo_policy_dir: None,
+            untrusted_repo_extractors: BTreeSet::new(),
+        },
+        candidates,
+        LawLayer::Hook,
+        filter_laws,
+        true,
+    )
+}
+
+fn assemble_policy(
+    policy: PolicyConfig,
+    mut candidates: Vec<LoadedLaw>,
+    layer: LawLayer,
+    filter_laws: &[String],
+    allow_repo_extractors: bool,
+) -> Result<LoadedWorkspaceLaws, LawsError> {
+    let PolicyConfig {
+        config,
+        config_path,
+        untrusted_repo_extractors,
+        ..
+    } = policy;
     apply_overrides(&mut candidates, &config.laws, layer);
 
     // Optional explicit `-l <law>` filter.
-    if !options.filter_laws.is_empty() {
-        let allowed: BTreeSet<&str> = options.filter_laws.iter().map(String::as_str).collect();
+    if !filter_laws.is_empty() {
+        let allowed: BTreeSet<&str> = filter_laws.iter().map(String::as_str).collect();
         candidates.retain(|l| allowed.contains(l.program.id.as_str()));
     }
 
@@ -301,37 +354,42 @@ pub fn validate_program(
 
 /// Read and validate only the named law files, without policy discovery or configuration.
 pub fn load_explicit_law_files(paths: &[PathBuf]) -> Result<DedupedLawSet, LawsError> {
-    let config = LawgiverConfig::default();
     let mut laws = Vec::new();
     for path in paths {
-        let source_path = path.to_string_lossy().into_owned();
-        if !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dl"))
-            || !path.is_file()
-        {
-            return Err(LawsError::Io {
-                path: source_path,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "expected a .dl file",
-                ),
-            });
-        }
-        for program in read_dl_file(path)? {
+        laws.extend(load_explicit_law_file(path)?);
+    }
+    Ok(deduplicate_laws(laws))
+}
+
+/// Load one explicit file without deduplicating across policy files.
+pub fn load_explicit_law_file(path: &Path) -> Result<Vec<LoadedLaw>, LawsError> {
+    let source_path = path.to_string_lossy().into_owned();
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dl"))
+        || !path.is_file()
+    {
+        return Err(LawsError::Io {
+            path: source_path,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected a .dl file"),
+        });
+    }
+    let config = LawgiverConfig::default();
+    read_dl_file(path)?
+        .into_iter()
+        .map(|program| {
             validate_program(&program, &source_path, &config, None)?;
             validate_payload_only(&program, &source_path, "isolated scans")?;
-            laws.push(LoadedLaw {
+            Ok(LoadedLaw {
                 semantic_hash: semantic_hash(&program),
                 program,
                 layer: LawLayer::Explicit,
                 source_path: source_path.clone(),
                 enabled: true,
                 locked: false,
-            });
-        }
-    }
-    Ok(deduplicate_laws(laws))
+            })
+        })
+        .collect()
 }
 
 pub fn validate_payload_only(

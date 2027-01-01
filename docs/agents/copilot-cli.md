@@ -1,27 +1,28 @@
 # Copilot CLI Guide
 
-Lawgiver enforces Datalog hook laws inside GitHub Copilot CLI across two integration modes: a persistent SDK extension (`PreToolUse` and `PermissionRequest`) and a zero-extension one-shot JSON hook command. Both modes require an explicit plain laws directory passed with `lawgiver hook -p <laws-dir>`. The selected directory directly contains `.dl` laws and an optional `lawgiver.toml`; it does not imply repository or home policy lookup.
+Lawgiver enforces Datalog hook laws inside GitHub Copilot CLI with a persistent SDK extension or a one-shot JSON hook command. Both modes require an explicit directory that directly contains `.dl` laws and an optional `lawgiver.toml`. Neither mode searches the repository or home directory for laws.
 
 ## Integration Modes
 
 | Mode | Events | Best For |
 |---|---|---|
-| **Thin SDK extension (`integrations/copilot-extension/`)** | `PreToolUse`, `PermissionRequest` | Persistent host rules that can check workspace markers |
-| **One-shot command (`lawgiver hook -p <laws-dir>`)** | `PreToolUse` (single and batched `toolCalls`) | Zero-extension setups or repository-checked `.github/hooks/lawgiver.json` |
+| **Thin SDK extension (`integrations/copilot-extension/`)** | `PreToolUse`, `PostToolUse`, `SessionStart`, `PermissionRequest` | Reuse policy across calls. Use this mode for permission requests. |
+| **One-shot command (`lawgiver hook -p <laws-dir>`)** | Installer wires `preToolUse`, `postToolUse`, `sessionStart`, `agentStop` | Use without an extension. `PreToolUse` accepts single calls and batched `toolCalls`. |
 
 ## Mode 1: Persistent SDK Extension (Recommended)
 
 The repository ships a zero-dependency Copilot CLI SDK extension under [`integrations/copilot-extension/`](../../integrations/copilot-extension/):
 
 - `extension.mjs`: Registers `onPreToolUse`, `onPostToolUse`, `onSessionStart`, and `onPermissionRequest` with `@github/copilot-sdk/extension`.
-- `copilot-lawgiver-bridge.mjs`: Spawns `lawgiver hook -S -p <laws-dir>` lazily on the first tool call, streams NDJSON events over one persistent child process with stat-validated hot reload and per-call workspace routing, preserves `additionalContext` on `@decision warn`, fails closed if the stream stops or times out, and closes the child after inactivity.
-- Global installation: Run `lawgiver hook-install -a copilot -g` to write the embedded extension into `~/.copilot/extensions/lawgiver/` (or pass `-g -j` to install `~/.copilot/hooks/lawgiver.json`). Existing installer flags remain. Copilot SDK `laws/` is resolved beside the installed extension.
+- `copilot-lawgiver-bridge.mjs`: Starts `lawgiver-hook stream -p <laws-dir>` on the first tool call and routes NDJSON events to one child process. The child keeps policy in memory and applies detected directory changes on the next event. It routes each event to its workspace and preserves `additionalContext` on `@decision warn`. The extension fails closed if the stream stops or times out. It closes the child after inactivity.
+- Global installation: Run `lawgiver hook-install -a copilot -g` to install the embedded extension under `$COPILOT_HOME/extensions/lawgiver/` (`~/.copilot` by default). Use `-g -j` for the separate one-shot JSON mode. Do not register both modes for the same calls.
 
 ### Install steps
 
-1. Build and install `lawgiver.exe` onto `PATH`:
+1. Install `lawgiver` and the separate `lawgiver-hook` archive from the same [GitHub release](https://github.com/supermem613/lawgiver/releases) (`v1.2.0` or later), or install both from this checkout:
    ```powershell
-   cargo install --path crates/lawgiver-cli --locked --bin lawgiver --force
+   cargo install --path crates\lawgiver-cli --locked --bin lawgiver --force
+   cargo install --path crates\lawgiver-hook --locked
    ```
 2. Install the global Copilot CLI extension:
    ```powershell
@@ -34,7 +35,7 @@ The repository ships a zero-dependency Copilot CLI SDK extension under [`integra
    New-Item -ItemType Directory -Force $laws | Out-Null
    Copy-Item examples\hooks.dl $laws
    ```
-4. Reload extensions in Copilot CLI (or start a new session). The extension logs `Lawgiver hook stream active (lawgiver hook -S -p <laws-dir>)`.
+4. Start Copilot CLI with `--experimental` or turn on experimental mode with `/settings experimental on`. Approve the extension launch. The extension logs `Lawgiver hook stream configured` and starts the worker on the first hook call.
 
 ## Mode 2: One-Shot JSON Hook Command (or `lawgiver hook-install`)
 

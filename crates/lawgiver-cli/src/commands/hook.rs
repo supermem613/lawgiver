@@ -14,7 +14,9 @@ use lawgiver_core::finding::{Finding, HookDecision, Severity};
 use lawgiver_datalog::ast::{LawProgram, Literal, Term};
 use lawgiver_datalog::eval::{evaluate_law_with_cache, EvalCache};
 use lawgiver_extract::extract_git_diff_facts_with_options;
-use lawgiver_extract::hook::{extract_hook_calls, ExtractedHookCall, SessionEvent};
+use lawgiver_extract::hook::{
+    extract_hook_calls, extract_hook_calls_with_base, ExtractedHookCall, SessionEvent,
+};
 use lawgiver_laws::dedup::deduplicate_findings;
 use lawgiver_laws::loader::{
     collect_law_and_config_manifest, load_workspace_laws, LoadOptions, LoadedWorkspaceLaws,
@@ -25,10 +27,10 @@ use crate::args::{GlobalOpts, HookFormat, HookOpts};
 use crate::commands::approve::consume_matching_approval;
 use crate::commands::{raw_to_finding, write_err};
 use crate::envelope::elapsed_ms;
-use crate::perf::{duration_ms, LawTiming, PerfCollector, PerfTrace};
+use crate::perf::{duration_ms, LawTiming, PerfCollector, PerfMode, PerfTrace};
 use crate::session::{
     append_hook_audit_entry, append_shadow_findings, load_session_store_checked, observe_session,
-    record_denial, HookAuditEntry, SessionEntry, REPEAT_DENY_ESCALATION_THRESHOLD,
+    record_denials, HookAuditEntry, SessionEntry, REPEAT_DENY_ESCALATION_THRESHOLD,
 };
 use crate::RunOutcome;
 
@@ -445,34 +447,94 @@ fn run_stream<W: Write>(
 ) -> RunOutcome {
     let load_opts = build_hook_load_options(&opts, cwd);
     let mut manifest = collect_law_and_config_manifest(&load_opts);
-    let mut loaded = load_workspace_laws(&load_opts).map_err(|e| e.to_string());
-    if let Err(ref err) = loaded {
-        if opts.format == HookFormat::Json {
-            let started = Instant::now();
+    let mut worker = HookWorker::load(&opts, global, cwd);
+    worker.run_stream(cwd, stdout, |loaded| {
+        let current_manifest = collect_law_and_config_manifest(&load_opts);
+        if manifest != current_manifest {
+            *loaded = load_workspace_laws(&load_opts).map_err(|e| e.to_string());
+            manifest = current_manifest;
+        }
+    })
+}
+
+type PolicyLoad = Result<LoadedWorkspaceLaws, String>;
+type PolicyUpdates = Box<dyn FnMut() -> Option<PolicyLoad> + Send>;
+
+/// A hook evaluator that retains explicit policy and evaluation caches.
+pub struct HookWorker {
+    loaded: PolicyLoad,
+    updates: Option<PolicyUpdates>,
+    eval_cache: EvalCache,
+    format: HookFormat,
+    perf: PerfMode,
+}
+
+impl HookWorker {
+    pub fn load(opts: &HookOpts, global: &GlobalOpts, cwd: &Path) -> Self {
+        Self {
+            loaded: load_workspace_laws(&build_hook_load_options(opts, cwd))
+                .map_err(|err| err.to_string()),
+            updates: None,
+            eval_cache: EvalCache::new(),
+            format: opts.format,
+            perf: global.perf,
+        }
+    }
+
+    pub fn with_policy_updates(
+        opts: &HookOpts,
+        global: &GlobalOpts,
+        updates: impl FnMut() -> Option<PolicyLoad> + Send + 'static,
+    ) -> Self {
+        Self {
+            loaded: Err("hook policy has not loaded".into()),
+            updates: Some(Box::new(updates)),
+            eval_cache: EvalCache::new(),
+            format: opts.format,
+            perf: global.perf,
+        }
+    }
+
+    pub fn stream<W: Write>(&mut self, cwd: &Path, stdout: &mut W) -> RunOutcome {
+        self.run_stream(cwd, stdout, |_| {})
+    }
+
+    /// Evaluate one payload, applying any available policy updates first.
+    pub fn evaluate_request<W: Write>(
+        &mut self,
+        payload: &str,
+        cwd: &Path,
+        stdout: &mut W,
+    ) -> RunOutcome {
+        self.evaluate(payload, cwd, Some(cwd), stdout, |_| {})
+    }
+
+    fn run_stream<W: Write>(
+        &mut self,
+        cwd: &Path,
+        stdout: &mut W,
+        mut refresh: impl FnMut(&mut Result<LoadedWorkspaceLaws, String>),
+    ) -> RunOutcome {
+        if let (HookFormat::Json, None, Err(err)) = (self.format, &self.updates, &self.loaded) {
             return write_err(
                 "hook",
                 "law_load_error",
                 err.clone(),
                 None,
-                started,
+                Instant::now(),
                 None,
                 stdout,
             );
         }
-    }
-    let mut eval_cache = EvalCache::new();
-    let stdin = std::io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut line = String::new();
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut line = String::new();
 
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(err) => {
+        loop {
+            line.clear();
+            if let Err(err) = reader.read_line(&mut line) {
                 let started = Instant::now();
-                if opts.format == HookFormat::Json {
+                if self.format == HookFormat::Json {
                     return write_err(
                         "hook",
                         "io_error",
@@ -484,7 +546,7 @@ fn run_stream<W: Write>(
                     );
                 }
                 let _ = write_host_error_denial(
-                    opts.format,
+                    self.format,
                     false,
                     &[],
                     format!("Lawgiver hook stream read failed (fail-closed): {err}"),
@@ -492,65 +554,75 @@ fn run_stream<W: Write>(
                 );
                 break;
             }
+            if line.is_empty() {
+                break;
+            }
+            if !line.trim().is_empty() {
+                self.evaluate(line.trim(), cwd, None, stdout, &mut refresh);
+                let _ = stdout.flush();
+            }
         }
 
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+        RunOutcome { exit_code: 0 }
+    }
 
+    fn evaluate<W: Write>(
+        &mut self,
+        trimmed: &str,
+        cwd: &Path,
+        command_cwd: Option<&Path>,
+        stdout: &mut W,
+        refresh: impl FnOnce(&mut Result<LoadedWorkspaceLaws, String>),
+    ) -> RunOutcome {
         let req_started = Instant::now();
-        let mut perf = PerfCollector::new(global.perf, req_started);
+        let mut perf = PerfCollector::new(self.perf, req_started);
 
         let extract_start = Instant::now();
-        let (is_batch, mut calls) = match extract_hook_calls(trimmed, None) {
+        let (is_batch, mut calls) = match extract_hook_calls_with_base(trimmed, None, command_cwd) {
             Ok(v) => v,
             Err(err) => {
-                match opts.format {
-                    HookFormat::Copilot | HookFormat::Claude => {
-                        let _ = write_host_error_denial(
-                            opts.format,
-                            false,
-                            &[],
-                            format!("Lawgiver hook invalid JSON payload (fail-closed): {err}"),
-                            stdout,
-                        );
-                    }
-                    HookFormat::Json => {
-                        let _ = write_err(
-                            "hook",
-                            "invalid_json",
-                            format!("Invalid hook JSON payload: {err}"),
-                            Some("Send one valid JSON hook object per line.".into()),
-                            req_started,
-                            perf.finish(),
-                            stdout,
-                        );
-                        let _ = stdout.flush();
-                    }
-                }
-                continue;
+                return match self.format {
+                    HookFormat::Copilot | HookFormat::Claude => write_host_error_denial(
+                        self.format,
+                        false,
+                        &[],
+                        format!("Lawgiver hook invalid JSON payload (fail-closed): {err}"),
+                        stdout,
+                    ),
+                    HookFormat::Json => write_err(
+                        "hook",
+                        "invalid_json",
+                        format!("Invalid hook JSON payload: {err}"),
+                        Some("Send one valid JSON hook object per line.".into()),
+                        req_started,
+                        perf.finish(),
+                        stdout,
+                    ),
+                };
             }
         };
 
-        let current_manifest = collect_law_and_config_manifest(&load_opts);
-        if manifest != current_manifest {
-            loaded = load_workspace_laws(&load_opts).map_err(|e| e.to_string());
-            manifest = current_manifest;
+        refresh(&mut self.loaded);
+        if let Some(updated) = self.updates.as_mut().and_then(|updates| updates()) {
+            self.loaded = updated;
+            self.eval_cache = EvalCache::new();
         }
 
-        let workspace = match &loaded {
+        let workspace = match &self.loaded {
             Ok(w) => w,
             Err(err) => {
-                let _ = write_host_error_denial(
-                    opts.format,
-                    is_batch,
-                    &calls,
+                return write_hook_runtime_error(
+                    HookErrorTarget {
+                        format: self.format,
+                        is_batch,
+                        calls: &calls,
+                    },
+                    "law_load_error",
                     format!("Lawgiver hook law load failed (fail-closed): {err}"),
+                    req_started,
+                    perf.finish(),
                     stdout,
                 );
-                let _ = stdout.flush();
-                continue;
             }
         };
 
@@ -570,16 +642,18 @@ fn run_stream<W: Write>(
         let session_id = extract_session_id(trimmed);
         let effective_cwd = OnceCell::new();
         let workspace_root = || {
-            effective_cwd
-                .get_or_init(|| resolve_payload_workspace_root(trimmed, cwd))
-                .as_path()
+            command_cwd.unwrap_or_else(|| {
+                effective_cwd
+                    .get_or_init(|| resolve_payload_workspace_root(trimmed, cwd))
+                    .as_path()
+            })
         };
         if let Err(err) =
             apply_session_lifecycle(&workspace_root, &session_id, trimmed, &mut calls, workspace)
         {
-            let _ = write_hook_runtime_error(
+            return write_hook_runtime_error(
                 HookErrorTarget {
-                    format: opts.format,
+                    format: self.format,
                     is_batch,
                     calls: &calls,
                 },
@@ -589,8 +663,6 @@ fn run_stream<W: Write>(
                 perf.finish(),
                 stdout,
             );
-            let _ = stdout.flush();
-            continue;
         }
         perf.record_phase("session", session_start.elapsed(), None);
         for call in calls.iter_mut() {
@@ -602,14 +674,12 @@ fn run_stream<W: Write>(
             is_batch,
             calls: &calls,
             workspace,
-            format: opts.format,
+            format: self.format,
             started: req_started,
         };
-        let _ = evaluate_and_write(&req, &mut eval_cache, perf, stdout);
-        let _ = stdout.flush();
+        self.eval_cache.set_ancestor_base(command_cwd);
+        evaluate_and_write(&req, &mut self.eval_cache, perf, stdout)
     }
-
-    RunOutcome { exit_code: 0 }
 }
 
 fn is_edit_tool_name(tool: &str) -> bool {
@@ -1219,34 +1289,37 @@ fn evaluate_and_write<W: Write>(
             }
             ("allow", "allow", None, Some(ctx_parts.join("\n")), None)
         } else if !deny_findings.is_empty() {
-            let mut escalated_notes: Vec<String> = Vec::new();
             let mut seen_law_ids: BTreeSet<&str> = BTreeSet::new();
-            for f in &deny_findings {
-                if !seen_law_ids.insert(f.law_id.as_str()) {
-                    continue;
+            let law_ids: Vec<_> = deny_findings
+                .iter()
+                .map(|f| f.law_id.as_str())
+                .filter(|id| seen_law_ids.insert(id))
+                .collect();
+            let persist_started = Instant::now();
+            let deny_counts = match record_denials((req.workspace_root)(), req.session_id, &law_ids)
+            {
+                Ok(counts) => counts,
+                Err(err) => {
+                    return write_hook_runtime_error(
+                        HookErrorTarget {
+                            format: req.format,
+                            is_batch,
+                            calls,
+                        },
+                        "session_state_error",
+                        err,
+                        req.started,
+                        perf.finish(),
+                        stdout,
+                    );
                 }
-                let deny_count =
-                    match record_denial((req.workspace_root)(), req.session_id, &f.law_id) {
-                        Ok(count) => count,
-                        Err(err) => {
-                            return write_hook_runtime_error(
-                                HookErrorTarget {
-                                    format: req.format,
-                                    is_batch,
-                                    calls,
-                                },
-                                "session_state_error",
-                                err,
-                                req.started,
-                                perf.finish(),
-                                stdout,
-                            );
-                        }
-                    };
+            };
+            perf.record_phase("hook.persist_denials", persist_started.elapsed(), None);
+            let mut escalated_notes: Vec<String> = Vec::new();
+            for (law_id, deny_count) in law_ids.into_iter().zip(deny_counts) {
                 if deny_count >= REPEAT_DENY_ESCALATION_THRESHOLD {
                     escalated_notes.push(format!(
-                        "Repeated denial ({deny_count}x for `{}` in this session): stop retrying this action, ask the user for guidance, or request a scoped approval via `lawgiver approve`.",
-                        f.law_id
+                        "Repeated denial ({deny_count}x for `{law_id}` in this session): stop retrying this action, ask the user for guidance, or request a scoped approval via `lawgiver approve`."
                     ));
                 }
             }

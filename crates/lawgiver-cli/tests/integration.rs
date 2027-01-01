@@ -4848,36 +4848,105 @@ fn write_stateful_hook_law(dir: &Path) {
 }
 
 #[test]
+fn hook_persists_all_denied_laws_in_one_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let repo = dir.path().join("repo");
+    let laws = dir.path().join("laws");
+    for path in [&home, &repo, &laws] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(
+        laws.join("denials.dl"),
+        r#"@law hook/command
+@lang hook
+violation("hook", 1, 1, Cmd) :- hook_command(_, Cmd), Cmd = "fixture".
+
+@law hook/binary
+@lang hook
+violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "fixture".
+"#,
+    )
+    .unwrap();
+    let input = dir.path().join("event.json");
+    fs::write(
+        &input,
+        r#"{"hook_event_name":"PreToolUse","session_id":"test","tool_name":"Bash","tool_input":{"command":"fixture"}}"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args([
+            "hook",
+            "-p",
+            laws.to_str().unwrap(),
+            "-f",
+            "json",
+            "-z",
+            "-i",
+        ])
+        .arg(&input)
+        .output()
+        .unwrap();
+    let response = parse_json(&String::from_utf8(out.stdout).unwrap());
+    let writes = response["perf"]["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|phase| phase["name"] == "hook.persist_denials")
+        .count();
+    let bucket = fs::read_dir(home.join(".lawgiver").join("state"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let state = parse_json(&fs::read_to_string(bucket.join("session-state.json")).unwrap());
+    assert_eq!(
+        (writes, &state["sessions"]["test"]["denyCounts"]),
+        (1, &serde_json::json!({"hook/command": 1, "hook/binary": 1}))
+    );
+}
+
+#[test]
 fn hook_allows_stateless_events_without_opening_session_state() {
+    use std::io::Write;
+    use std::process::Stdio;
+
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home-checkout");
     let laws = dir.path().join("hook-laws");
     write_inert_hook_law(&laws);
+    fs::write(laws.join("lawgiver.toml"), "[hooks]\naudit_log = true\n").unwrap();
     fs::create_dir(&home).unwrap();
     fs::write(home.join(".git"), "checkout").unwrap();
     let input = dir.path().join("event.json");
 
-    for event in ["PreToolUse", "PostToolUse"] {
-        fs::write(
-            &input,
-            serde_json::json!({
-                "hook_event_name": event,
-                "session_id": "stateless",
-                "tool_name": "Bash",
-                "tool_input": {"command": "cargo test"},
-                "tool_response": {"exit_code": 0}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let out = Command::new(bin())
-            .current_dir(&home)
+    let hook = || {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(&home)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
-            .args(["hook", "-p", &laws.to_string_lossy(), "-f", "json", "-i"])
-            .arg(&input)
-            .output()
-            .unwrap();
+            .args(["hook", "-p", laws.to_str().unwrap(), "-f", "json"]);
+        cmd
+    };
+    let mut ndjson = String::new();
+    for event in ["PreToolUse", "PostToolUse"] {
+        let payload = serde_json::json!({
+            "hook_event_name": event,
+            "session_id": "stateless",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"},
+            "tool_response": {"exit_code": 0}
+        })
+        .to_string();
+        fs::write(&input, &payload).unwrap();
+        ndjson.push_str(&payload);
+        ndjson.push('\n');
+        let out = hook().arg("-i").arg(&input).output().unwrap();
         let stdout = String::from_utf8(out.stdout).unwrap();
         let response = parse_json(&stdout);
         assert_eq!(
@@ -4885,7 +4954,36 @@ fn hook_allows_stateless_events_without_opening_session_state() {
             (Some(0), Some("allow")),
             "{event}: {stdout}"
         );
+        assert!(
+            !home.join(".lawgiver").exists(),
+            "{event} created user state"
+        );
     }
+
+    let mut child = hook()
+        .arg("-S")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ndjson.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{stdout}");
+    let decisions: Vec<_> = stdout
+        .lines()
+        .map(|line| parse_json(line)["data"]["decision"].clone())
+        .collect();
+    assert_eq!(decisions, ["allow", "allow"]);
+    assert!(
+        !home.join(".lawgiver").exists(),
+        "stream created user state"
+    );
 }
 
 #[test]

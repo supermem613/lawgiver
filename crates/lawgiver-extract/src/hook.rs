@@ -360,6 +360,9 @@ fn extract_single_tool_call(
     let base_dir = resolve_outer_base_dir(event_name, node, root_working_dir, base_dir_override);
     let effective_base_dir =
         resolve_effective_tool_dir(has_nested_input, input_obj, base_dir.as_deref());
+    let file_base_dir = effective_base_dir
+        .as_deref()
+        .or_else(|| base_dir_override.and_then(Path::to_str));
     let fallback_dirs: Vec<String> = possible_paths
         .iter()
         .filter_map(|p| resolve_candidate_dir(base_dir.as_deref(), p))
@@ -381,12 +384,8 @@ fn extract_single_tool_call(
         );
     } else if let Some(exec_tool) = input_obj.get("tool").and_then(Value::as_str) {
         if !exec_tool.trim().is_empty() {
-            let exec_args = extract_structured_exec_args(
-                &tool_name,
-                input_obj.get("args"),
-                effective_base_dir.as_deref(),
-                db,
-            );
+            let exec_args =
+                extract_structured_exec_args(&tool_name, input_obj.get("args"), file_base_dir, db);
             extract_structured_exec_facts(
                 &tool_name,
                 exec_tool,
@@ -435,7 +434,7 @@ fn extract_single_tool_call(
                     k,
                     v,
                     0,
-                    effective_base_dir.as_deref(),
+                    file_base_dir,
                     &mut flattened_count,
                     db,
                 );
