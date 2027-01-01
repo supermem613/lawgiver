@@ -29,7 +29,7 @@ Codex CLI:    .codex/hooks/lawgiver/laws
 | **Claude Code** | `lawgiver hook -p <laws-dir> -f claude` | Set the command hook to `lawgiver-hook request <endpoint>`. |
 | **Codex CLI** | `lawgiver hook -p <laws-dir> -f codex`; review the definition in `/hooks`. | Set the command hook to `lawgiver-hook request <endpoint>` and review it again. |
 
-Install the worker from the separate `lawgiver-hook-*` archive (`v1.2.0` or later) or run `cargo install --path crates/lawgiver-hook --locked` from the Lawgiver checkout. The standard CLI installers do not install it. For a command relay, start `lawgiver-hook serve <endpoint> -p <laws-dir>` first. Use a local pipe name on Windows or an absolute Unix socket path in a private directory. Wait for `ready` before testing the relay.
+Install the worker from the separate `lawgiver-hook-*` archive (`v1.2.0` or later) or run `cargo install --path crates/lawgiver-hook --locked` from the Lawgiver checkout. The standard CLI installers do not install it. For a command relay, start `lawgiver-hook serve <endpoint> -p <laws-dir>` first, with `-f codex` and a separate endpoint for Codex. Use a local pipe name on Windows or an absolute Unix socket path in a private directory. Wait for `ready` before testing the relay.
 
 The resident worker keeps the selected policy in memory. It applies detected additions, edits, and removals on the next event. The older `lawgiver hook -S -p <laws-dir>` stream remains available. Do not register both the one-shot and resident modes for the same event.
 

@@ -151,6 +151,11 @@ fn verify_reply(output: &Value, event: &str) -> io::Result<()> {
                             })
                         })
                 }
+                (event, Some(name), Some(fields))
+                    if event != "PermissionRequest" && name == event && event != "PreToolUse" =>
+                {
+                    fields.len() == 2 && specific["additionalContext"].is_string()
+                }
                 (event, Some("PreToolUse"), Some(fields)) if event != "PermissionRequest" => {
                     fields.iter().all(|(key, value)| match key.as_str() {
                         "hookEventName" => true,

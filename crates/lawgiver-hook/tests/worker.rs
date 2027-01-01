@@ -284,6 +284,69 @@ violation("<hook>", 1, 1, Text) :- shell_arg(_, _, _, Text), Text = "private fix
     }
 }
 
+#[test]
+fn codex_worker_denies_instead_of_asking_and_names_each_event() {
+    let root = private_root();
+    let root = root.path();
+    let policies = root.join("codex-laws");
+    fs::create_dir(&policies).unwrap();
+    fs::write(
+        policies.join("decisions.dl"),
+        r#"@law hook/ask
+@decision ask
+@lang hook
+violation("<hook>", 1, 1, Cmd) :- hook_command(_, Cmd), Cmd = "ask-first".
+
+@law hook/deny
+@lang hook
+violation("<hook>", 1, 1, Cmd) :- hook_command(_, Cmd), Cmd = "never".
+"#,
+    )
+    .unwrap();
+    let endpoint = endpoint(root);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lawgiver-hook"))
+        .current_dir(root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .arg("serve")
+        .arg(&endpoint)
+        .arg("-p")
+        .arg(&policies)
+        .args(["-f", "codex"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let replies = BufReader::new(child.stdout.take().unwrap());
+    let mut worker = Worker { child, replies };
+    let mut ready = String::new();
+    worker.replies.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim(), "ready");
+
+    for (event, command, decision) in [
+        ("PreToolUse", "ask-first", Some("deny")),
+        ("PostToolUse", "never", None),
+    ] {
+        let out = request_payload(
+            root,
+            &endpoint,
+            serde_json::json!({
+                "hook_event_name": event,
+                "tool_name": "Bash",
+                "tool_input": {"command": command}
+            }),
+        );
+        assert!(out.status.success(), "{out:?}");
+        let output: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let specific = &output["hookSpecificOutput"];
+        assert_eq!(specific["hookEventName"], event, "{output}");
+        assert_eq!(
+            specific["permissionDecision"].as_str(),
+            decision,
+            "{output}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn command_hook_rejects_a_shared_socket_directory() {

@@ -4826,6 +4826,110 @@ fn hook_home_lifecycle_shares_state_across_aliases() {
     }
 }
 
+/// Codex reports an error for `ask` and then runs the command, so Lawgiver must deny.
+#[test]
+fn codex_denies_where_the_host_cannot_ask_and_events_keep_their_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let laws = dir.path().join("laws");
+    fs::create_dir_all(home.join(".sd")).unwrap();
+    fs::create_dir_all(&laws).unwrap();
+    fs::write(
+        laws.join("decisions.dl"),
+        r#"@law hook/ask-deploy
+@decision ask
+@locked true
+@message "Confirm the deployment."
+@lang hook
+violation("<hook>", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "deploy".
+
+@law hook/deny-wipe
+@message "Wiping is blocked."
+@lang hook
+violation("<hook>", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "wipe".
+"#,
+    )
+    .unwrap();
+    let input = dir.path().join("event.json");
+    let run = |args: &[&str]| {
+        let out = Command::new(bin())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .arg("-C")
+            .arg(&home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        parse_json(&String::from_utf8(out.stdout).unwrap())
+    };
+    let hook = |format: &str, event: &str, command: &str| {
+        fs::write(
+            &input,
+            serde_json::json!({
+                "hook_event_name": event,
+                "session_id": "test",
+                "cwd": home,
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "tool_response": {"exit_code": 0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        run(&[
+            "hook",
+            "-p",
+            &laws.to_string_lossy(),
+            "-f",
+            format,
+            "-i",
+            &input.to_string_lossy(),
+        ])["hookSpecificOutput"]
+            .clone()
+    };
+
+    let claude = hook("claude", "PreToolUse", "deploy prod");
+    assert_eq!(claude["permissionDecision"], "ask", "{claude}");
+    let codex = hook("codex", "PreToolUse", "deploy prod");
+    assert_eq!(codex["permissionDecision"], "deny", "{codex}");
+    let reason = codex["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("hook/ask-deploy"), "{reason}");
+    assert!(reason.contains("lawgiver approve"), "{reason}");
+
+    for format in ["claude", "codex"] {
+        // The host shows its own prompt for this event.
+        let permission = hook(format, "PermissionRequest", "deploy prod");
+        assert!(permission.is_null(), "{format}: {permission}");
+        // The command already ran, so there is nothing left to confirm or deny.
+        let asked = hook(format, "PostToolUse", "deploy prod");
+        assert!(asked.is_null(), "{format}: {asked}");
+        let denied = hook(format, "PostToolUse", "wipe disk");
+        assert_eq!(denied["hookEventName"], "PostToolUse", "{format}: {denied}");
+        assert!(denied["permissionDecision"].is_null(), "{format}: {denied}");
+        assert!(
+            denied["additionalContext"]
+                .as_str()
+                .is_some_and(|context| context.contains("hook/deny-wipe")),
+            "{format}: {denied}"
+        );
+    }
+
+    run(&[
+        "approve",
+        "-l",
+        "hook/ask-deploy",
+        "-c",
+        "deploy",
+        "-u",
+        "1",
+    ]);
+    let approved = hook("codex", "PreToolUse", "deploy prod");
+    assert!(approved["permissionDecision"].is_null(), "{approved}");
+    let used = hook("codex", "PreToolUse", "deploy prod");
+    assert_eq!(used["permissionDecision"], "deny", "{used}");
+}
+
 fn write_inert_hook_law(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     fs::write(

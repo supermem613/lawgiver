@@ -100,10 +100,12 @@ Install `lawgiver-hook` from the separate worker archive in [GitHub Releases](ht
 ```powershell
 cargo install --path crates\lawgiver-hook --locked
 lawgiver-hook -V
-lawgiver-hook serve personal -p "C:\absolute\path\laws"
+lawgiver-hook serve personal -p "C:\absolute\path\laws" -f claude
 ```
 
 On Windows, `personal` is a local pipe name for your user account. On Unix, replace it with an absolute socket path in a directory that you own and that only you can access. Use a short path such as `/run/user/<uid>/lawgiver/hook.sock`. Create the directory with mode `0700` before starting the worker.
+
+Start the worker with `-f codex` for Codex, and use a separate endpoint for each host. Codex cannot ask for confirmation in `PreToolUse`, so that format denies instead.
 
 After the worker prints `ready`, set the Claude Code or Codex command hook to `lawgiver-hook request personal` (use the same socket path on Unix). The relay reads one event from stdin and returns the normal host response. It uses the invocation directory for relative paths and session state. If it cannot get a valid response, it exits `2` without retrying evaluation. Hosts treat this as a block for `PreToolUse`, not for events whose actions already ran. The launcher must be installed and on `PATH` before you configure it.
 

@@ -93,7 +93,9 @@ timeout = 10
     }
   }
   ```
-- **`PermissionRequest` allow**: `{}`.
+- **`PreToolUse` with `@decision ask`**: the same `deny` output. Codex does not support `ask`: it reports an error and runs the command. The reason tells the agent to ask the user, who can allow the action with `lawgiver approve`.
+- **`PermissionRequest` allow**: `{}`. A law with `@decision ask` also returns `{}` because Codex already prompts the user.
+- **Other events, such as `PostToolUse`**: `hookSpecificOutput` with the name of the event and `additionalContext` only. The action already ran, so a law with `@decision ask` returns `{}`.
 - **`PermissionRequest` deny**:
   ```json
   {
@@ -107,7 +109,7 @@ timeout = 10
   }
   ```
 - **`Stop` allow / block**: `{}` on allow, or `{"decision":"block","reason":"..."}` on block (driven by `session_edited` and `session_test_run` tracked across `SessionStart` and `PostToolUse`).
-- **`@decision ask|warn`, `@severity shadow`, and `lawgiver approve`**: Laws can prompt instead of blocking, log silently to `~/.lawgiver/state/<worktree-hash>/shadow.jsonl`, or honor time-boxed approvals granted with `lawgiver approve`.
+- **`@decision ask|warn`, `@severity shadow`, and `lawgiver approve`**: Laws can warn, block until the user approves, log silently to `~/.lawgiver/state/<worktree-hash>/shadow.jsonl`, or honor time-boxed approvals granted with `lawgiver approve`.
 - **Fail-closed safety**: Syntax errors or unreadable `.dl` files produce a `deny` `hookSpecificOutput` response with exit `0` rather than allowing execution.
 
 ## Writing Portable Laws Across Codex, Claude, and Copilot

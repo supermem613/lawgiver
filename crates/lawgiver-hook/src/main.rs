@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use lawgiver_cli::args::{parse_cli, CliAction, CommandSpec, GlobalOpts, HookOpts};
+use lawgiver_cli::args::{parse_cli, CliAction, CommandSpec, GlobalOpts, HookFormat, HookOpts};
 
 #[cfg(windows)]
 #[global_allocator]
@@ -14,7 +14,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "\
 Usage:
   lawgiver-hook stream -p <laws-dir> [-f copilot|claude|codex|json]
-  lawgiver-hook serve <endpoint> -p <laws-dir>
+  lawgiver-hook serve <endpoint> -p <laws-dir> [-f claude|codex]
   lawgiver-hook request <endpoint>
 
 Use a local pipe name on Windows or an absolute socket path in a private directory on Unix.";
@@ -86,7 +86,9 @@ fn stream(args: impl Iterator<Item = String>) -> Result<u8, String> {
 fn serve(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let endpoint = args.next().ok_or(USAGE)?;
     let (mut opts, global) = parse_worker_args(args)?;
-    opts.format = lawgiver_cli::args::HookFormat::Claude;
+    if opts.format != HookFormat::Codex {
+        opts.format = HookFormat::Claude;
+    }
     let cwd = worker_cwd(&global)?;
     let mut worker = policy::worker(&opts, &global, &cwd)?;
     runtime()?

@@ -54,6 +54,7 @@ In `-f claude` mode, `lawgiver hook -p <laws-dir>` exits `0` and emits the exact
 
 - **`PreToolUse` allow / warn**: `{}` on clean allow (never bypassing normal operator confirmation prompts), or `additionalContext` without denial for `@decision warn`.
 - **`PreToolUse` ask**: `hookSpecificOutput` with `"permissionDecision": "ask"` when a law sets `@decision ask`.
+- **Other events, such as `PostToolUse`**: `hookSpecificOutput` with the name of the event and `additionalContext` only.
 - **`PreToolUse` deny**:
   ```json
   {

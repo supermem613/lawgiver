@@ -127,6 +127,7 @@ pub struct InitOpts {
 pub enum HookFormat {
     Copilot,
     Claude,
+    Codex,
     Json,
 }
 
@@ -602,7 +603,8 @@ fn parse_hook(args: &[String], global: &mut GlobalOpts) -> Result<CommandSpec, M
                 let v = take_value(args, &mut i, "-f", Some("hook"))?;
                 opts.format = match v.as_str() {
                     "copilot" => HookFormat::Copilot,
-                    "claude" | "codex" => HookFormat::Claude,
+                    "claude" => HookFormat::Claude,
+                    "codex" => HookFormat::Codex,
                     "json" => HookFormat::Json,
                     other => {
                         return Err(MatrixError {

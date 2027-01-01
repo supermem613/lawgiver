@@ -52,17 +52,17 @@ struct PermissionDecision {
     feedback: Option<String>,
 }
 
-/// Claude Code / Codex CLI `hookSpecificOutput` envelope for `PreToolUse`.
+/// Claude Code / Codex CLI `hookSpecificOutput` envelope for tool and session events.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ClaudePreToolEnvelope {
-    hook_specific_output: ClaudePreToolOutput,
+struct ClaudeEventEnvelope {
+    hook_specific_output: ClaudeEventOutput,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ClaudePreToolOutput {
-    hook_event_name: &'static str,
+struct ClaudeEventOutput {
+    hook_event_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     permission_decision: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +135,39 @@ fn is_permission_request(is_batch: bool, calls: &[ExtractedHookCall]) -> bool {
 
 fn is_stop_event(is_batch: bool, calls: &[ExtractedHookCall]) -> bool {
     !is_batch && calls.first().is_some_and(|c| c.event_name == "Stop")
+}
+
+/// Build the answer for an event other than `PermissionRequest` and `Stop`. Hosts reject an
+/// answer that names another event, and only `PreToolUse` accepts a permission decision.
+fn claude_event_output(
+    calls: &[ExtractedHookCall],
+    permission_decision: Option<&'static str>,
+    reason: Option<String>,
+    additional_context: Option<String>,
+) -> ClaudeEventOutput {
+    let event = calls
+        .first()
+        .map_or("PreToolUse", |call| call.event_name.as_str());
+    if event == "PreToolUse" {
+        return ClaudeEventOutput {
+            hook_event_name: event.to_owned(),
+            permission_decision,
+            permission_decision_reason: reason,
+            additional_context,
+        };
+    }
+    let mut context: Vec<String> = Vec::new();
+    for part in [reason, additional_context].into_iter().flatten() {
+        if !context.iter().any(|known| known.contains(&part)) {
+            context.push(part);
+        }
+    }
+    ClaudeEventOutput {
+        hook_event_name: event.to_owned(),
+        permission_decision: None,
+        permission_decision_reason: None,
+        additional_context: (!context.is_empty()).then(|| context.join("\n")),
+    }
 }
 
 fn write_copilot_error_denial<W: Write>(
@@ -213,9 +246,9 @@ fn write_claude_error_denial<W: Write>(
         let _ = stdout.flush();
         return RunOutcome { exit_code: 0 };
     }
-    let host = ClaudePreToolEnvelope {
-        hook_specific_output: ClaudePreToolOutput {
-            hook_event_name: "PreToolUse",
+    let host = ClaudeEventEnvelope {
+        hook_specific_output: ClaudeEventOutput {
+            hook_event_name: "PreToolUse".to_owned(),
             permission_decision: Some("deny"),
             permission_decision_reason: Some(reason),
             additional_context: None,
@@ -253,7 +286,9 @@ fn write_host_error_denial<W: Write>(
         return RunOutcome { exit_code: 0 };
     }
     match format {
-        HookFormat::Claude => write_claude_error_denial(is_batch, calls, reason, stdout),
+        HookFormat::Claude | HookFormat::Codex => {
+            write_claude_error_denial(is_batch, calls, reason, stdout)
+        }
         _ => write_copilot_error_denial(is_batch, calls, reason, stdout),
     }
 }
@@ -273,7 +308,7 @@ fn write_hook_runtime_error<W: Write>(
     stdout: &mut W,
 ) -> RunOutcome {
     match target.format {
-        HookFormat::Copilot | HookFormat::Claude => {
+        HookFormat::Copilot | HookFormat::Claude | HookFormat::Codex => {
             write_host_error_denial(target.format, target.is_batch, target.calls, err, stdout)
         }
         HookFormat::Json => write_err("hook", code, err, None, started, perf, stdout),
@@ -372,13 +407,15 @@ pub fn run<W: Write>(
         Ok(w) => w,
         Err(err) => {
             return match opts.format {
-                HookFormat::Copilot | HookFormat::Claude => write_host_error_denial(
-                    opts.format,
-                    is_batch,
-                    &calls,
-                    format!("Lawgiver hook law load failed (fail-closed): {err}"),
-                    stdout,
-                ),
+                HookFormat::Copilot | HookFormat::Claude | HookFormat::Codex => {
+                    write_host_error_denial(
+                        opts.format,
+                        is_batch,
+                        &calls,
+                        format!("Lawgiver hook law load failed (fail-closed): {err}"),
+                        stdout,
+                    )
+                }
                 HookFormat::Json => write_err(
                     "hook",
                     "law_load_error",
@@ -582,13 +619,15 @@ impl HookWorker {
             Ok(v) => v,
             Err(err) => {
                 return match self.format {
-                    HookFormat::Copilot | HookFormat::Claude => write_host_error_denial(
-                        self.format,
-                        false,
-                        &[],
-                        format!("Lawgiver hook invalid JSON payload (fail-closed): {err}"),
-                        stdout,
-                    ),
+                    HookFormat::Copilot | HookFormat::Claude | HookFormat::Codex => {
+                        write_host_error_denial(
+                            self.format,
+                            false,
+                            &[],
+                            format!("Lawgiver hook invalid JSON payload (fail-closed): {err}"),
+                            stdout,
+                        )
+                    }
                     HookFormat::Json => write_err(
                         "hook",
                         "invalid_json",
@@ -1115,13 +1154,15 @@ fn evaluate_and_write<W: Write>(
                 Err(err) => {
                     let msg = format!("{}: {err}", loaded.program.id);
                     return match req.format {
-                        HookFormat::Copilot | HookFormat::Claude => write_host_error_denial(
-                            req.format,
-                            is_batch,
-                            calls,
-                            format!("Lawgiver hook law evaluation failed (fail-closed): {msg}"),
-                            stdout,
-                        ),
+                        HookFormat::Copilot | HookFormat::Claude | HookFormat::Codex => {
+                            write_host_error_denial(
+                                req.format,
+                                is_batch,
+                                calls,
+                                format!("Lawgiver hook law evaluation failed (fail-closed): {msg}"),
+                                stdout,
+                            )
+                        }
                         HookFormat::Json => write_err(
                             "hook",
                             "law_eval_error",
@@ -1360,6 +1401,19 @@ fn evaluate_and_write<W: Write>(
             ("allow", "allow", None, None, None)
         };
 
+    // Codex rejects `ask` for `PreToolUse` and then runs the command, so deny instead.
+    // For `PermissionRequest`, Codex already prompts the user.
+    let (decision, permission_decision, reason) = if req.format == HookFormat::Codex
+        && decision == "ask"
+        && event_name == "PreToolUse"
+    {
+        let note = "Codex hooks cannot ask for confirmation, so Lawgiver blocks this action. Ask the user. They can allow it with `lawgiver approve`.";
+        let reason = reason.map_or_else(|| note.to_owned(), |text| format!("{text} {note}"));
+        ("block", "deny", Some(reason))
+    } else {
+        (decision, permission_decision, reason)
+    };
+
     if workspace.config.hooks.audit_log
         && (decision != "allow" || approved_by.is_some() || !findings.is_empty())
     {
@@ -1465,7 +1519,7 @@ fn evaluate_and_write<W: Write>(
             }
             RunOutcome { exit_code: 0 }
         }
-        HookFormat::Claude => {
+        HookFormat::Claude | HookFormat::Codex => {
             // Claude Code and Codex CLI share the `hookSpecificOutput` protocol with exit 0.
             // On clean allow, emit `{}` rather than forcing `permissionDecision: "allow"` so
             // normal host permission prompts are never bypassed.
@@ -1507,19 +1561,22 @@ fn evaluate_and_write<W: Write>(
                 } else {
                     let _ = writeln!(stdout, "{{}}");
                 }
+            } else if decision == "ask" && event_name != "PreToolUse" {
+                // The action already ran, so there is nothing left to confirm.
+                let _ = writeln!(stdout, "{{}}");
             } else {
                 let claude_perm = match decision {
                     "block" => Some("deny"),
                     "ask" => Some("ask"),
                     _ => None,
                 };
-                let host = ClaudePreToolEnvelope {
-                    hook_specific_output: ClaudePreToolOutput {
-                        hook_event_name: "PreToolUse",
-                        permission_decision: claude_perm,
-                        permission_decision_reason: reason,
+                let host = ClaudeEventEnvelope {
+                    hook_specific_output: claude_event_output(
+                        calls,
+                        claude_perm,
+                        reason,
                         additional_context,
-                    },
+                    ),
                 };
                 let _ = writeln!(
                     stdout,
