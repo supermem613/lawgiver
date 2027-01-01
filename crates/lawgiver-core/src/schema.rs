@@ -14,7 +14,7 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const BASELINE_SCHEMA_VERSION: u32 = 2;
 /// Current supported schema version for `.lawgiver/approvals.json` (`schemaVersion: 1`).
 pub const APPROVALS_SCHEMA_VERSION: u32 = 1;
-/// Current supported schema version for `session-state.json` (`schemaVersion: 1`).
+/// Current supported schema version for hook session files (`schemaVersion: 1`).
 pub const SESSION_STATE_SCHEMA_VERSION: u32 = 1;
 /// Current supported schema version for `shadow.jsonl` records (`schemaVersion: 1`).
 pub const SHADOW_LOG_SCHEMA_VERSION: u32 = 1;

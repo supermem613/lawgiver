@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use lawgiver_cli::run_with_io;
-use lawgiver_cli::session::{session_state_path, shadow_log_path};
+use lawgiver_cli::session::{session_state_path, shadow_log_path, shared_session_state_path};
 use serde_json::Value;
 
 fn bin() -> &'static str {
@@ -20,6 +20,17 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
         String::from_utf8(stdout).expect("utf8 stdout"),
         String::from_utf8(stderr).expect("utf8 stderr"),
     )
+}
+
+/// The state file of one session in a worktree's state directory.
+fn session_store(bucket: &Path, session_id: &str) -> serde_json::Value {
+    let files: Vec<_> = fs::read_dir(bucket.join("sessions"))
+        .unwrap_or_else(|err| panic!("missing state in {bucket:?}: {err}"))
+        .map(|entry| parse_json(&fs::read_to_string(entry.unwrap().path()).unwrap()))
+        .filter(|store| store["sessions"].get(session_id).is_some())
+        .collect();
+    assert_eq!(files.len(), 1, "{session_id} in {bucket:?}");
+    files.into_iter().next().unwrap()
 }
 
 fn parse_json(raw: &str) -> Value {
@@ -2999,9 +3010,8 @@ fn ordered_session_events_require_a_fresh_completed_run() {
         .next()
         .unwrap()
         .unwrap()
-        .path()
-        .join("session-state.json");
-    let history = parse_json(&fs::read_to_string(&state).unwrap());
+        .path();
+    let history = session_store(&state, "s");
     let events = history["sessions"]["s"]["events"].as_array().unwrap();
     assert_eq!(events.last().unwrap()["event"], "PostToolUse");
     assert_eq!(events.last().unwrap()["callId"], "fresh");
@@ -3732,105 +3742,114 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         );
     }
 
-    // 8. Future `session-state.json` fails doctor, fails closed in hooks (blocking Stop /
-    //    returning error in json format), and is never clobbered.
-    let session_file = session_state_path(root);
-    fs::create_dir_all(session_file.parent().expect("session state parent"))
-        .expect("create session state parent");
-    let future_session_raw = r#"{"schema_version": 2, "sessions": {}}"#;
-    fs::write(&session_file, future_session_raw).expect("write future session");
-
-    let (d_code, d_out, _) = run_cli(&["-C", &root_s, "doctor"]);
-    assert_eq!(
-        d_code, 2,
-        "doctor must flag incompatible artifacts:\n{d_out}"
-    );
-    let d_json = parse_json(&d_out);
-    assert_eq!(d_json["data"]["healthy"], false);
-    let artifact_check = d_json["data"]["checks"]
-        .as_array()
-        .expect("checks")
-        .iter()
-        .find(|c| c["name"] == "artifact_schemas")
-        .expect("artifact_schemas check");
-    assert_eq!(artifact_check["ok"], false);
-
-    // Stop hook must fail closed (block), NOT silently evaluate against empty session history.
-    write_stateful_hook_law(&laws_dir);
-    let stop_in = root.join("stop.json");
-    fs::write(&stop_in, r#"{"session_id":"s1","hook_event_name":"Stop"}"#)
-        .expect("write stop hook");
-    let (hs_code, hs_out, _) = run_cli(&[
-        "-C",
-        &root_s,
-        "hook",
-        "-p",
-        &laws_dir.to_string_lossy(),
-        "-f",
-        "claude",
-        "-i",
-        &stop_in.to_string_lossy(),
-    ]);
-    assert_eq!(
-        hs_code, 0,
-        "host hook returns 0 with block envelope:\n{hs_out}"
-    );
-    assert_eq!(
-        parse_json(&hs_out)["decision"],
-        "block",
-        "Stop hook must block on incompatible session-state.json:\n{hs_out}"
-    );
-    assert!(hs_out.contains("upgrade lawgiver"));
-
-    let (hj_code, hj_out, _) = run_cli(&[
-        "-C",
-        &root_s,
-        "hook",
-        "-p",
-        &laws_dir.to_string_lossy(),
-        "-f",
-        "json",
-        "-i",
-        &stop_in.to_string_lossy(),
-    ]);
-    assert_eq!(
-        hj_code, 2,
-        "hook -f json must exit 2 on incompatible session-state:\n{hj_out}"
-    );
-
-    // Triggering SessionStart must NOT overwrite future session-state.json.
+    // 8. A future session file, or a future shared `session-state.json`, fails doctor, fails closed
+    //    in hooks (blocking Stop / returning error in json format), and is never clobbered.
     let hook_in = root.join("session-start.json");
     fs::write(
         &hook_in,
         r#"{"session_id":"s1","hook_event_name":"SessionStart"}"#,
     )
     .expect("write hook input");
-    let (h_code, h_out, _) = run_cli(&[
-        "-C",
-        &root_s,
-        "hook",
-        "-p",
-        &laws_dir.to_string_lossy(),
-        "-f",
-        "claude",
-        "-i",
-        &hook_in.to_string_lossy(),
-    ]);
-    assert_eq!(h_code, 0);
-    assert!(
-        h_out.contains("deny") && h_out.contains("upgrade lawgiver"),
-        "SessionStart must fail closed on future session-state.json:\n{h_out}"
-    );
-    assert_eq!(
-        fs::read_to_string(&session_file).expect("read future session"),
-        future_session_raw,
-        "future session-state.json must not be clobbered"
-    );
+    for session_file in [
+        session_state_path(root, "s1"),
+        shared_session_state_path(root),
+    ] {
+        fs::create_dir_all(session_file.parent().expect("session state parent"))
+            .expect("create session state parent");
+        let future_session_raw = r#"{"schema_version": 2, "sessions": {}}"#;
+        fs::write(&session_file, future_session_raw).expect("write future session");
+
+        let (d_code, d_out, _) = run_cli(&["-C", &root_s, "doctor"]);
+        assert_eq!(
+            d_code, 2,
+            "doctor must flag incompatible artifacts:\n{d_out}"
+        );
+        let d_json = parse_json(&d_out);
+        assert_eq!(d_json["data"]["healthy"], false);
+        let artifact_check = d_json["data"]["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|c| c["name"] == "artifact_schemas")
+            .expect("artifact_schemas check");
+        assert_eq!(artifact_check["ok"], false);
+        let file_name = session_file.file_name().unwrap().to_string_lossy();
+        assert!(
+            artifact_check.to_string().contains(&*file_name),
+            "doctor must name {file_name}:\n{d_out}"
+        );
+
+        // Stop hook must fail closed (block), NOT silently evaluate against empty session history.
+        write_stateful_hook_law(&laws_dir);
+        let stop_in = root.join("stop.json");
+        fs::write(&stop_in, r#"{"session_id":"s1","hook_event_name":"Stop"}"#)
+            .expect("write stop hook");
+        let (hs_code, hs_out, _) = run_cli(&[
+            "-C",
+            &root_s,
+            "hook",
+            "-p",
+            &laws_dir.to_string_lossy(),
+            "-f",
+            "claude",
+            "-i",
+            &stop_in.to_string_lossy(),
+        ]);
+        assert_eq!(
+            hs_code, 0,
+            "host hook returns 0 with block envelope:\n{hs_out}"
+        );
+        assert_eq!(
+            parse_json(&hs_out)["decision"],
+            "block",
+            "Stop hook must block on incompatible session-state.json:\n{hs_out}"
+        );
+        assert!(hs_out.contains("upgrade lawgiver"));
+
+        let (hj_code, hj_out, _) = run_cli(&[
+            "-C",
+            &root_s,
+            "hook",
+            "-p",
+            &laws_dir.to_string_lossy(),
+            "-f",
+            "json",
+            "-i",
+            &stop_in.to_string_lossy(),
+        ]);
+        assert_eq!(
+            hj_code, 2,
+            "hook -f json must exit 2 on incompatible session-state:\n{hj_out}"
+        );
+
+        // Triggering SessionStart must NOT overwrite future session-state.json.
+        let (h_code, h_out, _) = run_cli(&[
+            "-C",
+            &root_s,
+            "hook",
+            "-p",
+            &laws_dir.to_string_lossy(),
+            "-f",
+            "claude",
+            "-i",
+            &hook_in.to_string_lossy(),
+        ]);
+        assert_eq!(h_code, 0);
+        assert!(
+            h_out.contains("deny") && h_out.contains("upgrade lawgiver"),
+            "SessionStart must fail closed on future session-state.json:\n{h_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(&session_file).expect("read future session"),
+            future_session_raw,
+            "future session-state.json must not be clobbered"
+        );
+        fs::remove_file(&session_file).expect("rm session");
+    }
 
     // 9. Shadow log (`shadow.jsonl`): omitted schemaVersion is accepted as v1; future
     //    schemaVersion fails doctor and blocks shadow append without modifying the file.
     fs::remove_file(&approvals_file).expect("rm approvals");
-    fs::remove_file(&session_file).expect("rm session");
     fs::write(
         laws_dir.join("shadow.dl"),
         "@schema 1\n@law demo/shadow\n@severity shadow\n@lang hook\nviolation(\"<hook>\", 1, 1, Cmd) :- hook_command(_, Cmd), contains(Cmd, \"echo shadow\").\n",
@@ -3924,9 +3943,10 @@ fn artifact_schema_versions_are_exposed_validated_and_fail_closed() {
         &hook_in.to_string_lossy(),
     ]);
     assert_eq!(h2_code, 0, "hook SessionStart 2 failed: {h2_err}\n{h2_out}");
-    let fresh_session: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&session_file).expect("read fresh session"))
-            .expect("parse fresh session");
+    let fresh_session: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(session_state_path(root, "s1")).expect("read fresh session"),
+    )
+    .expect("parse fresh session");
     assert_eq!(fresh_session["schemaVersion"], 1);
 
     let (d2_code, d2_out, _) = run_cli(&["-C", &root_s, "doctor"]);
@@ -4732,7 +4752,7 @@ fn hook_session_keeps_linked_worktrees_clean_and_separate() {
     let mut runs = Vec::new();
     for worktree in fs::read_dir(home.join(".lawgiver").join("state")).unwrap() {
         let path = worktree.unwrap().path();
-        let store = parse_json(&fs::read_to_string(path.join("session-state.json")).unwrap());
+        let store = session_store(&path, "same");
         let run = &store["sessions"]["same"]["testRuns"][0]["command"];
         runs.push(run.as_str().unwrap().to_owned());
         assert!(fs::read_to_string(path.join("shadow.jsonl"))
@@ -4816,8 +4836,8 @@ fn hook_home_lifecycle_shares_state_across_aliases() {
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(buckets.len(), 1, "aliases must share canonical state");
-    let store = parse_json(&fs::read_to_string(buckets[0].join("session-state.json")).unwrap());
     for format in ["claude", "codex"] {
+        let store = session_store(&buckets[0], format);
         assert_eq!(
             store["sessions"][format]["testRuns"][0]["command"],
             "cargo test"
@@ -5008,7 +5028,7 @@ violation("hook", 1, 1, Bin) :- shell_cmd(_, _, Bin, _, _), Bin = "fixture".
         .unwrap()
         .unwrap()
         .path();
-    let state = parse_json(&fs::read_to_string(bucket.join("session-state.json")).unwrap());
+    let state = session_store(&bucket, "test");
     assert_eq!(
         (writes, &state["sessions"]["test"]["denyCounts"]),
         (1, &serde_json::json!({"hook/command": 1, "hook/binary": 1}))
@@ -5138,9 +5158,7 @@ fn hook_home_global_soda_storage_does_not_merge_workspaces() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     let mut runs = Vec::new();
     for entry in fs::read_dir(home.join(".lawgiver").join("state")).unwrap() {
-        let state = entry.unwrap().path().join("session-state.json");
-        assert!(state.is_file(), "missing state at {state:?}: {stdout}");
-        let store = parse_json(&fs::read_to_string(state).unwrap());
+        let store = session_store(&entry.unwrap().path(), "same");
         runs.push(
             store["sessions"]["same"]["testRuns"][0]["command"]
                 .as_str()

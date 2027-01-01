@@ -76,7 +76,7 @@ Every hook payload is extracted into eleven neutral relations:
 
 - `hook_event(EventName, ToolName)`, `hook_command(ToolName, Command)`, `hook_path(ToolName, Path)`, `hook_arg(ToolName, Key, Value)`, `hook_target_dir(ToolName, Dir)`: Tracks tool-level `cwd` overrides, outer `workingDirectory`, `possiblePaths`, and lexical shell segments (`cd`, `chdir`, `sl`, `pushd`, `Set-Location`, `-C <dir>`).
 - `shell_cmd(ToolName, SegmentId, Binary, Depth, Wrapper)`, `shell_arg(ToolName, SegmentId, Index, Value)`, `shell_io(ToolName, SegmentId, Kind, Target)`, `shell_opaque(ToolName, Reason, Snippet)`: Bypass-resistant shell lexer that normalizes quotes, backslashes, ANSI-C strings, path-qualified binaries, wrappers (`sudo`, `env`, `timeout`, `xargs`), nested `sh -c`/`bash -lc`/`pwsh -c`, subshells, pipes, and opaque constructs (`eval`, base64-to-shell pipes, dynamic binaries).
-- `session_edited(SessionId, File)` and `session_test_run(SessionId, Command, Status)`: Tracked in `~/.lawgiver/state/<worktree-hash>/session-state.json` when a selected law uses session history. The hook does not open the session store for clean tool calls that need no session facts.
+- `session_edited(SessionId, File)` and `session_test_run(SessionId, Command, Status)`: Tracked in `~/.lawgiver/state/<worktree-hash>/sessions/<session-hash>.json` when a selected law uses session history. The hook does not open the session store for clean tool calls that need no session facts.
 
 Combine `hook_target_dir` with `ancestor_has(Dir, RelMarker)` and `@context` to write repository-marker guardrails that work identically across `PreToolUse`, `atrium-run`, and `PermissionRequest` while staying fast via `EvalCache`:
 

@@ -18,8 +18,8 @@ use crate::commands::baseline::{load_baseline_snapshot, DEFAULT_BASELINE_PATH};
 use crate::commands::{build_registry, resolve_cache_dir, write_ok};
 use crate::perf::PerfCollector;
 use crate::session::{
-    load_session_store_checked, session_state_path, shadow_log_path, shadow_scan_log_path,
-    validate_shadow_log, validate_shadow_scan_log,
+    shadow_log_path, shadow_scan_log_path, validate_session_state, validate_shadow_log,
+    validate_shadow_scan_log,
 };
 use crate::{RunOutcome, VERSION};
 
@@ -249,13 +249,9 @@ fn check_persisted_artifacts(cwd: &Path) -> (usize, Vec<String>) {
         }
     }
 
-    let session_state = session_state_path(cwd);
-    if session_state.is_file() {
-        checked += 1;
-        if let Err(err) = load_session_store_checked(cwd) {
-            errors.push(err);
-        }
-    }
+    let (session_files, session_errors) = validate_session_state(cwd);
+    checked += session_files;
+    errors.extend(session_errors);
 
     let shadow_log = shadow_log_path(cwd);
     if shadow_log.is_file() {

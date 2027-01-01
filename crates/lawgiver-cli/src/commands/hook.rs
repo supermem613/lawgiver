@@ -29,8 +29,8 @@ use crate::commands::{raw_to_finding, write_err};
 use crate::envelope::elapsed_ms;
 use crate::perf::{duration_ms, LawTiming, PerfCollector, PerfMode, PerfTrace};
 use crate::session::{
-    append_hook_audit_entry, append_shadow_findings, load_session_store_checked, observe_session,
-    record_denials, HookAuditEntry, SessionEntry, REPEAT_DENY_ESCALATION_THRESHOLD,
+    append_hook_audit_entry, append_shadow_findings, load_session, observe_session, record_denials,
+    HookAuditEntry, SessionEntry, REPEAT_DENY_ESCALATION_THRESHOLD,
 };
 use crate::RunOutcome;
 
@@ -918,9 +918,7 @@ fn apply_session_lifecycle<'a>(
     }
     let session_entry = if observations.is_empty() {
         if legacy || inject_history {
-            load_session_store_checked(workspace_root())?
-                .sessions
-                .remove(session_id)
+            load_session(workspace_root(), session_id)?
         } else {
             None
         }
