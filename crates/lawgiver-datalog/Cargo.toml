@@ -12,5 +12,6 @@ blake3.workspace = true
 globset.workspace = true
 lawgiver-core.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 serde.workspace = true
 thiserror.workspace = true

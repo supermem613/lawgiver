@@ -747,6 +747,7 @@ dependencies = [
  "globset",
  "lawgiver-core",
  "regex",
+ "regex-syntax",
  "serde",
  "thiserror 2.0.21",
 ]

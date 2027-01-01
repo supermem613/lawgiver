@@ -1,3 +1,5 @@
+use std::sync::{Arc, OnceLock};
+
 use regex::Regex;
 
 use crate::DatalogError;
@@ -5,6 +7,11 @@ use crate::DatalogError;
 /// Maximum expanded literal branches allowed for fast-path matching before falling back to
 /// `regex::Regex` to prevent combinatorial blowup on deeply nested alternations.
 const MAX_EXPANDED_BRANCHES: usize = 64;
+
+/// Longest pattern whose build may wait for its first match. Without counted repetition, 256 bytes
+/// of `\w`, the largest class, still built inside the 10 MiB limit of `Regex::new`, and 512 bytes
+/// did not. Longer patterns build at once so that a law reports the size error when it loads.
+const MAX_DEFERRED_PATTERN_LEN: usize = 160;
 
 /// Compiled matcher for Datalog `matches(Text, Pattern)` predicates.
 ///
@@ -36,7 +43,38 @@ pub(crate) enum CompiledRegex {
         delim: String,
     },
     AnyOf(Vec<CompiledRegex>),
-    Full(Regex),
+    Full(Arc<LazyRegex>),
+}
+
+/// A valid pattern whose regex is built on first use. Building costs about ten times a syntax check,
+/// and a hook call reaches only some of the patterns in its laws.
+#[derive(Debug)]
+pub(crate) struct LazyRegex {
+    pattern: String,
+    built: OnceLock<Regex>,
+}
+
+impl LazyRegex {
+    fn new(pattern: &str) -> Result<Self, regex::Error> {
+        let deferred = pattern.len() <= MAX_DEFERRED_PATTERN_LEN
+            && !pattern.contains('{')
+            && regex_syntax::parse(pattern).is_ok();
+        let built = if deferred {
+            OnceLock::new()
+        } else {
+            OnceLock::from(Regex::new(pattern)?)
+        };
+        Ok(Self {
+            pattern: pattern.to_owned(),
+            built,
+        })
+    }
+
+    fn get(&self) -> &Regex {
+        self.built.get_or_init(|| {
+            Regex::new(&self.pattern).expect("syntax and size were checked when the law loaded")
+        })
+    }
 }
 
 impl CompiledRegex {
@@ -44,11 +82,11 @@ impl CompiledRegex {
         if let Some(fast) = try_compile_fast(pattern) {
             return Ok(fast);
         }
-        let compiled = Regex::new(pattern).map_err(|err| DatalogError::InvalidRegex {
+        let compiled = LazyRegex::new(pattern).map_err(|err| DatalogError::InvalidRegex {
             pattern: pattern.to_owned(),
             message: err.to_string(),
         })?;
-        Ok(Self::Full(compiled))
+        Ok(Self::Full(Arc::new(compiled)))
     }
 
     #[inline]
@@ -88,7 +126,7 @@ impl CompiledRegex {
                 .split(delim.as_str())
                 .any(|tok| tokens.iter().any(|t| tok == t)),
             Self::AnyOf(branches) => branches.iter().any(|b| b.is_match(haystack)),
-            Self::Full(re) => re.is_match(haystack),
+            Self::Full(re) => re.get().is_match(haystack),
         }
     }
 }
@@ -709,6 +747,44 @@ mod tests {
                     "mismatch for `{pat}` on `{sample}`"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn general_regex_is_built_on_first_match() {
+        let pattern = r"(?i)^(.*\.)?git(\.exe)?$";
+        let compiled = CompiledRegex::compile(pattern).expect("valid pattern");
+        let CompiledRegex::Full(re) = &compiled else {
+            panic!("expected the general path for {pattern}");
+        };
+        assert!(re.built.get().is_none(), "an unused regex was built");
+        let shared = compiled.clone();
+        assert!(shared.is_match("tools.GIT.exe"));
+        assert!(!shared.is_match("digit"));
+        assert!(
+            re.built.get().is_some(),
+            "a clone must share the built regex"
+        );
+    }
+
+    #[test]
+    fn deferred_regexes_fit_the_size_limit_and_larger_ones_fail_early() {
+        // Unicode word classes are the largest programs per pattern byte.
+        for class in [
+            r"\w", r"\W", r"\pL", r"\PL", r"\pC", r"\w|", r"\W*", r"\B\w",
+        ] {
+            let pattern = class.repeat(MAX_DEFERRED_PATTERN_LEN / class.len());
+            regex::RegexBuilder::new(&pattern)
+                .size_limit(8 << 20)
+                .build()
+                .unwrap_or_else(|err| panic!("{class}: {err}"));
+        }
+        for oversized in [r"\w{1000}".to_owned(), r"\w".repeat(512)] {
+            let err = CompiledRegex::compile(&oversized).expect_err("size limit");
+            let DatalogError::InvalidRegex { message, .. } = err else {
+                panic!("expected InvalidRegex, got {err:?}");
+            };
+            assert!(message.contains("size limit"), "{message}");
         }
     }
 
