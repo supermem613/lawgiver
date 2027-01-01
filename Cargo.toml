@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 license = "MIT"
 authors = ["Marcus Markiewicz"]
@@ -49,8 +49,8 @@ tree-sitter-cpp = "0.23"
 tree-sitter-scala = "0.24"
 walkdir = "2"
 
-lawgiver = { path = "crates/lawgiver", version = "=1.2.1", default-features = false }
-lawgiver-core = { path = "crates/lawgiver-core", version = "=1.2.1" }
-lawgiver-datalog = { path = "crates/lawgiver-datalog", version = "=1.2.1" }
-lawgiver-extract = { path = "crates/lawgiver-extract", version = "=1.2.1", default-features = false }
-lawgiver-laws = { path = "crates/lawgiver-laws", version = "=1.2.1" }
+lawgiver = { path = "crates/lawgiver", version = "=1.2.2", default-features = false }
+lawgiver-core = { path = "crates/lawgiver-core", version = "=1.2.2" }
+lawgiver-datalog = { path = "crates/lawgiver-datalog", version = "=1.2.2" }
+lawgiver-extract = { path = "crates/lawgiver-extract", version = "=1.2.2", default-features = false }
+lawgiver-laws = { path = "crates/lawgiver-laws", version = "=1.2.2" }

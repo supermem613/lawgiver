@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "blake3",
  "lawgiver-core",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver-cli"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "blake3",
  "lawgiver",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver-core"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "blake3",
  "postcard",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver-datalog"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "blake3",
  "globset",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver-extract"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "blake3",
  "globset",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver-hook"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "lawgiver-cli",
  "lawgiver-laws",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver-laws"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "blake3",
  "lawgiver-core",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver-mcp"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "lawgiver",
  "lawgiver-laws",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "lawgiver-policy-watch"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "notify",
  "tempfile",
