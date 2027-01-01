@@ -45,7 +45,7 @@ fn private_socket(endpoint: &str) -> io::Result<(PathBuf, u32)> {
     let path = Path::new(endpoint);
     let parent = path
         .parent()
-        .filter(|parent| path.is_absolute() && parent != Path::new("/"))
+        .filter(|parent| path.is_absolute() && *parent != Path::new("/"))
         .ok_or_else(|| super::invalid("Use an absolute socket path in a private directory."))?;
     let dir = fs::symlink_metadata(parent)?;
     // SAFETY: geteuid takes no arguments and returns the effective user ID.
